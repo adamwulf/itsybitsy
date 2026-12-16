@@ -4,7 +4,7 @@ import * as fsPromises from "fs/promises";
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import * as noWorktreeCaller from "../no-worktree-caller";
-import { readDarwinParentPids, readDarwinProcessStart } from "../process-table";
+import { readProcessParents, readProcessStart } from "../process-table";
 import {
   findNoWorktreeAgentsDir,
   resetBoundNoWorktreeCallerResolver,
@@ -64,10 +64,10 @@ function assertLiveCapability(capability: LiveCapability): void {
 /** Run the same platform-specific observations as the caller resolver. */
 function readLiveCallerEpoch(): number {
   if (process.platform !== "darwin") return readPsCallerEpoch();
-  const parents = readDarwinParentPids();
+  const parents = readProcessParents();
   if (parents === null) throw new Error("sysctl parent table is unavailable");
   noWorktreeCaller.ancestorPids(process.pid, parents);
-  const epoch = readDarwinProcessStart(process.pid);
+  const epoch = readProcessStart(process.pid);
   if (epoch === null) throw new Error("sysctl start time is unavailable");
   return epoch;
 }

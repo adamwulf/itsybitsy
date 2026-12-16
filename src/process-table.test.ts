@@ -1,21 +1,22 @@
 import { expect, test } from "bun:test";
 import {
-  parseDarwinParentPids, parseDarwinProcessStart, readDarwinParentPids, readDarwinProcessStart,
+  parseDarwinProcessArguments, parseDarwinProcessTable, parseDarwinProcessStart,
+  readProcessArgv, readProcessParents, readProcessStart, readProcessTable,
 } from "./process-table";
 
 test.skipIf(process.platform !== "darwin")("reads the kernel parent table, including launchd", () => {
-  const parents = readDarwinParentPids();
+  const parents = readProcessParents();
   expect(parents?.get(process.pid)).toBe(process.ppid);
   expect(parents?.get(1)).toBe(0);
 });
 
 test.skipIf(process.platform !== "darwin")("reads the kernel start time for live PIDs", () => {
   const expected = (Date.now() - process.uptime() * 1_000) / 1_000;
-  const start = readDarwinProcessStart(process.pid);
+  const start = readProcessStart(process.pid);
   expect(start).not.toBeNull();
   expect(Math.abs(start! - expected)).toBeLessThan(5);
-  expect(readDarwinProcessStart(1)).toBeGreaterThan(0);
-  expect(readDarwinProcessStart(0x7fffffff)).toBeNull();
+  expect(readProcessStart(1)).toBeGreaterThan(0);
+  expect(readProcessStart(0x7fffffff)).toBeNull();
 });
 
 function processRecord(pid: number, ppid: number): Buffer {
@@ -23,6 +24,7 @@ function processRecord(pid: number, ppid: number): Buffer {
   record.writeBigInt64LE(1_700_000_000n, 0);
   record.writeInt32LE(234_567, 8);
   record.writeInt32LE(pid, 40);
+  record.write("fixture", 243);
   record.writeInt32LE(ppid, 560);
   return record;
 }
@@ -30,13 +32,15 @@ function processRecord(pid: number, ppid: number): Buffer {
 test("rejects the entire parent table if a record is partial or invalid", () => {
   const launchd = processRecord(1, 0);
   const child = processRecord(42, 1);
-  expect(parseDarwinParentPids(Buffer.concat([launchd, child]))).toEqual(new Map([[1, 0], [42, 1]]));
-  expect(parseDarwinParentPids(Buffer.alloc(0))).toBeNull();
-  expect(parseDarwinParentPids(Buffer.concat([launchd, child.subarray(0, -1)]))).toBeNull();
-  expect(parseDarwinParentPids(Buffer.concat([launchd, launchd]))).toBeNull();
-  expect(parseDarwinParentPids(Buffer.concat([launchd, processRecord(-1, 1)]))).toBeNull();
-  expect(parseDarwinParentPids(Buffer.concat([launchd, processRecord(42, -1)]))).toBeNull();
-  expect(parseDarwinParentPids(Buffer.concat([launchd, processRecord(42, 42)]))).toBeNull();
+  expect(parseDarwinProcessTable(Buffer.concat([launchd, child]))?.get(42)).toEqual({
+    pid: 42, ppid: 1, started: 1_700_000_000, name: "fixture",
+  });
+  expect(parseDarwinProcessTable(Buffer.alloc(0))).toBeNull();
+  expect(parseDarwinProcessTable(Buffer.concat([launchd, child.subarray(0, -1)]))).toBeNull();
+  expect(parseDarwinProcessTable(Buffer.concat([launchd, launchd]))).toBeNull();
+  expect(parseDarwinProcessTable(Buffer.concat([launchd, processRecord(-1, 1)]))).toBeNull();
+  expect(parseDarwinProcessTable(Buffer.concat([launchd, processRecord(42, -1)]))).toBeNull();
+  expect(parseDarwinProcessTable(Buffer.concat([launchd, processRecord(42, 42)]))).toBeNull();
 });
 
 test("requires a complete start-time record for the requested PID", () => {
@@ -49,4 +53,22 @@ test("requires a complete start-time record for the requested PID", () => {
   record.writeInt32LE(0, 8);
   record.writeBigInt64LE(0n, 0);
   expect(parseDarwinProcessStart(record, 42)).toBeNull();
+});
+
+
+test("preserves argument boundaries and distinguishes argv from the environment", () => {
+  const argc = Buffer.alloc(4);
+  argc.writeInt32LE(4);
+  const data = Buffer.concat([argc, Buffer.from("/path/to/bun\0\0bun\0two words\0\0KEY=argv\0KEY=env\0")]);
+  expect(parseDarwinProcessArguments(data)).toEqual({
+    executable: "/path/to/bun", argv: ["bun", "two words", "", "KEY=argv"], environment: ["KEY=env"],
+  });
+  expect(parseDarwinProcessArguments(data.subarray(0, 20))).toBeNull();
+});
+
+test.skipIf(process.platform !== "darwin")("reads live command arguments and kernel names", async () => {
+  expect(readProcessArgv(process.pid)?.[0]).toBeTruthy();
+  const table = await readProcessTable();
+  expect(table?.get(1)?.name).toBe("launchd");
+  expect(table?.get(process.pid)?.started).toBe(readProcessStart(process.pid));
 });

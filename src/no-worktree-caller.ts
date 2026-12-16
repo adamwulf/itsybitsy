@@ -8,7 +8,8 @@ import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { isValidAgentId, isValidPeerSenderIdSegment } from "./validation";
 import { userInfo } from "os";
 import { logToWatchLog } from "./watch-log";
-import { readDarwinParentPids, readDarwinProcessStart } from "./process-table";
+export { parseParentPids } from "./process-table";
+import { readProcessParents, readProcessStart } from "./process-table";
 
 export interface NoWorktreeCaller {
   meta: Record<string, unknown>;
@@ -64,50 +65,19 @@ export function isSharedCodexCoordinator(meta: Record<string, unknown>): boolean
 }
 
 function readParentPids(): Map<number, number> {
-  if (process.platform === "darwin") {
-    try {
-      const parents = readDarwinParentPids();
-      if (parents) return parents;
-    } catch (cause) {
-      throw new Error("Cannot verify no-worktree caller process ancestry", { cause });
-    }
-    throw new Error("Cannot verify no-worktree caller process ancestry");
+  try {
+    const parents = readProcessParents();
+    if (parents) return parents;
+  } catch (cause) {
+    throw new Error("Cannot verify no-worktree caller process ancestry", { cause });
   }
-  const result = Bun.spawnSync(["/bin/ps", "-axo", "pid=,ppid="], {
-    stdout: "pipe", stderr: "pipe", timeout: 2_000,
-    env: { LC_ALL: "C", LC_TIME: "C" },
-  });
-  if (result.exitCode !== 0 || result.stdout.length > 4 * 1024 * 1024) {
-    throw new Error("Cannot verify no-worktree caller process ancestry");
-  }
-  return parseParentPids(result.stdout.toString());
-}
-
-export function parseParentPids(table: string): Map<number, number> {
-  const parents = new Map<number, number>();
-  for (const line of table.split("\n")) {
-    const fields = line.trim().match(/^(\d+)\s+(\d+)$/);
-    if (fields) parents.set(Number(fields[1]), Number(fields[2]));
-  }
-  return parents;
+  throw new Error("Cannot verify no-worktree caller process ancestry");
 }
 
 export function processIdentityCurrent(pid: number, epoch: number | undefined): boolean {
   if (typeof epoch !== "number" || !Number.isFinite(epoch) || epoch <= 0) return false;
-  if (process.platform === "darwin") {
-    const start = readDarwinProcessStart(pid);
-    return start !== null && Math.abs(start - epoch) <= CLAUDE_PID_START_MARGIN_SECONDS;
-  }
-  try {
-    process.kill(pid, 0);
-    const result = Bun.spawnSync(["/bin/ps", "-o", "lstart=", "-p", String(pid)], {
-      stdout: "pipe", stderr: "pipe", timeout: 2_000,
-      env: { LC_ALL: "C", LC_TIME: "C" },
-    });
-    if (result.exitCode !== 0 || result.stdout.length > 1_024) return false;
-    const start = Date.parse(result.stdout.toString().trim()) / 1_000;
-    return Number.isFinite(start) && Math.abs(start - epoch) <= CLAUDE_PID_START_MARGIN_SECONDS;
-  } catch { return false; }
+  const start = readProcessStart(pid, true);
+  return start !== null && Math.abs(start - epoch) <= CLAUDE_PID_START_MARGIN_SECONDS;
 }
 
 /** The launch environment identifies one registered agent directory across all CLIs.

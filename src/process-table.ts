@@ -1,10 +1,23 @@
+/**
+ * Process inspection. Snapshots and individual records carry PID, parent PID,
+ * start time in whole epoch seconds, and the kernel's short process name.
+ * Argument and executable reads are separate so an unreadable command line
+ * does not hide a process from its ancestry. A null observation means the
+ * process disappeared or the requested information could not be read.
+ * Darwin uses kernel sysctl reads. The other platforms retain their ps backend.
+ */
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
 import { constants } from "node:os";
+import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { promisify } from "node:util";
+import { runCmd, type SpawnFn } from "./types";
 
 const CTL_KERN = 1;
 const KERN_PROC = 14;
 const KERN_PROC_ALL = 0;
 const KERN_PROC_PID = 1;
+const KERN_PROCARGS2 = 49;
 // 16,000 processes occupy about 10 MiB, before the kernel's estimate padding.
 const MAX_TABLE_BYTES = 16 * 1024 * 1024;
 
@@ -13,7 +26,26 @@ const RECORD_BYTES = 648;
 const START_SECONDS_OFFSET = 0; // kp_proc.p_starttime.tv_sec
 const START_MICROSECONDS_OFFSET = 8; // kp_proc.p_starttime.tv_usec
 const PID_OFFSET = 40; // kp_proc.p_pid
+const NAME_OFFSET = 243; // kp_proc.p_comm[17]
 const PPID_OFFSET = 560; // kp_eproc.e_ppid
+
+export interface ProcessRecord {
+  pid: number;
+  ppid: number;
+  started: number | null;
+  name: string;
+  /** The executable from the portable snapshot, when it supplies one. */
+  executable?: string;
+}
+
+export interface ProcessCommand {
+  pid: number;
+  command: string;
+}
+
+function validPid(pid: number): boolean {
+  return Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff;
+}
 
 function openProcessSysctl() {
   return dlopen("/usr/lib/libSystem.B.dylib", {
@@ -22,21 +54,18 @@ function openProcessSysctl() {
   });
 }
 
-export function parseDarwinParentPids(data: Buffer): Map<number, number> | null {
+export function parseDarwinProcessTable(data: Buffer): Map<number, ProcessRecord> | null {
   if (!data.length || data.length > MAX_TABLE_BYTES || data.length % RECORD_BYTES !== 0) return null;
-  const parents = new Map<number, number>();
+  const processes = new Map<number, ProcessRecord>();
   for (let offset = 0; offset < data.length; offset += RECORD_BYTES) {
-    const pid = data.readInt32LE(offset + PID_OFFSET);
-    const ppid = data.readInt32LE(offset + PPID_OFFSET);
-    if (pid < 0 || ppid < 0 || (pid !== 0 && pid === ppid) || parents.has(pid)) return null;
-    parents.set(pid, ppid);
+    const row = parseDarwinRecord(data.subarray(offset, offset + RECORD_BYTES));
+    if (!row || processes.has(row.pid)) return null;
+    processes.set(row.pid, row);
   }
-  return parents;
+  return processes;
 }
 
-/** Take one fresh Darwin process snapshot. */
-export function readDarwinParentPids(): Map<number, number> | null {
-  if (process.platform !== "darwin") return null;
+function readDarwinProcessTable(): Map<number, ProcessRecord> | null {
   const lib = openProcessSysctl();
   try {
     const { sysctl, __error } = lib.symbols;
@@ -53,10 +82,10 @@ export function readDarwinParentPids(): Map<number, number> | null {
       size[0] = BigInt(capacity);
       if (sysctl(ptr(mib), mib.length, ptr(data), ptr(size), null, 0) === 0) {
         if (size[0]! > capacity) return null;
-        const parents = parseDarwinParentPids(data.subarray(0, Number(size[0])));
+        const processes = parseDarwinProcessTable(data.subarray(0, Number(size[0])));
         // Check known rows before trusting offsets for other PIDs.
-        if (parents?.get(1) !== 0 || parents.get(process.pid) !== process.ppid) return null;
-        return parents;
+        if (processes?.get(1)?.ppid !== 0 || processes.get(process.pid)?.ppid !== process.ppid) return null;
+        return processes;
       }
       if (read.i32(__error()!) !== constants.errno.ENOMEM || capacity === MAX_TABLE_BYTES) return null;
       capacity = Math.min(MAX_TABLE_BYTES, capacity * 2);
@@ -67,18 +96,25 @@ export function readDarwinParentPids(): Map<number, number> | null {
   }
 }
 
-export function parseDarwinProcessStart(data: Buffer, pid: number): number | null {
-  if (data.length !== RECORD_BYTES || data.readInt32LE(PID_OFFSET) !== pid) return null;
+function parseDarwinRecord(data: Buffer): ProcessRecord | null {
+  if (data.length !== RECORD_BYTES) return null;
+  const pid = data.readInt32LE(PID_OFFSET);
+  const ppid = data.readInt32LE(PPID_OFFSET);
+  if (pid < 0 || ppid < 0 || (pid !== 0 && pid === ppid)) return null;
   const seconds = Number(data.readBigInt64LE(START_SECONDS_OFFSET));
   const microseconds = data.readInt32LE(START_MICROSECONDS_OFFSET);
-  if (!Number.isSafeInteger(seconds) || seconds <= 0 || microseconds < 0 || microseconds >= 1_000_000) return null;
-  // The caller's PID-write epoch and the previous ps check use whole seconds.
-  return seconds;
+  const started = Number.isSafeInteger(seconds) && seconds > 0 && microseconds >= 0 && microseconds < 1_000_000
+    ? seconds : null;
+  const name = data.toString("utf8", NAME_OFFSET, NAME_OFFSET + 17).split("\0", 1)[0]!;
+  return { pid, ppid, started, name };
 }
 
-/** Read a fresh start time for a Darwin PID, including root-owned processes. */
-export function readDarwinProcessStart(pid: number): number | null {
-  if (process.platform !== "darwin" || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return null;
+export function parseDarwinProcessStart(data: Buffer, pid: number): number | null {
+  const record = parseDarwinRecord(data);
+  return record?.pid === pid ? record.started : null;
+}
+
+function readDarwinProcess(pid: number): ProcessRecord | null {
   try {
     const lib = openProcessSysctl();
     try {
@@ -87,11 +123,199 @@ export function readDarwinProcessStart(pid: number): number | null {
       const size = new BigUint64Array([BigInt(RECORD_BYTES)]);
       if (lib.symbols.sysctl(ptr(mib), mib.length, ptr(data), ptr(size), null, 0) !== 0 ||
           size[0] !== BigInt(RECORD_BYTES)) return null;
-      return parseDarwinProcessStart(data, pid);
+      const record = parseDarwinRecord(data);
+      return record?.pid === pid ? record : null;
     } finally {
       lib.close();
     }
   } catch {
     return null;
   }
+}
+
+interface ProcessArguments {
+  executable: string;
+  argv: string[];
+  environment: string[];
+}
+
+export function parseDarwinProcessArguments(bytes: Buffer): ProcessArguments | null {
+  if (bytes.length < 4) return null;
+  const argc = bytes.readInt32LE();
+  const execEnd = bytes.indexOf(0, 4);
+  if (argc <= 0 || execEnd <= 4) return null;
+  let offset = execEnd + 1;
+  while (offset < bytes.length && bytes[offset] === 0) offset++;
+  const argv: string[] = [];
+  for (let i = 0; i < argc; i++) {
+    const end = bytes.indexOf(0, offset);
+    if (end < 0) return null;
+    argv.push(bytes.toString("utf8", offset, end));
+    offset = end + 1;
+  }
+  return {
+    executable: bytes.toString("utf8", 4, execEnd),
+    argv,
+    environment: bytes.toString("utf8", offset).split("\0").filter(Boolean),
+  };
+}
+
+function readDarwinProcessArguments(pid: number): ProcessArguments | null {
+  if (!validPid(pid)) return null;
+  try {
+    const lib = openProcessSysctl();
+    try {
+      const { sysctl } = lib.symbols;
+      const mib = new Int32Array([CTL_KERN, KERN_PROCARGS2, pid]);
+      const size = new BigUint64Array(1);
+      if (sysctl(ptr(mib), mib.length, null, ptr(size), null, 0) !== 0 || size[0]! < 4n || size[0]! > 8_388_608n) return null;
+      const data = Buffer.alloc(Number(size[0]));
+      if (sysctl(ptr(mib), mib.length, ptr(data), ptr(size), null, 0) !== 0 || size[0]! > data.length) return null;
+      return parseDarwinProcessArguments(data.subarray(0, Number(size[0])));
+    } finally {
+      lib.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** Darwin can read argv for processes owned by this user. */
+export function readProcessArgv(pid: number): string[] | null {
+  return process.platform === "darwin" ? readDarwinProcessArguments(pid)?.argv ?? null : null;
+}
+
+export function processHasEnvironmentEntry(pid: number, entry: string): boolean {
+  if (!validPid(pid)) return false;
+  if (process.platform === "darwin") return readDarwinProcessArguments(pid)?.environment.includes(entry) ?? false;
+  try {
+    // Preserve the existing Linux exec-environment check.
+    return process.platform === "linux" && readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(entry);
+  } catch {
+    return false;
+  }
+}
+
+const PS = "/bin/ps";
+const locale = { LC_ALL: "C", LC_TIME: "C" };
+const execFileAsync = promisify(execFile);
+
+function parseStart(stdout: string): number | null {
+  const epochMs = Date.parse(stdout.trim());
+  return Number.isFinite(epochMs) ? Math.floor(epochMs / 1000) : null;
+}
+
+export function readProcessStart(pid: number, identity = false): number | null {
+  if (!validPid(pid)) return null;
+  if (process.platform === "darwin") return readDarwinProcess(pid)?.started ?? null;
+  try {
+    // The shared caller identity check also requires signal 0 off Darwin.
+    if (identity) process.kill(pid, 0);
+    const result = Bun.spawnSync([PS, "-o", "lstart=", "-p", String(pid)], {
+      stdout: "pipe", stderr: identity ? "pipe" : "ignore",
+      ...(identity ? { timeout: 2_000, env: locale } : { env: { ...process.env, ...locale } }),
+    });
+    return result.exitCode === 0 && (!identity || result.stdout.length <= 1_024) ? parseStart(result.stdout.toString()) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseParentPids(table: string): Map<number, number> {
+  const parents = new Map<number, number>();
+  for (const line of table.split("\n")) {
+    const fields = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (fields) parents.set(Number(fields[1]), Number(fields[2]));
+  }
+  return parents;
+}
+
+/** One ancestry snapshot, including the launching service at PID 1. */
+export function readProcessParents(): Map<number, number> | null {
+  if (process.platform === "darwin") {
+    const records = readDarwinProcessTable();
+    return records && new Map([...records].map(([pid, row]) => [pid, row.ppid]));
+  }
+  const result = Bun.spawnSync([PS, "-axo", "pid=,ppid="], {
+    stdout: "pipe", stderr: "pipe", timeout: 2_000, env: locale,
+  });
+  return result.exitCode === 0 && result.stdout.length <= 4 * 1024 * 1024 ? parseParentPids(result.stdout.toString()) : null;
+}
+
+export async function readProcessTable(signal?: AbortSignal): Promise<Map<number, ProcessRecord> | null> {
+  if (signal?.aborted) return null;
+  if (process.platform === "darwin") return readDarwinProcessTable();
+  const { stdout } = await execFileAsync(PS, ["-axww", "-o", "pid=PID,ppid=PPID,lstart=STARTED,ucomm=KERNEL,comm=COMMAND"], {
+    signal, maxBuffer: 4 * 1024 * 1024, env: { LC_ALL: "C" },
+  });
+  const [header, ...rows] = stdout.split("\n");
+  if (!header || !/^\s*PID\s+PPID\s+STARTED\s+KERNEL\s+COMMAND\s*$/.test(header)) return null;
+  const kernel = header.indexOf("KERNEL");
+  const command = header.indexOf("COMMAND");
+  const processes = new Map<number, ProcessRecord>();
+  for (const line of rows) {
+    // Column widths are in bytes, including when a name contains spaces.
+    const bytes = Buffer.from(line);
+    const ids = /^\s*(\d+)\s+(\d+)\s+(.+?)\s+$/.exec(bytes.toString("utf8", 0, kernel));
+    if (!ids) continue;
+    const pid = Number(ids[1]);
+    processes.set(pid, {
+      pid, ppid: Number(ids[2]), started: parseStart(ids[3]!),
+      name: bytes.toString("utf8", kernel, command).trim(),
+      executable: bytes.toString("utf8", command).trim(),
+    });
+  }
+  return processes;
+}
+
+export function readProcessExecutable(record: ProcessRecord): string | null {
+  return record.executable ?? (process.platform === "darwin" ? readDarwinProcessArguments(record.pid)?.executable ?? null : null);
+}
+
+export async function readProcessParent(pid: number, spawn: SpawnFn = Bun.spawn): Promise<number | null> {
+  if (!validPid(pid)) return null;
+  if (process.platform === "darwin") return readDarwinProcess(pid)?.ppid ?? null;
+  const result = await runCmd(spawn, [PS, "-o", "ppid=", "-p", String(pid)]);
+  return result.exitCode === 0 && /^\d+$/.test(result.stdout) ? Number(result.stdout) : null;
+}
+
+function processCommandArgs(pid: number, wide: boolean): string[] {
+  return wide ? [PS, "-ww", "-p", String(pid), "-o", "command="] : [PS, "-o", "command=", "-p", String(pid)];
+}
+
+export function readProcessCommandSync(pid: number): string | null {
+  if (!validPid(pid)) return null;
+  if (process.platform === "darwin") return readProcessArgv(pid)?.join(" ") ?? null;
+  const result = Bun.spawnSync(processCommandArgs(pid, true), { stderr: "ignore" });
+  return result.exitCode === 0 ? result.stdout.toString().trim() : null;
+}
+
+export async function readProcessCommand(pid: number, wide = false): Promise<string | null> {
+  if (!validPid(pid)) return null;
+  if (process.platform === "darwin") return readProcessArgv(pid)?.join(" ") ?? null;
+  const result = await runCmd(Bun.spawn, processCommandArgs(pid, wide));
+  return result.exitCode === 0 ? (wide ? result.stdout : result.stdout.split("\n", 1)[0]!.trim()) : null;
+}
+
+/** Read all command lines. Unreadable individual Darwin processes are skipped. */
+export async function readProcessCommands(wide = false): Promise<ProcessCommand[]> {
+  if (process.platform === "darwin") {
+    const processes = readDarwinProcessTable();
+    if (!processes) throw new Error("Cannot read process table");
+    const commands: ProcessCommand[] = [];
+    for (const pid of processes.keys()) {
+      const command = readProcessArgv(pid)?.join(" ");
+      if (command) commands.push({ pid, command });
+    }
+    return commands;
+  }
+  const argv = wide ? [PS, "-A", "-ww", "-o", "pid=,command="] : [PS, "-o", "pid=,command=", "-A"];
+  const result = await runCmd(Bun.spawn, argv);
+  if (result.exitCode !== 0) throw new Error(`Process listing exited with status ${result.exitCode}`);
+  const commands: ProcessCommand[] = [];
+  for (const line of result.stdout.split("\n")) {
+    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (match && Number(match[1]) > 0 && match[2]!.trim()) commands.push({ pid: Number(match[1]), command: match[2]!.trim() });
+  }
+  return commands;
 }

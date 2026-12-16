@@ -6,7 +6,7 @@ import { join } from "path";
 import { CLAUDE_PID_START_MARGIN_SECONDS } from "./agents";
 import { remoteStartDenialAtStartup } from "./peers/remote-start-caller";
 import { processIdentityCurrent, resolveDashboardCaller, resolveNoWorktreeCaller } from "./no-worktree-caller";
-import { readDarwinProcessStart } from "./process-table";
+import { readProcessStart } from "./process-table";
 import { getWatchLogPath, setWatchLogPath } from "./watch-log";
 
 describe("trusted no-worktree caller attribution", () => {
@@ -337,7 +337,7 @@ describe("trusted no-worktree caller attribution", () => {
 
   test.skipIf(process.platform !== "darwin")("checks the recorded epoch against the real Darwin process start", async () => {
     const pid = process.pid;
-    const start = readDarwinProcessStart(pid);
+    const start = readProcessStart(pid);
     if (start === null) throw new Error("Cannot read the test process start time");
     const margin = CLAUDE_PID_START_MARGIN_SECONDS;
     const staleEpoch = start - 86_400;

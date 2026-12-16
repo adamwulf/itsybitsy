@@ -1204,6 +1204,8 @@ export class PeerService {
    */
   async runMoveCheck<R extends MoveCheckRequest>(peerId: string, request: R, transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient">): Promise<MoveCheckReply<R["role"]>> {
     const name = await this.peerName(peerId);
+    // An endpoint that stopped during the lookup is this machine's failure, not a lost peer.
+    transfer?.signal?.throwIfAborted();
     if (name === null) throw new Error("Machine is no longer paired");
     const machine = cleanPeerName({ id: peerId, name });
     const conn = this.poller.connectedConnection(peerId);

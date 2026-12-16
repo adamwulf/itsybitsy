@@ -3,6 +3,7 @@ import { irohAddonLoaderCtx } from "./iroh";
 import { waitFor } from "../test-utils";
 import { MOVE_CHECK_HOST_DEADLINE_MS, MOVE_CHECK_TIMEOUT_MS, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
 import { PEER_CLOSE, PeerErrorReply, PeerProtocolError, requestMoveCheck, serveTrustedConnection } from "./peer-link";
+import { PeerService } from "./service";
 import { createFakeClock, createMemoryLink } from "./test-pair-transport";
 
 const ID_A = "a1".repeat(32);
@@ -154,6 +155,19 @@ describe("move-check over the trusted link", () => {
     await expect(requestMoveCheck(side.link.a, { role: "target", agent: FACTS }, "laptop-b", side.clock.setTimer)).rejects.toThrow();
     expect(side.link.a.closeInfo()).toEqual({ byPeer: true, code: PEER_CLOSE.notPeer, reason: "not a peer" });
     await side.done;
+  });
+});
+
+describe("PeerService.runMoveCheck", () => {
+  test("an endpoint that stops during the pairing lookup is reported as stopped, not as a lost peer", async () => {
+    const endpoint = new AbortController();
+    const lookup = Promise.withResolvers<string>();
+    const service = { peerName: () => lookup.promise, poller: { connectedConnection: () => undefined } };
+    const pending = PeerService.prototype.runMoveCheck.call(service as unknown as PeerService, ID_B, { role: "source", repo: "app", id: "worker-1" },
+      { signal: endpoint.signal }).catch((err: Error) => err);
+    endpoint.abort(new Error("Endpoint stopped"));
+    lookup.resolve("laptop-b");
+    expect(await pending).toEqual(new Error("Endpoint stopped"));
   });
 });
 

@@ -105,7 +105,7 @@ async function classifyCaller(signal: AbortSignal, input: DashboardCaller | unde
       if (agent) return `Remote starts are disabled under ${agent}`;
     }
     // Verify shared-repo PID epochs against this same snapshot, without
-    // running the ordinary caller resolver's synchronous ps probes.
+    // running the ordinary caller resolver's synchronous process probes.
     const caller = await resolveCaller(cwd, new Set(ancestors.keys()), {
       ...(humanSend && { humanSend }),
       ...(mode === "local-send" && { localCheckout: true }),

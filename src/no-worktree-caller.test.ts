@@ -3,8 +3,10 @@ import * as fsPromises from "fs/promises";
 import { chmod, mkdtemp, mkdir, realpath, rm, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
+import { CLAUDE_PID_START_MARGIN_SECONDS } from "./agents";
 import { remoteStartDenialAtStartup } from "./peers/remote-start-caller";
-import { resolveDashboardCaller, resolveNoWorktreeCaller } from "./no-worktree-caller";
+import { processIdentityCurrent, resolveDashboardCaller, resolveNoWorktreeCaller } from "./no-worktree-caller";
+import { readDarwinProcessStart } from "./process-table";
 import { getWatchLogPath, setWatchLogPath } from "./watch-log";
 
 describe("trusted no-worktree caller attribution", () => {
@@ -331,6 +333,24 @@ describe("trusted no-worktree caller attribution", () => {
     await expect(resolveNoWorktreeCaller(repo, {
       ...deps(), identityCurrent: () => false,
     })).rejects.toThrow("process identity");
+  });
+
+  test.skipIf(process.platform !== "darwin")("checks the recorded epoch against the real Darwin process start", async () => {
+    const pid = process.pid;
+    const start = readDarwinProcessStart(pid);
+    if (start === null) throw new Error("Cannot read the test process start time");
+    const margin = CLAUDE_PID_START_MARGIN_SECONDS;
+    const staleEpoch = start - 86_400;
+
+    expect(processIdentityCurrent(pid, start)).toBe(true);
+    expect(processIdentityCurrent(pid, start - margin)).toBe(true);
+    expect(processIdentityCurrent(pid, start + margin)).toBe(true);
+    expect(processIdentityCurrent(pid, start - margin - 1)).toBe(false);
+    expect(processIdentityCurrent(pid, staleEpoch)).toBe(false);
+
+    await record(repo, "stale", { claude_pid: String(pid), claude_pid_epoch: staleEpoch });
+    await expect(resolveNoWorktreeCaller(repo, { registryHome: join(repo, "home") }))
+      .rejects.toThrow("process identity");
   });
 
   test("reparenting during metadata verification is rejected", async () => {

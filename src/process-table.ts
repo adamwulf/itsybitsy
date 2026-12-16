@@ -4,8 +4,9 @@
  * Arguments are read separately so an unreadable command line
  * does not hide a process from its ancestry. A null observation means the
  * process disappeared or the requested information could not be read.
- * Darwin command strings join argv with spaces and use the system ps's vis
- * escaping so tabs, newlines and other control characters stay on one line.
+ * Darwin command strings join argv with spaces. Only C0 controls, DEL and C1
+ * controls are escaped (\t, \n, \r or octal) so printable Unicode paths
+ * survive verbatim and control characters cannot start new output lines.
  * Darwin uses kernel sysctl reads. The other platforms retain their ps backend.
  */
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
@@ -21,7 +22,6 @@ const KERN_PROC = 14;
 const KERN_PROC_ALL = 0;
 const KERN_PROC_PID = 1;
 const KERN_PROCARGS2 = 49;
-const PS_VIS_FLAGS = 0x0008 | 0x0010 | 0x0040; // VIS_TAB | VIS_NL | VIS_NOSLASH
 // 16,000 processes occupy about 10 MiB, before the kernel's estimate padding.
 const MAX_TABLE_BYTES = 16 * 1024 * 1024;
 
@@ -55,7 +55,6 @@ function openProcessSysctl() {
   return dlopen("/usr/lib/libSystem.B.dylib", {
     sysctl: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
     __error: { args: [], returns: FFIType.ptr },
-    strvis: { args: [FFIType.ptr, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
   });
 }
 
@@ -211,14 +210,15 @@ export function readProcessArgv(pid: number): string[] | null {
   return process.platform === "darwin" ? readDarwinProcessArguments(pid)?.argv ?? null : null;
 }
 
-/** Match the flags used by macOS ps's get_command_and_or_args. */
 export function formatDarwinProcessCommand(argv: string[]): string {
-  const command = argv.join(" ");
-  if (!/[^\x20-\x7e]/.test(command)) return command;
-  const data = Buffer.from(command + "\0");
-  const escaped = Buffer.alloc(data.length * 4 + 1);
-  const length = processSymbols().strvis(ptr(escaped), ptr(data), PS_VIS_FLAGS);
-  return escaped.toString("utf8", 0, length);
+  return argv.join(" ").replace(/[\x00-\x1f\x7f-\x9f]/g, character => {
+    switch (character) {
+      case "\t": return "\\t";
+      case "\n": return "\\n";
+      case "\r": return "\\r";
+      default: return "\\" + character.charCodeAt(0).toString(8).padStart(3, "0");
+    }
+  });
 }
 
 function readDarwinProcessCommand(pid: number): string | null {

@@ -1,10 +1,22 @@
 import { expect, spyOn, test } from "bun:test";
 import {
+  formatDarwinProcessCommand,
   parseDarwinProcessArguments, parseDarwinProcessTable, parseDarwinProcessStart,
   readChildPids, readProcessArgv, readProcessArgv0, readProcessCommand, readProcessCommands, readProcessCommandSync, readProcessParent,
   readProcessParents, readProcessParentsAsync, readProcessStart, readProcessStarts, readProcessTable,
 } from "./process-table";
 import { waitFor } from "./test-utils";
+
+test("Darwin command formatting preserves printable Unicode in paths", () => {
+  expect(formatDarwinProcessCommand(["ib", "sandbox-proxy", "--log", "/fixture/café/記録.log"]))
+    .toBe("ib sandbox-proxy --log /fixture/café/記録.log");
+});
+
+test("Darwin command formatting escapes controls onto one line", () => {
+  const command = formatDarwinProcessCommand(["ib", "fixture\tline\nnext\r\0\x1b\x7f\u0085\u009f"]);
+  expect(command).toBe("ib fixture\\tline\\nnext\\r\\000\\033\\177\\205\\237");
+  expect(command).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+});
 
 test.skipIf(process.platform !== "darwin")("reads the kernel parent table, including launchd", () => {
   const parents = readProcessParents();

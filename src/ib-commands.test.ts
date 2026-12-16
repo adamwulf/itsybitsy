@@ -1,4 +1,5 @@
 import { resumeProcessCommandCtx } from "./ib-commands";
+import { formatDarwinProcessCommand } from "./process-table";
 import { Database } from "bun:sqlite";
 import * as fsPromises from "node:fs/promises";
 import { mock, spyOn } from "bun:test";
@@ -4518,9 +4519,9 @@ describe("resumeAgent (native)", () => {
     expect((await Bun.file(join(agentDir, "meta.json")).json()).watchdog_pid).toBeUndefined();
   });
 
-  async function writeBrokeredResumeWorktree(id: string, agentDir: string): Promise<void> {
+  async function writeBrokeredResumeWorktree(id: string, agentDir: string, repoPath = tempDir): Promise<void> {
     const workdir = join(agentDir, "repo");
-    const gitDir = join(tempDir, ".git", "worktrees", id);
+    const gitDir = join(repoPath, ".git", "worktrees", id);
     await mkdir(workdir, { recursive: true });
     await mkdir(gitDir, { recursive: true });
     await Bun.write(join(workdir, ".git"), `gitdir: ${gitDir}\n`);
@@ -4643,25 +4644,33 @@ describe("resumeAgent (native)", () => {
     }
   });
 
-  test.each(["attributed-cli", "attributed-proxy", "foreign-cli", "foreign-proxy", "legacy-cli", "pane-reopened"])(
+  test.each(["attributed-cli", "attributed-proxy", "attributed-unicode-proxy", "attributed-unicode-agy",
+    "foreign-cli", "foreign-proxy", "legacy-cli", "pane-reopened"])(
     "brokered resume verifies surviving processes (%s)", async kind => {
     const id = "agent-detached";
-    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    const repoPath = kind.includes("unicode") ? join(tempDir, "café") : tempDir;
+    if (repoPath !== tempDir) {
+      await mkdir(repoPath);
+      await useFixtureRepo(repoPath, fixtureHome);
+    }
+    const agentDir = join(repoPath, ".itsybitsy", "agents", id);
     const workdir = join(agentDir, "repo");
-    const tmuxSession = tmuxSessionName(await getRepoId(tempDir), id);
+    const tmuxSession = tmuxSessionName(await getRepoId(repoPath), id);
     const sessionId = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
     const cliPid = 44556;
     const proxyPid = 44557;
     const isProxy = kind.endsWith("-proxy");
+    const isAgy = kind.endsWith("-agy");
     const attributed = kind.startsWith("attributed-");
     const meta = {
       tmux_session: tmuxSession, session_id: sessionId, worktree: true, claude_pid: "",
       ...(!isProxy && { claude_pid: String(cliPid), claude_pid_epoch: 123 }),
       ...(isProxy && { sandbox_proxy_pid: proxyPid, sandbox_proxy_port: 41023 }),
+      ...(isAgy && { model: "agy:gemini-3.7-flash-low", agy_conversation_id: sessionId }),
     };
-    await writeBrokeredResumeWorktree(id, agentDir);
+    await writeBrokeredResumeWorktree(id, agentDir, repoPath);
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
-    const agent = makeAgent(id, tempDir, "stopped", meta);
+    const agent = makeAgent(id, repoPath, "stopped", meta);
     await armAgent(agent);
     if (kind !== "legacy-cli") await setWatchdogLaunch(agentDir, crypto.randomUUID());
 
@@ -4682,15 +4691,18 @@ describe("resumeAgent (native)", () => {
     resumeProcessCommandCtx.set(async pid => {
       if (pid !== candidate) return null;
       if (!attributed && kind !== "pane-reopened") return "unrelated process";
+      if (isAgy) return formatDarwinProcessCommand([
+        "agy", "--conversation", sessionId, "--log-file", join(agentDir, "agy.log"),
+      ]);
       if (!isProxy) return `claude --resume ${sessionId}`;
-      return [
-        "ib sandbox-proxy --port 41023",
-        `--domains ${join(agentDir, "sandbox-domains.txt")}`,
-        `--log ${join(agentDir, "sandbox-proxy.log")}`,
-        `--agent-log ${join(agentDir, "agent.log")}`,
-        `--pid-file ${join(agentDir, "sandbox-proxy.pid")}`,
-        `--ready-file ${join(agentDir, "sandbox-proxy.ready")}`,
-      ].join(" ");
+      return formatDarwinProcessCommand([
+        "ib", "sandbox-proxy", "--port", "41023",
+        "--domains", join(agentDir, "sandbox-domains.txt"),
+        "--log", join(agentDir, "sandbox-proxy.log"),
+        "--agent-log", join(agentDir, "agent.log"),
+        "--pid-file", join(agentDir, "sandbox-proxy.pid"),
+        "--ready-file", join(agentDir, "sandbox-proxy.ready"),
+      ]);
     });
     setNukeResumeSpawnRunner((cmd) => {
       if (huskPresent && cmd[0] === "tmux" && cmd[1] === "has-session") return makeSpawnResult(0);

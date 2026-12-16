@@ -631,7 +631,7 @@ describe("gatherOrphans", () => {
     readProcessCwdCtx.reset();
   });
 
-  test.skipIf(process.platform !== "darwin").each([
+  test.each([
     ["unindented dashboard", "ib watch --help"],
     ["indented dashboard", "  ib watch --help"],
     ["unindented watchdog", "ib watchdog agent-x"],

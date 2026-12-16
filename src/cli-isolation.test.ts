@@ -832,7 +832,7 @@ describe("CLI routing cannot reach a live agent", () => {
     });
   });
 
-  describe("a worktree:false caller, proven by process ancestry", () => {
+  describe("process ancestry with a registered shared-checkout agent", () => {
     const CLI_PID = 4242;
     const ownAncestry = { pid: 5000, parents: [[5000, CLI_PID], [CLI_PID, 1]] as [number, number][], identityCurrent: true };
     let shared: FixtureAgent;
@@ -845,7 +845,7 @@ describe("CLI routing cannot reach a live agent", () => {
       });
     });
 
-    test("the real caller check finds it through the fixture registry and the injected ancestry", async () => {
+    test("the real caller check finds the shared-checkout agent through the fixture registry and ancestry", async () => {
       // Only the fixture's HOME has this record: if the driver read the OS account's
       // registry, or the real ancestry, this caller would look human and nuke would run.
       const result = await cli.run(["nuke", "agent-peer"], { cwd: repo, ancestry: ownAncestry, actions: { nukeAgent: "record" } });
@@ -854,7 +854,25 @@ describe("CLI routing cannot reach a live agent", () => {
       expect(result.actions).toEqual([]);
     });
 
-    test("a process outside that ancestry is a human", async () => {
+    test("nuke refuses a sandboxed worktree agent calling from scratch", async () => {
+      const worktreePid = CLI_PID + 1;
+      const worktree = await cli.addAgent(repo, "agent-worktree", {
+        claude_pid: String(worktreePid),
+        claude_pid_epoch: 1_700_000_000,
+      });
+      const result = await cli.run(["nuke", "agent-peer"], {
+        cwd: cli.cwd,
+        sandboxed: true,
+        ancestry: { pid: 5000, parents: [[5000, worktreePid], [worktreePid, 1]], identityCurrent: true },
+        actions: { nukeAgent: "record" },
+      });
+      expect(result.stderr).toContain(`'${worktree.id}' cannot run 'ib nuke'`);
+      expect(result).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+    });
+
+    test("a human can nuke despite an unrelated corrupt agent record", async () => {
+      const corrupt = await cli.addAgent(repo, "agent-corrupt");
+      await Bun.write(join(corrupt.agentDir, "meta.json"), "{");
       const result = await cli.run(["nuke", "agent-peer"], {
         cwd: repo,
         ancestry: { pid: 5000, parents: [[5000, 1]], identityCurrent: true },

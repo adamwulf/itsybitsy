@@ -161,6 +161,7 @@ export function handoffMoveCommits(peer: string, machine: string, request: MoveC
       notRunning: MOVE_CHECK_NOT_RUNNING,
     },
     prepare: async () => ({ peer, moveCommits: request }),
+    keepResultOnCancel: true,
   });
 }
 
@@ -226,10 +227,16 @@ interface OverallDeadline { machine: string; timeout: number; idle?: boolean; un
 async function handoffPeerRequest(options: {
   id: string; success(output: string): Pick<IbCommandResult, "stdout" | "stderr">; validate?(): void; prepare(staging: string): Promise<object>;
   signal?: AbortSignal; onProgress?: () => void; beforePublish?: () => Promise<void>;
+  /**
+   * A result that came back is the outcome even when Ctrl-C comes with it: a
+   * claimed request read one last time on cancel, and an outcome kept, not
+   * replaced by "outcome unknown" (a carry of commits, which writes).
+   */
+  keepResultOnCancel?: boolean;
   overall?: OverallDeadline;
   baseDir?: () => string;
 }): Promise<IbCommandResult> {
-  const { id, success, signal, onProgress, beforePublish, overall } = options;
+  const { id, success, signal, onProgress, beforePublish, overall, keepResultOnCancel } = options;
   const unknown = overall ? overall.unknown : SEND_UNKNOWN;
   let published = false;
   try {
@@ -306,7 +313,7 @@ async function handoffPeerRequest(options: {
     }
     while (!signal?.aborted) {
       const result = await readResult.poll(deadline - performance.now(), signal);
-      if (result && !signal?.aborted) return consume(result);
+      if (result && (!signal?.aborted || keepResultOnCancel)) return consume(result);
       if (signal?.aborted) break;
       if (!claimedSeen && claimed) {
         claimedSeen = true;
@@ -321,9 +328,9 @@ async function handoffPeerRequest(options: {
     if (!withdrawn) {
       // Reuse an outstanding lookup through the final check. A hung lookup
       // cannot hold Ctrl-C or extend an ordinary timeout indefinitely.
-      if (!claimed || !signal?.aborted) {
+      if (!claimed || !signal?.aborted || keepResultOnCancel) {
         const result = await readResult.final(150, signal?.aborted ? undefined : signal);
-        if (result && !signal?.aborted) return consume(result);
+        if (result && (!signal?.aborted || keepResultOnCancel)) return consume(result);
       }
       if (claimed) await writeFile(join(claimed, signal?.aborted ? "cancel" : "timeout"), "", { mode: 0o600 })
         .catch(err => { if (!missing(err)) warnSendCleanup(`Could not signal claimed send cancellation: ${err}`); });
@@ -563,7 +570,17 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
                 result = { ok: true, id, output };
               } else if (moveCommits !== undefined) {
                 if (!carryCommits) throw new Error("Carrying commits is unavailable in this ib watch");
-                const output = await carryCommits(peer, parseMoveCommitsRequest(moveCommits), { verifyClient, signal: controller.signal, onProgress });
+                const output = await carryCommits(peer, parseMoveCommitsRequest(moveCommits), {
+                  signal: controller.signal, onProgress,
+                  // Asked right before a pull writes the hidden ref: a cancel or
+                  // timeout the CLI recorded counts at once, not at the next tick.
+                  verifyClient: () => {
+                    verifyClient();
+                    if (!ownsEndpoint() || existsSync(join(dir, "cancel")) || existsSync(join(dir, "timeout"))) {
+                      throw new Error("Carry interrupted");
+                    }
+                  },
+                });
                 result = { ok: true, id, output };
               } else if (moveCheck !== undefined) {
                 if (!checkMove) throw new Error("Move checks are unavailable in this ib watch");

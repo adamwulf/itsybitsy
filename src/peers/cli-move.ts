@@ -178,8 +178,8 @@ export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSi
   try {
     const mode = parsed.commits ? "commits" : "check";
     const result = await untilAborted(check(parsed, deps, signal, localDeadlineMs, mode, carrying), signal, cancelGraceMs);
-    // A carry that landed is reported even after Ctrl-C; anything else stopped.
-    return signal.aborted && !(carrying.started && result.ok) ? stopped() : result;
+    // A carry handed over reports its own outcome, Ctrl-C or not.
+    return signal.aborted && !carrying.started ? stopped() : result;
   } catch (err) {
     if (signal.aborted) return stopped();
     return fail(err instanceof Error ? err.message : String(err));
@@ -221,17 +221,23 @@ async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, carrying: Ca
   facts: MoveAgentFacts, shared: string | null | undefined, halves: { machine: string; findings: MoveCheckFindings }[]): Promise<IbCommandResult> {
   const problems = halves.flatMap(({ machine, findings }) => findings.problems.map(text => `  ${machine}: ${text}`));
   const refused = problems.length ? ["The move itself would still be refused:", ...problems] : [];
-  const cannot = (reason: string) => fail([`The commits of ${id} cannot be carried from ${from.name} to ${to.name}:`, ...problems.length ? problems : [`  ${reason}`]].join("\n"));
-  // A receiving half from an ib before bundles names no shared commit at all.
-  if (shared === undefined) return fail(`${to.name} runs an ib without move bundles; update ib there`);
-  if (shared === null) return cannot(`${to.name}: named no commit to start a bundle from`);
+  // Why the carry stops comes first; the move's other problems follow it.
+  const cannot = (reason: string) => fail([`The commits of ${id} cannot be carried from ${from.name} to ${to.name}: ${reason}`, ...refused].join("\n"));
+  // A receiving half from an ib before bundles names no shared commit at
+  // all; so does this machine's ib watch from before them, which rebuilds the reply.
+  if (shared === undefined) {
+    return fail(`${to.name} runs an ib without move bundles, or this machine's ib watch predates them: update ib there, or restart ib watch here`);
+  }
+  // Its reason (none of the agent's recent history there) is among the move's problems.
+  if (shared === null) return cannot(`${to.name} named no commit to start a bundle from`);
   // Only a commit the agent's machine offered: the merge base or its sample.
-  if (shared !== facts.base && !facts.history.includes(shared)) return cannot(`${to.name}: named a commit the agent's history was not sampled at`);
+  if (shared !== facts.base && !facts.history.includes(shared)) return cannot(`${to.name} named a commit the agent's history was not sampled at`);
   const other = (from.peer ? from : to) as Required<Machine>;
   carrying.started = { id, to: to.name };
   const result = await deps.carry(other.peer, other.name, { direction: from.peer ? "pull" : "push", repo: facts.repo, id, shared }, signal);
   if (!result.ok) {
-    if (signal.aborted) return carryCancelled(carrying.started);
+    // Ctrl-C with no result (exit 130) leaves the outcome open; a failure that came back is the outcome.
+    if (signal.aborted && result.exitCode === 130) return carryCancelled(carrying.started);
     const own = carryWatchFailure(result.stderr);
     return fail([own ?? `Could not carry the commits of ${id} from ${from.name} to ${to.name}: ${result.stderr || result.stdout || "no result"}`, ...refused].join("\n"));
   }

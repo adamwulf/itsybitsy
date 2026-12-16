@@ -52,6 +52,26 @@ export const MOVE_CHECK_GIT_ENV = {
   GIT_CONFIG_VALUE_0: "false",
 } as const;
 
+/**
+ * Variables that make git use another repository, object store or config
+ * than the one `-C` names (`git rev-parse --local-env-vars`): an `ib watch`
+ * started from a shell that set one must still read and write the repo it
+ * names.
+ */
+const GIT_REPO_ENV = [
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY",
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS",
+  "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_INTERNAL_SUPER_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+];
+
+/** This process's environment for the move's git: its repo-selecting variables dropped, {@link MOVE_CHECK_GIT_ENV} set. */
+export function moveGitEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const name of GIT_REPO_ENV) delete env[name];
+  for (const name of Object.keys(env)) if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(name)) delete env[name];
+  return { ...env, ...MOVE_CHECK_GIT_ENV };
+}
+
 /** What the machine that has the agent tells the machine that would receive it. */
 export interface MoveAgentFacts {
   id: string;
@@ -151,16 +171,17 @@ const MOVE_GIT_GROUP_EXIT_WAIT_MS = 2_000;
  * The merge base of agent `id`'s branch with the repo's main branch: `main`,
  * or `master` only when git lists no `main`. The branch, not the worktree's
  * HEAD, since the branch is what a move carries (an agent mid-rebase has
- * another HEAD). Null when the branches cannot be listed, neither exists, or
- * they share no history.
+ * another HEAD), asked in the registered checkout, where a carry builds its
+ * bundle. Null when the branches cannot be listed, neither exists, or they
+ * share no history.
  */
-async function mergeBase(worktree: string, id: string, deps: Pick<MoveCheckDeps, "run">, signal?: AbortSignal): Promise<string | null> {
-  const listed = await deps.run(["git", "-C", worktree, "for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/heads/master"], signal);
+async function mergeBase(repoPath: string, id: string, deps: Pick<MoveCheckDeps, "run">, signal?: AbortSignal): Promise<string | null> {
+  const listed = await deps.run(["git", "-C", repoPath, "for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/heads/master"], signal);
   if (listed.exitCode !== 0) return null;
   const refs = listed.stdout.split("\n");
   const ref = ["refs/heads/main", "refs/heads/master"].find(name => refs.includes(name));
   if (!ref) return null;
-  const result = await deps.run(["git", "-C", worktree, "merge-base", agentBranchRef(id), ref], signal);
+  const result = await deps.run(["git", "-C", repoPath, "merge-base", agentBranchRef(id), ref], signal);
   const base = result.stdout.trim();
   return result.exitCode === 0 && OBJECT_ID.test(base) ? base : null;
 }
@@ -222,9 +243,9 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
     problems.push(`${agent.id} manages ${managed.join(", ")}: merge, retire or reassign ${managed.length === 1 ? "it" : "them"} first`);
   }
   signal?.throwIfAborted();
-  const base = meta.worktree === false ? null : await mergeBase(worktree, agent.id, deps, signal);
+  const base = meta.worktree === false ? null : await mergeBase(agent.repoPath, agent.id, deps, signal);
   signal?.throwIfAborted();
-  const history = base === null ? [] : await sampleBaseHistory(deps.run, worktree, base, signal);
+  const history = base === null ? [] : await sampleBaseHistory(deps.run, agent.repoPath, base, signal);
   signal?.throwIfAborted();
   if (base === null && meta.worktree !== false) problems.push("Could not find the agent's merge base with main");
   if (meta.manager) warnings.push(`${agent.id} would no longer be managed by ${meta.manager}`);
@@ -479,7 +500,7 @@ async function localRetirementProblem(agentDir: string, worktree: string, signal
       if (!info.isFile()) throw new Error(`unsupported untracked file type: ${relativePath}`);
       try { await (await open(source, "r")).close(); }
       catch { throw new Error(`untracked file cannot be read: ${relativePath}`); }
-    }, { signal, env: { ...process.env, ...MOVE_CHECK_GIT_ENV } });
+    }, { signal, env: moveGitEnv() });
     return null;
   } catch (err) {
     signal?.throwIfAborted();
@@ -520,7 +541,7 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
       signal?.throwIfAborted();
       try {
         // The check asks what is here: see MOVE_CHECK_GIT_ENV.
-        const env = cmd[0] === "git" ? { ...process.env, ...MOVE_CHECK_GIT_ENV } : undefined;
+        const env = cmd[0] === "git" ? moveGitEnv() : undefined;
         // Its own process group: a stop takes git's helpers (pack-objects,
         // index-pack) with it, which could otherwise run on and hold the pipes.
         const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore", env, detached: true });

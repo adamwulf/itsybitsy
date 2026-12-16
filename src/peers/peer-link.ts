@@ -2003,7 +2003,7 @@ export interface PeerResponderDeps {
    * (`stillPaired`), kept under the hidden ref. Without it the frame is refused.
    */
   receiveMoveBundle?(header: MoveBundleHeader, body: Pick<PairStream, "read">, options: FileBodyOptions,
-    stillPaired: () => Promise<boolean>): Promise<CarriedCommits>;
+    stillPaired: () => Promise<boolean>, received: () => Promise<void>): Promise<CarriedCommits>;
   /** A bundle of one of this machine's agents for a `move-bundle-fetch` (`bundleAgentCommits`). Without it the request is refused. */
   bundleAgentCommits?(request: MoveBundleRequest, signal: AbortSignal): Promise<BuiltBundle>;
   /** One bundle carried at a time, pushed in or fetched out, shared by all connections. */
@@ -2725,9 +2725,13 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
             peerId: conn.remoteId, peerName: acceptedPeerName, op: MOVE_BUNDLE_OP, direction: "from", files: 1, bytes: header.size,
           });
           try {
-            // The ref changes only while the pairing holds (receiveMoveBundle asks right before).
+            // The ref changes only while the pairing holds (receiveMoveBundle asks
+            // right before). Once the body is in, a newline (JSON whitespace in
+            // the reply) starts the sender's wait again for the store, which a
+            // slow link's last window can otherwise use up.
             const carried = await deps.receiveMoveBundle(header, reader, { ...options, signal, onProgress: bytes => transfer?.progress(bytes) },
-              async () => await readPeerName() !== null);
+              async () => await readPeerName() !== null,
+              () => writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal));
             transfer?.ok();
             reply = encodeJson({ op: MOVE_BUNDLE_OP, ok: true, ...carried });
             deps.log(`peer link: ${singleLine(acceptedPeerName)} carried the commits of ${header.id} into ${header.repo} (${carried.head.slice(0, 10)})`);
@@ -2946,7 +2950,7 @@ async function serveMoveBundleFetch(request: PeerRequest, { conn, stream, deps, 
     bundle = await deps.bundleAgentCommits(parsed, signal);
     // Everything that can fail before the reply's first byte, so its failure is a refusal.
     const body = bundle.file === null ? null : { handle: handle = await open(bundle.file, "r"), size: bundle.size };
-    const sha256 = body && await hashFile(body, signal);
+    const { sha256 } = bundle;
     if (await stillPaired() === null) return;
     writing = true;
     const options = { signal, setTimer: deps.setTimer };

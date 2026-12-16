@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, open, realpath, rm } from "fs/promises";
+import { mkdtemp, realpath, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import type { Agent } from "../agents";
 import type { RepoEntry } from "../registry";
-import { hashFile } from "./attachment-manifest";
 import { irohAddonLoaderCtx } from "./iroh";
 import { bundleAgentCommits, MOVE_BUNDLE_OP, MOVE_BUNDLE_PHASE_DEADLINE_MS, pullAgentBundle, receiveMoveBundle, type MoveBundleDeps } from "./move-bundle";
 import { importAgentBundle, incomingCommitsRef, type RunCommand } from "./move-commits";
 import { PEER_CLOSE, PeerErrorReply, requestMoveBundle, requestMoveBundleFetch, serveTrustedConnection } from "./peer-link";
+import { encodeFrameHeader } from "./send-frame";
 import { createFakeClock, createMemoryLink } from "./test-pair-transport";
 
 const ID_A = "a1".repeat(32);
@@ -80,7 +80,7 @@ function serve(repoPath: string) {
     now: clock.now,
     peerName: async () => "Alice",
     snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
-    receiveMoveBundle: (header, body, options, stillPaired) => receiveMoveBundle(header, body, options, stillPaired, deps),
+    receiveMoveBundle: (header, body, options, stillPaired, received) => receiveMoveBundle(header, body, options, stillPaired, deps, received),
     bundleAgentCommits: (request, signal) => bundleAgentCommits(request, deps, signal),
     log: line => logs.push(line),
   });
@@ -95,14 +95,35 @@ describe("carrying commits over the trusted link", () => {
     try {
       const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
       try {
-        const handle = await open(bundle.file!, "r");
-        const sha256 = await hashFile({ handle, size: bundle.size }).finally(() => handle.close());
-        const carried = await requestMoveBundle(side.link.a, { op: MOVE_BUNDLE_OP, repo: "APP", id: "worker-1", size: bundle.size, sha256 },
+        const carried = await requestMoveBundle(side.link.a, { op: MOVE_BUNDLE_OP, repo: "APP", id: "worker-1", size: bundle.size, sha256: bundle.sha256! },
           bundle.dir, "laptop-b", side.clock.setTimer);
         expect(carried).toEqual({ head, ref: incomingCommitsRef("worker-1") });
       } finally { await bundle.cleanup(); }
       expect(await git(target, "rev-parse", incomingCommitsRef("worker-1"))).toBe(head);
       expect(side.logs).toContain(`peer link: Alice carried the commits of worker-1 into APP (${head.slice(0, 10)})`);
+    } finally {
+      side.link.a.close(PEER_CLOSE.done, "done");
+      await side.done;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the receiver says the body is in before it stores it, so the sender's wait starts again for the store", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    const { source, target, main, head } = await machines(dir);
+    const side = serve(target);
+    try {
+      const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
+      try {
+        const stream = await side.link.a.openBi();
+        await stream.writeAll(encodeFrameHeader({ op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", size: bundle.size, sha256: bundle.sha256 }));
+        await stream.writeAll(new Uint8Array(await Bun.file(bundle.file!).arrayBuffer()));
+        await stream.finish();
+        const reply = await stream.readToEnd(4096);
+        // A newline first (JSON whitespace), then the reply.
+        expect(reply[0]).toBe(0x0a);
+        expect(JSON.parse(new TextDecoder().decode(reply))).toEqual({ op: MOVE_BUNDLE_OP, ok: true, head, ref: incomingCommitsRef("worker-1") });
+      } finally { await bundle.cleanup(); }
     } finally {
       side.link.a.close(PEER_CLOSE.done, "done");
       await side.done;

@@ -6,6 +6,8 @@
  * it. Nothing is pushed or pulled, and no branch is left on any remote.
  */
 
+import { open, stat } from "fs/promises";
+
 /** A git or other command, stopped when `signal` aborts. */
 export type RunCommand = (cmd: string[], signal?: AbortSignal) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
 
@@ -35,9 +37,14 @@ export async function sampleBaseHistory(run: RunCommand, gitDir: string, base: s
   return sample;
 }
 
-/** Whether `repoPath` has commit `commit`, asked without fetching it (the caller's env turns lazy fetching off). */
+/**
+ * Whether `repoPath` has commit `commit`, that very object (a tag naming a
+ * commit is not one), asked without fetching it (the caller's env turns lazy
+ * fetching off).
+ */
 export async function hasCommit(run: RunCommand, repoPath: string, commit: string, signal?: AbortSignal): Promise<boolean> {
-  return (await run(["git", "-C", repoPath, "cat-file", "-e", `${commit}^{commit}`], signal)).exitCode === 0;
+  const typed = await run(["git", "-C", repoPath, "cat-file", "-t", commit], signal);
+  return typed.exitCode === 0 && typed.stdout.trim() === "commit";
 }
 
 /**
@@ -76,38 +83,76 @@ async function bundleHead(run: RunCommand, repoPath: string, id: string, file: s
   return match[1]!;
 }
 
+/** How often a bundle being written is measured against {@link MAX_MOVE_BUNDLE_BYTES}. */
+const BUNDLE_SIZE_POLL_MS = 100;
+
+/** `git merge-base --is-ancestor`: 0 yes, 1 no, anything else git's own failure. */
+const isAncestor = async (run: RunCommand, repoPath: string, older: string, newer: string, signal?: AbortSignal) =>
+  (await run(["git", "-C", repoPath, "merge-base", "--is-ancestor", older, newer], signal)).exitCode;
+
 /**
  * Bundle agent `id`'s branch in `repoPath`, with every commit after `shared`,
- * into `file`. `shared` must be in the branch's history. `empty` (and no
- * file) when the branch adds no commit after `shared`, which the receiving
- * machine then already has. The head is the one the bundle holds: the branch
- * can move while git packs it.
+ * into `file`. `shared` must be a commit in the branch's history. `empty`
+ * (and no file) when the branch adds no commit after `shared`, which the
+ * receiving machine then already has. The head is the one the bundle holds:
+ * the branch can move while git packs it, so it is checked again. A bundle
+ * that grows past {@link MAX_MOVE_BUNDLE_BYTES} while git writes it is stopped.
  */
 export async function createAgentBundle(run: RunCommand, repoPath: string, id: string, shared: string, file: string,
   signal?: AbortSignal): Promise<{ head: string; empty: boolean }> {
   const ref = agentBranchRef(id);
   const tip = (await run(["git", "-C", repoPath, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], signal)).stdout.trim();
   if (!OBJECT_ID.test(tip)) throw new Error(`Branch agent/${id} was not found`);
-  // `merge-base --is-ancestor` exits 1 for "no"; any other failure is git's.
-  const covered = (await run(["git", "-C", repoPath, "merge-base", "--is-ancestor", tip, shared], signal)).exitCode;
+  if (!await hasCommit(run, repoPath, shared, signal)) throw new Error(`Commit ${shared.slice(0, 10)} is not in the history of agent/${id}`);
+  const covered = await isAncestor(run, repoPath, tip, shared, signal);
   if (covered === 0) return { head: tip, empty: true };
-  const behind = covered === 1 ? (await run(["git", "-C", repoPath, "merge-base", "--is-ancestor", shared, tip], signal)).exitCode : covered;
+  const behind = covered === 1 ? await isAncestor(run, repoPath, shared, tip, signal) : covered;
   if (behind === 1) throw new Error(`Commit ${shared.slice(0, 10)} is not in the history of agent/${id}`);
   if (behind !== 0) throw new Error(`Could not find commit ${shared.slice(0, 10)} in the history of agent/${id}`);
-  // The new objects' size on disk, before git writes a bundle of them (git
-  // 2.38 and later; an older git leaves the check to the finished file).
-  const usage = await run(["git", "-C", repoPath, "rev-list", "--objects", "--disk-usage", tip, `^${shared}`], signal);
-  if (usage.exitCode === 0 && Number(usage.stdout.trim()) > MAX_MOVE_BUNDLE_BYTES) throw new Error(bundleTooLarge(id));
-  const made = await run(["git", "-C", repoPath, "bundle", "create", "-q", file, ref, `^${shared}`], signal);
+  // Git writes the bundle to `<file>.lock`, then renames it.
+  const tooLarge = new AbortController();
+  const measure = setInterval(() => {
+    for (const path of [file, `${file}.lock`]) {
+      void stat(path).then(info => { if (info.size > MAX_MOVE_BUNDLE_BYTES) tooLarge.abort(new Error(bundleTooLarge(id))); }, () => {});
+    }
+  }, BUNDLE_SIZE_POLL_MS);
+  let made: Awaited<ReturnType<RunCommand>>;
+  try {
+    made = await run(["git", "-C", repoPath, "bundle", "create", "-q", file, ref, `^${shared}`],
+      signal ? AbortSignal.any([signal, tooLarge.signal]) : tooLarge.signal);
+  } finally { clearInterval(measure); }
+  if (tooLarge.signal.aborted) throw tooLarge.signal.reason;
   if (made.exitCode !== 0) throw new Error(`Could not bundle the commits of ${id}`);
-  return { head: await bundleHead(run, repoPath, id, file, signal), empty: false };
+  const head = await bundleHead(run, repoPath, id, file, signal);
+  if (head !== tip && await isAncestor(run, repoPath, shared, head, signal) !== 0) {
+    throw new Error(`Branch agent/${id} changed while it was bundled; try again`);
+  }
+  return { head, empty: false };
+}
+
+/**
+ * Whether bundle `file` says it leaves objects out (a v3 `@filter` line):
+ * the receiving repo would record a promisor pack for them. A move never
+ * makes one.
+ */
+async function isFilteredBundle(file: string): Promise<boolean> {
+  const handle = await open(file, "r");
+  try {
+    const { buffer, bytesRead } = await handle.read(Buffer.alloc(64 * 1024), 0, 64 * 1024, 0);
+    // The header ends at its first blank line; the pack follows.
+    const header = buffer.subarray(0, bytesRead).toString("latin1").split("\n\n")[0]!;
+    return header.split("\n").some(line => line.startsWith("@filter"));
+  } finally { await handle.close(); }
 }
 
 export interface ImportOptions {
-  /** The head the other machine announced; a bundle that holds another is refused before any ref changes. */
+  /** The head the other machine announced; a bundle that holds another is refused before anything is stored. */
   expectedHead?: string;
-  /** Run right before the ref is updated, every check passed: a pairing or requester that is gone throws. */
-  beforeUpdate?: () => Promise<void>;
+  /**
+   * Run before anything is stored and again right before the ref is
+   * updated: a pairing or requester that is gone throws.
+   */
+  allowed?: () => Promise<void>;
 }
 
 /**
@@ -116,26 +161,31 @@ export interface ImportOptions {
  * Returns that head. The repo must have every commit the bundle starts from.
  * `git bundle unbundle` only adds the objects: unlike a fetch, it touches no
  * other ref, no submodule and no remote. The head must then be a commit whose
- * history is all here, and only then does the ref change.
+ * objects are all here, down to the history the repo's refs already hold (a
+ * partial clone's own missing objects stay missing, as under its other
+ * commits), and only then does the ref change, with no hook run.
  */
 export async function importAgentBundle(run: RunCommand, repoPath: string, id: string, file: string, options: ImportOptions = {},
   signal?: AbortSignal): Promise<string> {
+  if (await isFilteredBundle(file)) throw new Error(`The bundle of ${id} leaves objects out`);
   if ((await run(["git", "-C", repoPath, "bundle", "verify", "-q", file], signal)).exitCode !== 0) {
     throw new Error("The bundle starts from commits this repo does not have");
   }
   const head = await bundleHead(run, repoPath, id, file, signal);
   const whole = `The commits of ${id} did not arrive whole`;
   if (options.expectedHead !== undefined && head !== options.expectedHead) throw new Error(whole);
+  await options.allowed?.();
+  signal?.throwIfAborted();
   if ((await run(["git", "-C", repoPath, "bundle", "unbundle", file], signal)).exitCode !== 0) {
     throw new Error(`Could not store the commits of ${id} from the bundle`);
   }
-  if ((await run(["git", "-C", repoPath, "cat-file", "-t", head], signal)).stdout.trim() !== "commit") throw new Error(whole);
-  // Every object the head reaches, down to the history the repo's refs already hold.
+  if (!await hasCommit(run, repoPath, head, signal)) throw new Error(whole);
   if ((await run(["git", "-C", repoPath, "rev-list", "--objects", "--quiet", head, "--not", "--all"], signal)).exitCode !== 0) throw new Error(whole);
-  await options.beforeUpdate?.();
+  await options.allowed?.();
   signal?.throwIfAborted();
   const target = incomingCommitsRef(id);
-  if ((await run(["git", "-C", repoPath, "update-ref", target, head], signal)).exitCode !== 0) {
+  // No reference-transaction hook: a carry writes this one ref and nothing else.
+  if ((await run(["git", "-c", "core.hooksPath=/dev/null", "-C", repoPath, "update-ref", target, head], signal)).exitCode !== 0) {
     throw new Error(`Could not keep the commits of ${id} as ${target}`);
   }
   return head;

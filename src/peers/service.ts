@@ -76,13 +76,11 @@ import { finishRecovery, sweepDiffCopies, sweepOutgoingDirectories } from "./tra
 import { createPeerOutboxPoll, type pollPeerOutbox } from "./peer-outbox";
 import type { AttachmentEntry, SendHeader } from "./send-frame";
 import { PEER_CLOSE, cleanRemoteText, closeQuietly, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestMergePush, requestMoveBundle, requestMoveBundleFetch, requestMoveCheck, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
-import { acceptMoveCheck, localMoveCheckDeps, type MoveCheckDeps, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
+import { acceptMoveCheck, localMoveCheckDeps, MOVE_COMMITS_INTERRUPTED, type MoveCheckDeps, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
 import {
   bundleAgentCommits, MOVE_BUNDLE_FETCH_OP, MOVE_BUNDLE_OP, pullAgentBundle, receiveMoveBundle,
   type CarriedCommits, type MoveBundleDeps, type MoveBundleRequest, type MoveCommitsRequest,
 } from "./move-bundle";
-import { hashFile as hashBundleFile } from "./attachment-manifest";
-import { open as openBundle } from "node:fs/promises";
 import type { RemoteSnapshotReply } from "./remote-snapshot";
 import { createMessageReceiver, targetLabel } from "./receive-message";
 import { createAttachmentReceiver, totalBytes } from "./receive-attachments";
@@ -1248,19 +1246,20 @@ export class PeerService {
       if (direction === "pull") return await this.pullMoveCommits(peerId, name, machine, conn, wanted, deps, transfer);
       const bundle = await bundleAgentCommits(wanted, deps, transfer?.signal, this.deps.setTimer);
       try {
-        if (bundle.file === null) return { head: bundle.head, ref: null };
-        const handle = await openBundle(bundle.file, "r");
-        let sha256: string;
-        try { sha256 = await hashBundleFile({ handle, size: bundle.size }, transfer?.signal); }
-        finally { await handle.close(); }
-        const header = { op: MOVE_BUNDLE_OP, repo: wanted.repo, id: wanted.id, size: bundle.size, sha256 } as const;
-        const carried = await this.transfers.track({ peerId, peerName: name, op: MOVE_BUNDLE_OP, direction: "to", files: 1, bytes: bundle.size },
-          progress => requestMoveBundle(conn, header, bundle.dir, machine, this.deps.setTimer, reportingTo(progress, transfer)));
-        if (carried.ref === null || carried.head !== bundle.head) throw new Error(`${machine} did not keep the commits of ${wanted.id} it was sent`);
-        return carried;
+        if (bundle.file === null || bundle.sha256 === null) return { head: bundle.head, ref: null };
+        const header = { op: MOVE_BUNDLE_OP, repo: wanted.repo, id: wanted.id, size: bundle.size, sha256: bundle.sha256 } as const;
+        return await this.transfers.track({ peerId, peerName: name, op: MOVE_BUNDLE_OP, direction: "to", files: 1, bytes: bundle.size }, async progress => {
+          const carried = await requestMoveBundle(conn, header, bundle.dir, machine, this.deps.setTimer, reportingTo(progress, transfer));
+          if (carried.ref === null || carried.head !== bundle.head) throw new Error(`${machine} did not keep the commits of ${wanted.id} it was sent`);
+          return carried;
+        });
       } finally {
         await bundle.cleanup();
       }
+    } catch (err) {
+      // This ib watch stopping is its own failure, not the paired machine's.
+      if (this.shuttingDown) throw new Error(MOVE_COMMITS_INTERRUPTED, { cause: err });
+      throw err;
     } finally { slot.busy = false; }
   }
 
@@ -1276,7 +1275,7 @@ export class PeerService {
         onProgress: bytes => { active?.progress(bytes); transfer?.onProgress?.(bytes); },
       }), {
         signal: transfer?.signal, setTimer: this.deps.setTimer,
-        beforeUpdate: async () => {
+        allowed: async () => {
           await transfer?.verifyClient?.();
           transfer?.signal?.throwIfAborted();
           if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
@@ -1775,8 +1774,8 @@ export class PeerService {
           lifecycle: this.deps.remoteLifecycle && ((request, readPeerName) =>
             acceptRemoteLifecycle(request, readPeerName, this.deps.remoteLifecycle!, this.deps.log)),
           moveCheck: this.deps.moveCheck && (async (request, signal) => acceptMoveCheck(request, await this.deps.moveCheck!(), signal)),
-          receiveMoveBundle: this.deps.moveBundles && (async (header, body, options, stillPaired) =>
-            receiveMoveBundle(header, body, options, stillPaired, await this.deps.moveBundles!())),
+          receiveMoveBundle: this.deps.moveBundles && (async (header, body, options, stillPaired, received) =>
+            receiveMoveBundle(header, body, options, stillPaired, await this.deps.moveBundles!(), received)),
           bundleAgentCommits: this.deps.moveBundles && (async (request, signal) =>
             bundleAgentCommits(request, await this.deps.moveBundles!(), signal, this.deps.setTimer)),
           notifyMergePush: (peerId, result, signal) => this.notifyMergePush(peerId, result, signal),

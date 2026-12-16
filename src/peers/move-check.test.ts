@@ -88,8 +88,8 @@ function deps(options: {
 }
 
 const worktreeOf = (id: string) => `${REPO.path}/.itsybitsy/agents/${id}/repo`;
-const branches = (id: string) => `git -C ${worktreeOf(id)} for-each-ref --format=%(refname) refs/heads/main refs/heads/master`;
-const mergeBase = (id: string, branch = "main") => `git -C ${worktreeOf(id)} merge-base refs/heads/agent/${id} refs/heads/${branch}`;
+const branches = (_id: string) => `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads/main refs/heads/master`;
+const mergeBase = (id: string, branch = "main") => `git -C ${REPO.path} merge-base refs/heads/agent/${id} refs/heads/${branch}`;
 const movable = (id: string) => ({
   [branches(id)]: { stdout: "refs/heads/main\n", exitCode: 0 },
   [mergeBase(id)]: { stdout: `${BASE}\n`, exitCode: 0 },
@@ -108,7 +108,7 @@ describe("checkMoveSource", () => {
   test("samples the merge base's first-parent history at distances 1, 2, 4, … for the receiving machine", async () => {
     const worker = agent("worker-1");
     const line = Array.from({ length: 6 }, (_, n) => n.toString(16).repeat(40));
-    const revList = `git -C ${worktreeOf("worker-1")} rev-list --first-parent --max-count=1025 ${BASE}`;
+    const revList = `git -C ${REPO.path} rev-list --first-parent --max-count=1025 ${BASE}`;
     const { deps: d } = deps({ agents: [worker], commands: { ...movable("worker-1"), [revList]: { stdout: `${line.join("\n")}\n`, exitCode: 0 } } });
     // The line ends inside the reach: its root comes last.
     expect((await checkMoveSource(worker, d)).agent?.history).toEqual([line[1]!, line[2]!, line[4]!, line[5]!]);
@@ -122,7 +122,7 @@ describe("checkMoveSource", () => {
     } });
     expect((await checkMoveSource(worker, d)).agent?.base).toBe(BASE);
     expect(ran).toEqual([branches("worker-1"), mergeBase("worker-1", "master"),
-      `git -C ${worktreeOf("worker-1")} rev-list --first-parent --max-count=1025 ${BASE}`]);
+      `git -C ${REPO.path} rev-list --first-parent --max-count=1025 ${BASE}`]);
 
     // A main that shares no history with the agent is not replaced by master,
     // and branches git cannot list are not taken as no main.
@@ -212,10 +212,10 @@ describe("checkMoveSource", () => {
 
 describe("checkMoveTarget", () => {
   const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE, history: [] };
-  const catFile = `git -C ${REPO.path} cat-file -e ${BASE}^{commit}`;
+  const catFile = `git -C ${REPO.path} cat-file -t ${BASE}`;
   const branch = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads/agent`;
   const tmux = "tmux has-session -t =itsybitsy-rid-worker-1:";
-  const ready = { [catFile]: { exitCode: 0 }, [branch]: { exitCode: 0 } };
+  const ready = { [catFile]: { stdout: "commit\n", exitCode: 0 }, [branch]: { exitCode: 0 } };
 
   test("a free id in the same registered repo with the merge base present is ready, the repo matched ignoring case", async () => {
     const { deps: d, ran } = deps({ commands: ready });
@@ -270,8 +270,8 @@ describe("checkMoveTarget", () => {
   test("a merge base missing here is carried by a move from the newest sampled commit here; none shared is a problem", async () => {
     const older = "a".repeat(40);
     const oldest = "b".repeat(40);
-    const has = (commit: string) => `git -C ${REPO.path} cat-file -e ${commit}^{commit}`;
-    const carried = deps({ commands: { [branch]: { exitCode: 0 }, [has(oldest)]: { exitCode: 0 } } });
+    const has = (commit: string) => `git -C ${REPO.path} cat-file -t ${commit}`;
+    const carried = deps({ commands: { [branch]: { exitCode: 0 }, [has(oldest)]: { stdout: "commit\n", exitCode: 0 } } });
     expect(await checkMoveTarget({ ...facts, history: [older, oldest] }, carried.deps)).toEqual({
       problems: [],
       warnings: [`app here lacks the agent's merge base ${BASE.slice(0, 10)}: a move carries it, with the commits after ${oldest.slice(0, 10)}`],

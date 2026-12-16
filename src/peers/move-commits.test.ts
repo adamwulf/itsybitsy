@@ -136,17 +136,37 @@ describe("the commits a move carries", () => {
       expect(await createAgentBundle(run, repo, "worker-1", commits[3]!, file)).toEqual({ head, empty: false });
       // Another head than the one announced: refused before any ref changes.
       await expect(importAgentBundle(run, clone, "worker-1", file, { expectedHead: commits[3]! })).rejects.toThrow("The commits of worker-1 did not arrive whole");
-      // A pairing gone right before the update: refused, nothing changed.
+      // A pairing gone before anything is stored: refused, nothing stored or changed.
       await expect(importAgentBundle(run, clone, "worker-1", file, {
-        beforeUpdate: async () => { throw new Error("Machine is no longer paired"); },
+        allowed: async () => { throw new Error("Machine is no longer paired"); },
+      })).rejects.toThrow("Machine is no longer paired");
+      expect((await run(["git", "-C", clone, "cat-file", "-e", head])).exitCode).not.toBe(0);
+      // Gone right before the update: the objects are stored, the ref is not changed.
+      let asked = 0;
+      await expect(importAgentBundle(run, clone, "worker-1", file, {
+        allowed: async () => { if (++asked === 2) throw new Error("Machine is no longer paired"); },
       })).rejects.toThrow("Machine is no longer paired");
       expect(await refs()).toEqual(refsBefore);
+      // The ref update runs no hook.
+      const hooks = join(clone, ".git", "hooks");
+      const marker = join(dir, "hook-ran");
+      await Bun.write(join(hooks, "reference-transaction"), `#!/bin/sh\ntouch '${marker}'\n`);
+      await run(["chmod", "+x", join(hooks, "reference-transaction")]);
       expect(await importAgentBundle(run, clone, "worker-1", file, { expectedHead: head })).toBe(head);
+      expect(await Bun.file(marker).exists()).toBe(false);
       expect(await refs()).toEqual([...refsBefore, `${incomingCommitsRef("worker-1")} ${head}`].sort());
       expect(await config()).toBe(configBefore);
-      // A start that is not in the agent's history is refused before anything is bundled.
+      // A start that is not in the agent's history is refused before anything is bundled, as is a tag naming a commit that is.
       await expect(createAgentBundle(run, repo, "worker-1", side, join(dir, "side.bundle")))
         .rejects.toThrow(`Commit ${side.slice(0, 10)} is not in the history of agent/worker-1`);
+      await git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "tag", "-a", "-m", "release", "v1", commits[3]!);
+      const tag = await git(repo, "rev-parse", "v1");
+      await expect(createAgentBundle(run, repo, "worker-1", tag, join(dir, "tag.bundle")))
+        .rejects.toThrow(`Commit ${tag.slice(0, 10)} is not in the history of agent/worker-1`);
+      // A bundle that says it leaves objects out is refused before git reads it.
+      const filtered = join(dir, "filtered.bundle");
+      await Bun.write(filtered, `# v3 git bundle\n@object-format=sha1\n@filter=blob:none\n${head} ${"refs/heads/agent/worker-1"}\n\nPACK`);
+      await expect(importAgentBundle(run, clone, "worker-1", filtered)).rejects.toThrow("The bundle of worker-1 leaves objects out");
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 

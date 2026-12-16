@@ -6,8 +6,9 @@ import { isStoredRepoName, type RepoEntry } from "../registry";
 import * as runtimeNames from "../runtime-names";
 import { isValidAgentId } from "../validation";
 import {
-  bundleTooLarge, createAgentBundle, importAgentBundle, incomingCommitsRef, MAX_MOVE_BUNDLE_BYTES, OBJECT_ID, type RunCommand,
+  bundleTooLarge, createAgentBundle, hasCommit, importAgentBundle, incomingCommitsRef, MAX_MOVE_BUNDLE_BYTES, OBJECT_ID, type RunCommand,
 } from "./move-commits";
+import { hashFile } from "./attachment-manifest";
 import { requireSendFin, streamFileBody, type FileBodyOptions } from "./send-frame";
 
 /**
@@ -83,17 +84,31 @@ const defaultTimer: Timer = (ms, callback) => {
   return () => clearTimeout(timer);
 };
 
-/** `work` under {@link MOVE_BUNDLE_PHASE_DEADLINE_MS}: past it, its git is stopped and it fails as `what` taking too long. */
+/**
+ * `work` under {@link MOVE_BUNDLE_PHASE_DEADLINE_MS}: past it, its git is
+ * stopped and it fails as `what` taking too long, even while a wait that
+ * cannot be stopped (a stalled file read) still holds it. A value it returns
+ * after that goes to `discard`. When `signal` stops it first, it fails with
+ * that signal's reason (ib watch shutting down), not as the git it stopped.
+ */
 export async function withinPhaseDeadline<T>(what: string, work: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal,
-  setTimer: Timer = defaultTimer): Promise<T> {
+  setTimer: Timer = defaultTimer, discard?: (late: T) => void): Promise<T> {
   const deadline = new AbortController();
   const stop = setTimer(MOVE_BUNDLE_PHASE_DEADLINE_MS,
     () => deadline.abort(new Error(`${what} took longer than ${MOVE_BUNDLE_PHASE_DEADLINE_MS / 1000} s`)));
+  const stopping = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+  const stopped = new Promise<never>((_, reject) => {
+    if (stopping.aborted) reject(stopping.reason);
+    else stopping.addEventListener("abort", () => reject(stopping.reason), { once: true });
+  });
+  stopped.catch(() => {});
+  const running = work(stopping);
+  running.then(value => { if (stopping.aborted) discard?.(value); }, () => {});
   try {
-    return await work(signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal);
+    return await Promise.race([running, stopped]);
   } catch (err) {
-    // A stopped git fails as itself; the deadline is why.
-    if (deadline.signal.aborted && !signal?.aborted) throw deadline.signal.reason;
+    if (signal?.aborted) throw signal.reason;
+    if (deadline.signal.aborted) throw deadline.signal.reason;
     throw err;
   } finally { stop(); }
 }
@@ -147,44 +162,53 @@ async function writeWhole(handle: FileHandle, chunk: Uint8Array): Promise<void> 
 
 /**
  * A built bundle: `file` (in a scratch folder, named `0`, as the peer link
- * streams a staged body) and its size, or no file when the branch adds no
- * commit after the shared one. `cleanup` removes the scratch folder.
+ * streams a staged body), its size and SHA-256, or no file (and size 0) when
+ * the branch adds no commit after the shared one. `cleanup` removes the
+ * scratch folder; it does not fail.
  */
-export interface BuiltBundle { head: string; file: string | null; size: number; dir: string; cleanup(): Promise<void> }
+export interface BuiltBundle { head: string; file: string | null; size: number; sha256: string | null; dir: string; cleanup(): Promise<void> }
+
+/** Remove a scratch folder. A failure leaves it to the next sweep: it must not turn a carry that happened into one that failed. */
+const removeScratch = (dir: string) => rm(dir, { recursive: true, force: true }).catch(() => {});
 
 /**
  * Bundle agent `id`'s commits after `shared`, on the machine that has the
- * agent, which must be a Claude agent (only those move), within the phase
- * deadline.
+ * agent, which must be a Claude agent (only those move). Everything from
+ * finding the repo to hashing the bundle is one phase, under its deadline.
  */
-export async function bundleAgentCommits(request: MoveBundleRequest, deps: MoveBundleDeps, signal?: AbortSignal,
+export function bundleAgentCommits(request: MoveBundleRequest, deps: MoveBundleDeps, signal?: AbortSignal,
   setTimer?: Timer): Promise<BuiltBundle> {
-  const repo = await registeredRepo(deps, request.repo, signal);
-  const { agent } = await deps.resolveAgent(request.id, repo);
-  if (!agent || agent.id !== request.id) throw new Error(`Agent not found: ${request.id}`);
-  const cli = metadataCli(agent.meta.model);
-  if (cli !== "claude") throw new Error(`Only Claude agents can move; ${agent.id} runs ${cli ?? "an unknown CLI"}`);
-  const dir = await bundleScratch(repo.path);
-  const cleanup = () => rm(dir, { recursive: true, force: true });
-  try {
-    const file = join(dir, "0");
-    const created = await withinPhaseDeadline(`Bundling the commits of ${request.id}`,
-      stopping => createAgentBundle(deps.run, repo.path, request.id, request.shared, file, stopping), signal, setTimer);
-    if (created.empty) return { head: created.head, file: null, size: 0, dir, cleanup };
-    const { size } = await stat(file);
-    if (size > MAX_MOVE_BUNDLE_BYTES) throw new Error(bundleTooLarge(request.id));
-    return { head: created.head, file, size, dir, cleanup };
-  } catch (err) {
-    await cleanup();
-    throw err;
-  }
+  return withinPhaseDeadline(`Bundling the commits of ${request.id}`, async stopping => {
+    const repo = await registeredRepo(deps, request.repo, stopping);
+    const { agent } = await deps.resolveAgent(request.id, repo);
+    stopping.throwIfAborted();
+    if (!agent || agent.id !== request.id) throw new Error(`Agent not found: ${request.id}`);
+    const cli = metadataCli(agent.meta.model);
+    if (cli !== "claude") throw new Error(`Only Claude agents can move; ${agent.id} runs ${cli ?? "an unknown CLI"}`);
+    const dir = await bundleScratch(repo.path);
+    const cleanup = () => removeScratch(dir);
+    try {
+      const file = join(dir, "0");
+      const created = await createAgentBundle(deps.run, repo.path, request.id, request.shared, file, stopping);
+      if (created.empty) return { head: created.head, file: null, size: 0, sha256: null, dir, cleanup };
+      const { size } = await stat(file);
+      if (size > MAX_MOVE_BUNDLE_BYTES) throw new Error(bundleTooLarge(request.id));
+      const handle = await open(file, "r");
+      let sha256: string;
+      try { sha256 = await hashFile({ handle, size }, stopping); } finally { await handle.close(); }
+      return { head: created.head, file, size, sha256, dir, cleanup };
+    } catch (err) {
+      await cleanup();
+      throw err;
+    }
+  }, signal, setTimer, late => void late.cleanup());
 }
 
 /**
  * Receive a bundle body into a scratch file, check its size and SHA-256, and
  * hand the file to `use` (then remove it). `body` ends at FIN after it.
  */
-export async function receiveBundleFile<T>(repoPath: string, size: number, sha256: string, body: Pick<FileBodyStream, "read">,
+async function receiveBundleFile<T>(repoPath: string, size: number, sha256: string, body: Pick<FileBodyStream, "read">,
   options: FileBodyOptions, use: (file: string) => Promise<T>): Promise<T> {
   const dir = await bundleScratch(repoPath);
   try {
@@ -197,7 +221,7 @@ export async function receiveBundleFile<T>(repoPath: string, size: number, sha25
     await requireSendFin(body, options);
     return await use(file);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await removeScratch(dir);
   }
 }
 
@@ -205,15 +229,17 @@ type FileBodyStream = { read(limit: number): Promise<Uint8Array> };
 
 /**
  * The receiving machine's side of a push: the header's repo must be
- * registered here once; the body is checked and stored, and the hidden ref
- * updated only while the pairing still holds.
+ * registered here once; the body is checked, `received` is called (the
+ * sender's wait then starts again, for the store), and the bundle is stored
+ * and the hidden ref updated only while the pairing still holds.
  */
 export async function receiveMoveBundle(header: MoveBundleHeader, body: FileBodyStream, options: FileBodyOptions,
-  stillPaired: () => Promise<boolean>, deps: MoveBundleDeps): Promise<CarriedCommits> {
+  stillPaired: () => Promise<boolean>, deps: MoveBundleDeps, received?: () => Promise<void>): Promise<CarriedCommits> {
   const repo = await registeredRepo(deps, header.repo, options.signal);
   return receiveBundleFile(repo.path, header.size, header.sha256, body, options, async file => {
+    await received?.();
     const head = await withinPhaseDeadline(`Storing the commits of ${header.id}`, stopping => importAgentBundle(deps.run, repo.path, header.id, file, {
-      beforeUpdate: async () => { if (!await stillPaired()) throw new Error("Machine is no longer paired"); },
+      allowed: async () => { if (!await stillPaired()) throw new Error("Machine is no longer paired"); },
     }, stopping), options.signal, options.setTimer);
     return { head, ref: incomingCommitsRef(header.id) };
   });
@@ -222,8 +248,8 @@ export async function receiveMoveBundle(header: MoveBundleHeader, body: FileBody
 export interface PullOptions {
   signal?: AbortSignal;
   setTimer?: Timer;
-  /** Run right before the hidden ref is updated: a pairing or requester that is gone throws. */
-  beforeUpdate?: () => Promise<void>;
+  /** Run before anything is stored and right before the hidden ref is updated: a pairing or requester that is gone throws. */
+  allowed?: () => Promise<void>;
 }
 
 /**
@@ -245,16 +271,17 @@ export async function pullAgentBundle(repoName: string, id: string, shared: stri
     try { announced = await fetch(chunk => writeWhole(handle, chunk)); }
     finally { await handle.close(); }
     if (announced.size === 0) {
-      const here = await deps.run(["git", "-C", repo.path, "merge-base", "--is-ancestor", announced.head, shared], signal);
-      if (here.exitCode !== 0) throw new Error(`The commits of ${id} are not all here (head ${announced.head.slice(0, 10)})`);
+      const here = await hasCommit(deps.run, repo.path, announced.head, signal)
+        && (await deps.run(["git", "-C", repo.path, "merge-base", "--is-ancestor", announced.head, shared], signal)).exitCode === 0;
+      if (!here) throw new Error(`The commits of ${id} are not all here (head ${announced.head.slice(0, 10)})`);
       return { head: announced.head, ref: null };
     }
     const head = await withinPhaseDeadline(`Storing the commits of ${id}`, stopping => importAgentBundle(deps.run, repo.path, id, file, {
-      expectedHead: announced.head, beforeUpdate: options.beforeUpdate,
+      expectedHead: announced.head, allowed: options.allowed,
     }, stopping), signal, options.setTimer);
     return { head, ref: incomingCommitsRef(id) };
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await removeScratch(dir);
   }
 }
 

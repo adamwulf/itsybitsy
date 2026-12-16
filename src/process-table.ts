@@ -9,6 +9,7 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
 import { constants } from "node:os";
 import { execFile } from "node:child_process";
+import { readlink, stat } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { runCmd, type SpawnFn } from "./types";
@@ -356,4 +357,83 @@ export async function readProcessCommands(wide = false): Promise<ProcessCommand[
     if (match && Number(match[1]) > 0 && match[2]!.trim()) commands.push({ pid: Number(match[1]), command: match[2]!.trim() });
   }
   return commands;
+}
+
+/** Direct children, optionally matched by a regular expression against their command line. */
+export async function readChildPids(parent: number, match?: string, spawn: SpawnFn = Bun.spawn): Promise<number[]> {
+  if (!validPid(parent)) return [];
+  if (process.platform === "darwin") {
+    const records = readDarwinProcessTable();
+    if (!records) return [];
+    const pattern = match === undefined ? null : new RegExp(match);
+    return [...records.values()]
+      .filter(row => row.ppid === parent && (!pattern || pattern.test(readProcessArgv(row.pid)?.join(" ") ?? "")))
+      .map(row => row.pid)
+      .sort((a, b) => a - b);
+  }
+  const result = await runCmd(spawn, ["pgrep", "-P", String(parent), ...(match === undefined ? [] : ["-f", match])]);
+  return result.exitCode === 0 ? result.stdout.split("\n").map(Number).filter(validPid) : [];
+}
+
+export interface ProcessCwd {
+  path: string;
+  inode: bigint | null;
+}
+
+/**
+ * Parse `lsof -Fpin` output into a pid → cwd map. A `p<pid>` line starts a
+ * process set, an `i<inode>` line gives the inode and an `n<path>` line the
+ * path of the current process's file; every other field lsof always emits
+ * (e.g. `f<fd>`) is ignored. The first `i` and `n` line of a process win. A
+ * process with no `n` line is absent from the map.
+ */
+function parseLsofCwds(stdout: string): Map<number, ProcessCwd> {
+  const cwds = new Map<number, ProcessCwd>();
+  const inodes = new Map<number, bigint>();
+  let currentPid: number | null = null;
+  for (const line of stdout.split("\n")) {
+    if (line.startsWith("p")) {
+      const pid = parseInt(line.slice(1), 10);
+      currentPid = isNaN(pid) ? null : pid;
+    } else if (currentPid === null) {
+      continue;
+    } else if (line.startsWith("i") && /^\d+$/.test(line.slice(1)) && !inodes.has(currentPid)) {
+      inodes.set(currentPid, BigInt(line.slice(1)));
+    } else if (line.startsWith("n") && !cwds.has(currentPid)) {
+      cwds.set(currentPid, { path: line.slice(1), inode: null });
+    }
+  }
+  for (const [pid, cwd] of cwds) cwd.inode = inodes.get(pid) ?? null;
+  return cwds;
+}
+
+/** Linux: a process's cwd from /proc/<pid>/cwd, or null when unreadable. */
+async function readProcCwd(pid: number): Promise<ProcessCwd | null> {
+  try {
+    const path = await readlink(`/proc/${pid}/cwd`);
+    let inode: bigint | null = null;
+    try {
+      inode = (await stat(`/proc/${pid}/cwd`, { bigint: true })).ino;
+    } catch { /* inode unknown: judged by the path alone */ }
+    return { path, inode };
+  } catch {
+    return null;
+  }
+}
+
+/** Create a cwd reader for the candidates from a process listing.
+ * Darwin reads the candidate cwd and inode in one lsof call, accepting partial
+ * output on exit 1. An escaped name is not a path we can safely check.
+ * Other platforms preserve their existing per-PID cwd read.
+ */
+export async function readProcessCwds(
+  pids: number[], spawn: SpawnFn = Bun.spawn,
+): Promise<(pid: number) => Promise<ProcessCwd | null>> {
+  if (process.platform !== "darwin") return readProcCwd;
+  const result = await runCmd(spawn, ["lsof", "-a", "-d", "cwd", "-p", pids.join(","), "-Fpin"]);
+  const cwds = parseLsofCwds(result.stdout);
+  return async pid => {
+    const cwd = cwds.get(pid);
+    return cwd && !/[\\^]/.test(cwd.path) ? cwd : null;
+  };
 }

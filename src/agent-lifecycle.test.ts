@@ -24,6 +24,7 @@ import {
   resetSandboxProxyKillForTesting,
   scanAndKillOrphans,
   orphanScanSpawnCtx,
+  orphanScanProcessCtx,
   isBunTestCommand,
 } from "./agent-lifecycle";
 import { isPidAliveCtx, killPidCtx, sleepMsCtx } from "./agents";
@@ -1138,16 +1139,11 @@ describe("agent-lifecycle", () => {
 
   // ── scanAndKillOrphans ─────────────────────────────────────────────────
   //
-  // The scan lists every process with ONE `ps -A -ww -o pid=,command=` call
-  // and, on darwin, reads every candidate PID's cwd + inode with ONE
-  // `lsof -a -d cwd -p <pid,pid,...> -Fpin` call. Both go through the
-  // orphanScanSpawnCtx stub and every signal through the terminateProcess
-  // seams, so no real process is listed or killed. process.platform is pinned
-  // to "darwin" so the lsof branch runs on any host. cwd existence and inodes
-  // are real: each test builds its directories under a temp root.
-  describe("scanAndKillOrphans — one ps call, one lsof call over all candidates", () => {
+  // The scan uses an injected snapshot and reads candidate cwd/inodes in one lsof call.
+  // All signals are stubbed, and cwd existence is checked under a temporary root.
+  describe("scanAndKillOrphans", () => {
     const originalPlatform = process.platform;
-    const PS_ARGV = ["ps", "-A", "-ww", "-o", "pid=,command="];
+    let listings = 0;
     let root = "";
     let agentsDir = "";
     let logPath = "";
@@ -1158,10 +1154,15 @@ describe("agent-lifecycle", () => {
     let ignoresTerm = new Set<number>();
 
     type Reply = { stdout: string; exitCode: number };
-    function stubSpawn(ps: Reply, lsof: Reply): void {
+    function stubScan(commands: Array<{ pid: number; command: string }> | Error, lsof: Reply): void {
+      orphanScanProcessCtx.set(async () => {
+        listings++;
+        if (commands instanceof Error) throw commands;
+        return commands;
+      });
       orphanScanSpawnCtx.set((cmd: string[]) => {
         calls.push(cmd);
-        const reply = cmd[0] === "ps" ? ps : cmd[0] === "lsof" ? lsof : { stdout: "", exitCode: 1 };
+        const reply = cmd[0] === "lsof" ? lsof : { stdout: "", exitCode: 1 };
         return {
           stdout: new Response(reply.stdout).body!,
           stderr: new Response("").body!,
@@ -1170,9 +1171,8 @@ describe("agent-lifecycle", () => {
       });
     }
 
-    /** `ps -o pid=,command=` output: right-aligned PIDs, as ps prints them. */
-    function psOutput(entries: Array<[number, string]>): Reply {
-      return { stdout: entries.map(([pid, command]) => `${String(pid).padStart(5)} ${command}`).join("\n"), exitCode: 0 };
+    function commands(entries: Array<[number, string]>) {
+      return entries.map(([pid, command]) => ({ pid, command }));
     }
 
     /** One process set of `lsof -Fpin` output; inode null leaves out the `i` line. */
@@ -1197,6 +1197,7 @@ describe("agent-lifecycle", () => {
       logPath = join(root, "watch.log");
       setWatchLogPath(logPath);
       calls = [];
+      listings = 0;
       signals = [];
       alive = new Set<number>();
       ignoresTerm = new Set<number>();
@@ -1214,6 +1215,7 @@ describe("agent-lifecycle", () => {
     afterEach(async () => {
       Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
       orphanScanSpawnCtx.reset();
+      orphanScanProcessCtx.reset();
       isPidAliveCtx.reset();
       killPidCtx.reset();
       sleepMsCtx.reset();
@@ -1222,12 +1224,12 @@ describe("agent-lifecycle", () => {
       await rm(root, { recursive: true, force: true });
     });
 
-    test("spawns ps once and lsof once, with only the candidate PIDs comma-joined and -Fpin", async () => {
+    test("reads one process snapshot and calls lsof once, with only the candidate PIDs comma-joined and -Fpin", async () => {
       const claudePids = [11, 22, 33, 44, 55, 66];
       // Every candidate sits in a live directory outside any agents dir.
       const rootInode = await inodeOf(root);
-      stubSpawn(
-        psOutput([
+      stubScan(
+        commands([
           [1, "/sbin/launchd"],
           ...claudePids.map((p): [number, string] => [p, `claude --resume session-${p}`]),
           [77, "/usr/libexec/trustd"],
@@ -1238,7 +1240,8 @@ describe("agent-lifecycle", () => {
       );
 
       expect(await scanAndKillOrphans()).toBe(0);
-      expect(calls).toEqual([PS_ARGV, lsofArgv([...claudePids, 88])]);
+      expect(listings).toBe(1);
+      expect(calls).toEqual([lsofArgv([...claudePids, 88])]);
       expect(signals).toEqual([]);
     });
 
@@ -1246,8 +1249,8 @@ describe("agent-lifecycle", () => {
       alive = new Set([201, 202]);
       const goneCwd = join(agentsDir, "agent-gone", "repo");
       const gone2Cwd = join(agentsDir, "agent-gone2", "repo", "src");
-      stubSpawn(
-        psOutput([[201, "claude --resume a"], [202, "/usr/local/bin/claude --session-id b"]]),
+      stubScan(
+        commands([[201, "claude --resume a"], [202, "/usr/local/bin/claude --session-id b"]]),
         { stdout: `${lsofSet(201, goneCwd)}\n${lsofSet(202, gone2Cwd)}`, exitCode: 0 },
       );
 
@@ -1271,8 +1274,8 @@ describe("agent-lifecycle", () => {
       const outsideCwd = join(root, "elsewhere");
       const liveCwd = join(agentsDir, "agent-live", "repo");
       const goneCwd = join(agentsDir, "agent-gone", "repo");
-      stubSpawn(
-        psOutput([101, 102, 103, 104, 105].map((p): [number, string] => [p, `claude --resume s${p}`])),
+      stubScan(
+        commands([101, 102, 103, 104, 105].map((p): [number, string] => [p, `claude --resume s${p}`])),
         {
           // 104 has a p line but no n line; 105 is not listed at all.
           stdout: `${lsofSet(101, outsideCwd)}\n${lsofSet(102, liveCwd)}\n${lsofSet(103, goneCwd)}\np104\nfcwd`,
@@ -1288,22 +1291,23 @@ describe("agent-lifecycle", () => {
     });
 
     test("non-zero lsof exit with partial output still processes the listed PIDs", async () => {
-      // 301 exited between ps and lsof: lsof exits 1 but still prints 302.
+      // 301 exited between the snapshot and lsof: lsof exits 1 but still prints 302.
       alive = new Set([302]);
       const goneCwd = join(agentsDir, "agent-gone", "repo");
-      stubSpawn(
-        psOutput([[301, "claude --resume x"], [302, "claude --resume y"]]),
+      stubScan(
+        commands([[301, "claude --resume x"], [302, "claude --resume y"]]),
         { stdout: lsofSet(302, goneCwd), exitCode: 1 },
       );
 
       expect(await scanAndKillOrphans()).toBe(1);
-      expect(calls).toEqual([PS_ARGV, lsofArgv([301, 302])]);
+      expect(listings).toBe(1);
+      expect(calls).toEqual([lsofArgv([301, 302])]);
       expect(signals).toEqual([{ pid: 302, signal: "SIGTERM" }]);
     });
 
     test("non-zero lsof exit with no output returns 0 and signals nothing", async () => {
       alive = new Set([401]);
-      stubSpawn(psOutput([[401, "claude --resume x"]]), { stdout: "", exitCode: 1 });
+      stubScan(commands([[401, "claude --resume x"]]), { stdout: "", exitCode: 1 });
 
       expect(await scanAndKillOrphans()).toBe(0);
       expect(signals).toEqual([]);
@@ -1312,21 +1316,22 @@ describe("agent-lifecycle", () => {
     test("an orphan that is already dead is not counted", async () => {
       // alive stays empty: terminateProcess reports not-alive.
       const goneCwd = join(agentsDir, "agent-gone", "repo");
-      stubSpawn(psOutput([[501, "claude --resume x"]]), { stdout: lsofSet(501, goneCwd), exitCode: 0 });
+      stubScan(commands([[501, "claude --resume x"]]), { stdout: lsofSet(501, goneCwd), exitCode: 0 });
 
       expect(await scanAndKillOrphans()).toBe(0);
       expect(signals).toEqual([]);
       expect(await Bun.file(logPath).text()).toContain("[terminate] outcome=not-alive label=lifecycle-orphan agent=agent-gone pid=501");
     });
 
-    test("empty ps output returns zero and a failed ps throws without spawning lsof", async () => {
-      stubSpawn({ stdout: "", exitCode: 0 }, { stdout: "", exitCode: 0 });
+    test("an empty snapshot returns zero and a failed snapshot throws without spawning lsof", async () => {
+      stubScan([], { stdout: "", exitCode: 0 });
       expect(await scanAndKillOrphans()).toBe(0);
-      stubSpawn({ stdout: "  1 /sbin/launchd", exitCode: 1 }, { stdout: "", exitCode: 0 });
-      await expect(scanAndKillOrphans()).rejects.toThrow("ps exited with status 1");
-      stubSpawn(psOutput([[1, "/sbin/launchd"], [2, "bun run test"]]), { stdout: "", exitCode: 0 });
+      stubScan(new Error("Cannot read process table"), { stdout: "", exitCode: 0 });
+      await expect(scanAndKillOrphans()).rejects.toThrow("Cannot read process table");
+      stubScan(commands([[1, "/sbin/launchd"], [2, "bun run test"]]), { stdout: "", exitCode: 0 });
       expect(await scanAndKillOrphans()).toBe(0);
-      expect(calls).toEqual([PS_ARGV, PS_ARGV, PS_ARGV]);
+      expect(listings).toBe(3);
+      expect(calls).toEqual([]);
     });
 
     test("bun test whose cwd was deleted is killed, anywhere on disk", async () => {
@@ -1335,8 +1340,8 @@ describe("agent-lifecycle", () => {
       // its command line, so only the bun test rule applies).
       const goneOutside = join(root, "deleted-checkout");
       const goneAgent = join(agentsDir, "agent-gone", "repo");
-      stubSpawn(
-        psOutput([[601, "/opt/homebrew/bin/bun test src/poller.test.ts"], [602, "bun test"]]),
+      stubScan(
+        commands([[601, "/opt/homebrew/bin/bun test src/poller.test.ts"], [602, "bun test"]]),
         { stdout: `${lsofSet(601, goneOutside, 4242n)}\n${lsofSet(602, goneAgent, 4243n)}`, exitCode: 0 },
       );
 
@@ -1359,8 +1364,8 @@ describe("agent-lifecycle", () => {
       const checkout = join(root, "checkout");
       await mkdir(checkout, { recursive: true });
       const liveAgent = join(agentsDir, "agent-live", "repo");
-      stubSpawn(
-        psOutput([[701, "bun test"], [702, "bun test --watch"], [703, "/Users/me/.bun/bin/bun test x"]]),
+      stubScan(
+        commands([[701, "bun test"], [702, "bun test --watch"], [703, "/Users/me/.bun/bin/bun test x"]]),
         {
           stdout: [
             lsofSet(701, checkout, await inodeOf(checkout)),
@@ -1384,8 +1389,8 @@ describe("agent-lifecycle", () => {
       // The path now names a file.
       const nowAFile = join(root, "was-a-dir");
       await Bun.write(nowAFile, "");
-      stubSpawn(
-        psOutput([[801, "bun test"], [802, "bun test"]]),
+      stubScan(
+        commands([[801, "bun test"], [802, "bun test"]]),
         {
           stdout: `${lsofSet(801, recreated, (await inodeOf(recreated)) + 1n)}\n${lsofSet(802, nowAFile, 1n)}`,
           exitCode: 0,
@@ -1406,7 +1411,7 @@ describe("agent-lifecycle", () => {
       const inode = (await inodeOf(inner)) + 1n;
       await chmod(join(root, "locked"), 0o000);
       await expect(stat(inner)).rejects.toMatchObject({ code: "EACCES" });
-      stubSpawn(psOutput([[851, "bun test"]]), { stdout: lsofSet(851, inner, inode), exitCode: 0 });
+      stubScan(commands([[851, "bun test"]]), { stdout: lsofSet(851, inner, inode), exitCode: 0 });
 
       expect(await scanAndKillOrphans()).toBe(0);
       expect(signals).toEqual([]);
@@ -1424,8 +1429,8 @@ describe("agent-lifecycle", () => {
       const inode = await inodeOf(cafe);
       const liveAgentRepo = join(root, "répo", ".itsybitsy", "agents", "agent-live", "repo");
       await mkdir(liveAgentRepo, { recursive: true });
-      stubSpawn(
-        psOutput([[951, "bun test"], [952, "bun test"], [953, "bun test"], [954, "claude --resume abc"]]),
+      stubScan(
+        commands([[951, "bun test"], [952, "bun test"], [953, "bun test"], [954, "claude --resume abc"]]),
         {
           stdout: [
             lsofSet(951, join(root, "caf\\xc3\\xa9"), inode),
@@ -1445,7 +1450,7 @@ describe("agent-lifecycle", () => {
     test("a bun test that ignores SIGTERM is escalated to SIGKILL", async () => {
       alive = new Set([901]);
       ignoresTerm = new Set([901]);
-      stubSpawn(psOutput([[901, "bun test"]]), { stdout: lsofSet(901, join(root, "gone")), exitCode: 0 });
+      stubScan(commands([[901, "bun test"]]), { stdout: lsofSet(901, join(root, "gone")), exitCode: 0 });
 
       expect(await scanAndKillOrphans()).toBe(1);
       expect(signals).toEqual([
@@ -1461,8 +1466,8 @@ describe("agent-lifecycle", () => {
       const pids = [1001, 1002, 1003, 1004, 1005, 1006, 1007];
       alive = new Set(pids);
       const gone = join(root, "gone");
-      stubSpawn(
-        psOutput([
+      stubScan(
+        commands([
           [1001, "bun run test"],
           [1002, "bash -c bun test"],
           [1003, "bunx test"],
@@ -1477,7 +1482,8 @@ describe("agent-lifecycle", () => {
 
       expect(await scanAndKillOrphans()).toBe(0);
       // Only the claude process is a candidate at all.
-      expect(calls).toEqual([PS_ARGV, lsofArgv([1007])]);
+      expect(listings).toBe(1);
+      expect(calls).toEqual([lsofArgv([1007])]);
       expect(signals).toEqual([]);
     });
 
@@ -1485,8 +1491,8 @@ describe("agent-lifecycle", () => {
       alive = new Set([1101, 1102]);
       const goneOutside = join(root, "gone");
       const goneAgent = join(agentsDir, "agent-gone", "repo");
-      stubSpawn(
-        psOutput([
+      stubScan(
+        commands([
           // Deleted cwd outside agent dirs: the claude rule leaves it alone,
           // and the "bun test" in its prompt does not make it a bun test run.
           [1101, "claude -p bun test is spinning"],

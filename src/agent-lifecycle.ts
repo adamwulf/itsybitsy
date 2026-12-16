@@ -1,3 +1,4 @@
+import { readChildPids, readProcessCommands, readProcessCwds, type ProcessCwd } from "./process-table";
 import * as runtimeNames from "./runtime-names";
 /**
  * Shared agent lifecycle helpers used by multiple ib commands.
@@ -21,7 +22,7 @@ import {
   stat,
   symlink,
 } from "fs/promises";
-import { SpawnContext, type SpawnResult } from "./types";
+import { InjectionContext, SpawnContext, type SpawnResult } from "./types";
 import {
   isValidAgentId,
   isValidTmuxSession,
@@ -501,7 +502,7 @@ export interface KillAgentLogContext {
 /**
  * Kill the Claude process for an agent.
  *
- * Strategy 1: tmux list-panes pane_pid -> pgrep -P for claude
+ * Strategy 1: tmux list-panes pane_pid -> find a child whose command contains claude
  * Strategy 2: claude_pid from meta
  *
  * Delegates the SIGTERM → wait → SIGKILL escalation to the canonical
@@ -535,9 +536,9 @@ export async function killAgentProcess(
     if (paneResult.exitCode === 0 && paneResult.stdout) {
       const panePid = paneResult.stdout.split("\n")[0]!.trim();
       if (panePid) {
-        const pgrepResult = await spawnCtx.run(["pgrep", "-P", panePid, "-f", "claude"]);
-        if (pgrepResult.exitCode === 0 && pgrepResult.stdout) {
-          pid = pgrepResult.stdout.split("\n")[0]!.trim();
+        const child = (await lifecycleChildPidsCtx.fn(Number(panePid)))[0];
+        if (child !== undefined) {
+          pid = String(child);
         }
       }
     }
@@ -1076,40 +1077,14 @@ export async function teardownAgent(
 
 // ── scanAndKillOrphans ───────────────────────────────────────────────────────
 
-/**
- * Spawn context for the orphan scan's two commands: the process listing (`ps`)
- * and the cwd read (`lsof`). It is separate from {@link spawnCtx} so the
- * `bun test` preload (test-preload.ts) can make a no-op runner its baseline: a
- * test that forgets to stub it lists no processes, so no test can run the scan
- * against the live process table, where it would kill real processes.
- */
+/** Separate seams so the test preload can keep orphan scans away from live PIDs. */
 export const orphanScanSpawnCtx = new SpawnContext();
-
-/** The scan's process listing: every process, its whole command line. */
-const ORPHAN_SCAN_PS_ARGV = ["ps", "-A", "-ww", "-o", "pid=,command="];
-
-/** A process's cwd as the scan reads it. */
-interface ProcessCwd {
-  path: string;
-  /** The cwd directory's inode, or null when it could not be read. */
-  inode: bigint | null;
-}
-
-/** Parse `ps -o pid=,command=` output into pid + command line pairs. */
-function parsePsCommands(stdout: string): Array<{ pid: number; command: string }> {
-  const out: Array<{ pid: number; command: string }> = [];
-  for (const line of stdout.split("\n")) {
-    const m = line.match(/^\s*(\d+)\s+(.*\S)/);
-    if (!m) continue;
-    const pid = parseInt(m[1]!, 10);
-    if (pid > 0) out.push({ pid, command: m[2]! });
-  }
-  return out;
-}
+export const orphanScanProcessCtx = new InjectionContext(() => readProcessCommands(true));
+export const lifecycleChildPidsCtx = new InjectionContext((parent: number) => readChildPids(parent, "claude", spawnCtx.runner));
 
 /**
  * Whether a command line is a `bun test` run: argv[0]'s basename is `bun` and
- * the first argument is `test`. ps joins argv with spaces, so the line is
+ * the first argument is `test`. the command line joins argv with spaces, so it is
  * split on whitespace. Only the bun process itself matches: not a claude
  * process whose prompt mentions "bun test", and not a `bash -c "bun test"`
  * wrapper, which exits on its own once its bun child dies.
@@ -1117,56 +1092,6 @@ function parsePsCommands(stdout: string): Array<{ pid: number; command: string }
 export function isBunTestCommand(command: string): boolean {
   const [argv0, firstArg] = command.trim().split(/\s+/);
   return argv0 !== undefined && basename(argv0) === "bun" && firstArg === "test";
-}
-
-/**
- * Parse `lsof -Fpin` output into a pid → cwd map. A `p<pid>` line starts a
- * process set, an `i<inode>` line gives the inode and an `n<path>` line the
- * path of the current process's file; every other field lsof always emits
- * (e.g. `f<fd>`) is ignored. The first `i` and `n` line of a process win. A
- * process with no `n` line is absent from the map.
- */
-function parseLsofCwds(stdout: string): Map<number, ProcessCwd> {
-  const cwds = new Map<number, ProcessCwd>();
-  const inodes = new Map<number, bigint>();
-  let currentPid: number | null = null;
-  for (const line of stdout.split("\n")) {
-    if (line.startsWith("p")) {
-      const pid = parseInt(line.slice(1), 10);
-      currentPid = isNaN(pid) ? null : pid;
-    } else if (currentPid === null) {
-      continue;
-    } else if (line.startsWith("i") && /^\d+$/.test(line.slice(1)) && !inodes.has(currentPid)) {
-      inodes.set(currentPid, BigInt(line.slice(1)));
-    } else if (line.startsWith("n") && !cwds.has(currentPid)) {
-      cwds.set(currentPid, { path: line.slice(1), inode: null });
-    }
-  }
-  for (const [pid, cwd] of cwds) cwd.inode = inodes.get(pid) ?? null;
-  return cwds;
-}
-
-/**
- * lsof prints a name byte it cannot show as an escape: `\xNN` for a non-ASCII
- * byte under a C/POSIX locale, `\\` for a backslash, `^A` for a control
- * character (measured on macOS). Such a name is not the real path, so a stat of
- * it would call a live cwd deleted: a name with `\` or `^` is an unknown cwd,
- * and the scan leaves the process alone.
- */
-const LSOF_ESCAPED_NAME = /[\\^]/;
-
-/** Linux: a process's cwd from /proc/<pid>/cwd, or null when unreadable. */
-async function readProcCwd(pid: number): Promise<ProcessCwd | null> {
-  try {
-    const path = await readlink(`/proc/${pid}/cwd`);
-    let inode: bigint | null = null;
-    try {
-      inode = (await stat(`/proc/${pid}/cwd`, { bigint: true })).ino;
-    } catch { /* inode unknown: judged by the path alone */ }
-    return { path, inode };
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -1209,8 +1134,8 @@ async function bunTestOrphanReason(cwd: ProcessCwd): Promise<string | null> {
 
 /**
  * Find orphaned processes and kill them through {@link terminateProcess}
- * (SIGTERM, then SIGKILL after the grace period). Two rules, from one `ps`
- * listing of every process:
+ * (SIGTERM, then SIGKILL after the grace period). Two rules use one process
+ * snapshot and its readable command lines:
  *
  *  - a command line containing `claude` (the match `pgrep -f claude` made)
  *    whose cwd is inside a deleted agent directory → `agent-dir-deleted`;
@@ -1220,42 +1145,22 @@ async function bunTestOrphanReason(cwd: ProcessCwd): Promise<string | null> {
  *
  * The claude rule is tried first. On macOS, one lsof call reads the cwd and its
  * inode for every candidate PID, and a cwd name lsof printed escaped
- * ({@link LSOF_ESCAPED_NAME}) leaves the process alone; elsewhere,
+ * leaves the process alone; elsewhere,
  * /proc/<pid>/cwd is read per PID.
  * The scan is process-wide: it reads no repo or agents directory of its own.
  * Returns count of killed orphans.
  */
 export async function scanAndKillOrphans(): Promise<number> {
-  const listing = await orphanScanSpawnCtx.run(ORPHAN_SCAN_PS_ARGV);
-  if (listing.exitCode !== 0) throw new Error(`ps exited with status ${listing.exitCode}`);
-  if (!listing.stdout) return 0;
-
-  const candidates = parsePsCommands(listing.stdout)
+  const candidates = (await orphanScanProcessCtx.fn())
     .map(({ pid, command }) => ({ pid, claude: command.includes("claude"), bunTest: isBunTestCommand(command) }))
     .filter((c) => c.claude || c.bunTest);
   if (candidates.length === 0) return 0;
 
-  // macOS: read every cwd with ONE lsof call (a per-PID call cost ~80ms each,
-  // which held up the post-merge refresh in `ib watch` for seconds). lsof exits
-  // non-zero when some PIDs exited after ps but still prints the rest, so
-  // the output is parsed whatever the exit code.
-  let darwinCwds: Map<number, ProcessCwd> | null = null;
-  if (process.platform === "darwin") {
-    const lsofResult = await orphanScanSpawnCtx.run([
-      "lsof", "-a", "-d", "cwd", "-p", candidates.map((c) => c.pid).join(","), "-Fpin",
-    ]);
-    darwinCwds = parseLsofCwds(lsofResult.stdout);
-    if (darwinCwds.size === 0) return 0;
-  }
-
+  const readCwd = await readProcessCwds(candidates.map(c => c.pid), orphanScanSpawnCtx.runner);
   let killedCount = 0;
   for (const candidate of candidates) {
-    const cwd = darwinCwds !== null
-      ? darwinCwds.get(candidate.pid) ?? null
-      : await readProcCwd(candidate.pid);
+    const cwd = await readCwd(candidate.pid);
     if (!cwd?.path) continue;
-    // An escaped lsof name is an unknown cwd, for both rules.
-    if (darwinCwds !== null && LSOF_ESCAPED_NAME.test(cwd.path)) continue;
 
     const reason =
       (candidate.claude ? await claudeOrphanReason(cwd.path) : null) ??

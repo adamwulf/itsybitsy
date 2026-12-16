@@ -40,7 +40,7 @@ import { spawnCtx as tmuxPollerSpawnCtx } from "./src/tmux-poller";
 import { gitStatusSpawnCtx } from "./src/git-status";
 import { codexLiveSpawnCtx } from "./src/codex-live-usage";
 import { cloneRepoSpawnCtx } from "./src/clone-repo";
-import { orphanScanSpawnCtx } from "./src/agent-lifecycle";
+import { lifecycleChildPidsCtx, orphanScanProcessCtx, orphanScanSpawnCtx } from "./src/agent-lifecycle";
 import type { SpawnFn, SpawnResult } from "./src/types";
 
 // ---------------------------------------------------------------------------
@@ -139,3 +139,5 @@ cloneRepoSpawnCtx.setDefault(safeTestSpawnRunner);
 // processes on the developer's machine. Same backstop: on the stub `ps` lists
 // nothing, so the scan finds no candidate and signals nothing.
 orphanScanSpawnCtx.setDefault(safeTestSpawnRunner);
+orphanScanProcessCtx.setDefault(async () => []);
+lifecycleChildPidsCtx.setDefault(async () => []);

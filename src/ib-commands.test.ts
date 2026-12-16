@@ -1,3 +1,4 @@
+import { resumeProcessCommandCtx } from "./ib-commands";
 import { Database } from "bun:sqlite";
 import * as fsPromises from "node:fs/promises";
 import { mock, spyOn } from "bun:test";
@@ -312,6 +313,8 @@ async function codexHookRoleText(agentId: string, agentDir: string): Promise<str
   });
   return JSON.parse(out.join("")).hookSpecificOutput.additionalContext;
 }
+
+afterEach(() => resumeProcessCommandCtx.reset());
 
 describe("Claude PID bootstrap", () => {
   test("uses the trusted running ib path despite a PATH shadow and preserves the launch PID", async () => {
@@ -4676,19 +4679,20 @@ describe("resumeAgent (native)", () => {
     killPidCtx.set((pid) => { signals.push(pid); alive.delete(pid); return true; });
     const runner = makeDefaultResumeRunner(spawnCalls);
     let huskPresent = true;
+    resumeProcessCommandCtx.set(async pid => {
+      if (pid !== candidate) return null;
+      if (!attributed && kind !== "pane-reopened") return "unrelated process";
+      if (!isProxy) return `claude --resume ${sessionId}`;
+      return [
+        "ib sandbox-proxy --port 41023",
+        `--domains ${join(agentDir, "sandbox-domains.txt")}`,
+        `--log ${join(agentDir, "sandbox-proxy.log")}`,
+        `--agent-log ${join(agentDir, "agent.log")}`,
+        `--pid-file ${join(agentDir, "sandbox-proxy.pid")}`,
+        `--ready-file ${join(agentDir, "sandbox-proxy.ready")}`,
+      ].join(" ");
+    });
     setNukeResumeSpawnRunner((cmd) => {
-      if (cmd[0] === "/bin/ps") {
-        if (!attributed && kind !== "pane-reopened") return makeSpawnResult(0, "unrelated process");
-        if (!isProxy) return makeSpawnResult(0, `claude --resume ${sessionId}`);
-        return makeSpawnResult(0, [
-          "ib sandbox-proxy --port 41023",
-          `--domains ${join(agentDir, "sandbox-domains.txt")}`,
-          `--log ${join(agentDir, "sandbox-proxy.log")}`,
-          `--agent-log ${join(agentDir, "agent.log")}`,
-          `--pid-file ${join(agentDir, "sandbox-proxy.pid")}`,
-          `--ready-file ${join(agentDir, "sandbox-proxy.ready")}`,
-        ].join(" "));
-      }
       if (huskPresent && cmd[0] === "tmux" && cmd[1] === "has-session") return makeSpawnResult(0);
       if (cmd[0] === "tmux" && cmd[1] === "kill-session") huskPresent = false;
       return runner(cmd);
@@ -9964,16 +9968,17 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify(meta, null, 2));
 
     let createdSession = false;
+    resumeProcessCommandCtx.set(async pid => {
+      if (pid === oldProxy) return "fixture unrelated process";
+      if (pid !== lastProxy) return null;
+      return [
+        "ib sandbox-proxy --port 43130", `--domains ${join(agentDir, "sandbox-domains.txt")}`,
+        `--log ${join(agentDir, "sandbox-proxy.log")}`, `--agent-log ${join(agentDir, "agent.log")}`,
+        `--pid-file ${join(agentDir, "sandbox-proxy.pid")}`, `--ready-file ${join(agentDir, "sandbox-proxy.ready")}`,
+      ].join(" ");
+    });
     setNukeResumeSpawnRunner((cmd: string[]) => {
       const cmdStr = cmd.join(" ");
-      if (cmd[0] === "/bin/ps" && cmd.includes(String(lastProxy))) {
-        return makeSpawnResult([
-          "ib sandbox-proxy --port 43130", `--domains ${join(agentDir, "sandbox-domains.txt")}`,
-          `--log ${join(agentDir, "sandbox-proxy.log")}`, `--agent-log ${join(agentDir, "agent.log")}`,
-          `--pid-file ${join(agentDir, "sandbox-proxy.pid")}`, `--ready-file ${join(agentDir, "sandbox-proxy.ready")}`,
-        ].join(" "), 0);
-      }
-      if (cmd[0] === "/bin/ps" && cmd.includes(String(oldProxy))) return makeSpawnResult("fixture unrelated process", 0);
       if (cmd[0] === "which" && cmd[1] === "sandbox-exec") return makeSpawnResult("/usr/bin/sandbox-exec", 0);
       if (cmd[0] === "/usr/bin/sandbox-exec") return makeSpawnResult("", 0);
       if (cmdStr.includes("--git-common-dir")) return makeSpawnResult(".git", 0);

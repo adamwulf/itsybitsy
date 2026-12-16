@@ -1,3 +1,4 @@
+import { readProcessCommandSync } from "./process-table";
 import { isIP } from "node:net";
 import { appendFileSync, closeSync, openSync } from "node:fs";
 import { unlink, writeFile } from "node:fs/promises";
@@ -44,17 +45,14 @@ function sandboxProxyArgs(options: SandboxProxyLaunchOptions): string[] {
 export async function stopSandboxProxyProcess(
   pid: number,
   options: SandboxProxyLaunchOptions,
-  readCommand: (candidate: number) => string | Promise<string> = (candidate): string => {
-    const result = Bun.spawnSync(["/bin/ps", "-ww", "-p", String(candidate), "-o", "command="], { stderr: "ignore" });
-    return result.exitCode === 0 ? result.stdout.toString().trim() : "";
-  },
+  readCommand: (candidate: number) => string | null | Promise<string | null> = readProcessCommandSync,
 ): Promise<boolean> {
   if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return false;
   const { isPidAliveCtx, processStartEpochSecondsCtx, killPidCtx } = await import("./agents");
   if (!isPidAliveCtx.fn(pid)) return true;
   const start = processStartEpochSecondsCtx.fn(pid);
   if (start === null) return false;
-  const command = await readCommand(pid);
+  const command = (await readCommand(pid))?.trim();
   const args = sandboxProxyArgs(options).join(" ");
   if (command !== `ib ${args}` && command !== `${process.execPath} ${args}`) return false;
   return processStartEpochSecondsCtx.fn(pid) === start && killPidCtx.fn(pid, "SIGTERM");

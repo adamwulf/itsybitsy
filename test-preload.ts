@@ -1,4 +1,4 @@
-import { sendProcessParentsCtx } from "./src/ib-commands";
+import { resumeProcessCommandCtx, sendProcessParentsCtx } from "./src/ib-commands";
 import { stateChildPidsCtx, stateProcessCommandCtx, stateProcessListCtx } from "./src/state-command";
 /**
  * Global `bun test` preload (wired in via bunfig.toml `[test].preload`).
@@ -145,6 +145,7 @@ orphanScanSpawnCtx.setDefault(safeTestSpawnRunner);
 orphanScanProcessCtx.setDefault(async () => []);
 lifecycleChildPidsCtx.setDefault(async () => []);
 sendProcessParentsCtx.setDefault(async () => null);
+resumeProcessCommandCtx.setDefault(async () => null);
 stateChildPidsCtx.setDefault(async () => []);
 stateProcessCommandCtx.setDefault(async () => null);
 stateProcessListCtx.setDefault(async () => []);

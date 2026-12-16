@@ -1,4 +1,4 @@
-import { readProcessParentsAsync } from "./process-table";
+import { readProcessCommand, readProcessParentsAsync } from "./process-table";
 import { waitForIO, type FileBodyOptions } from "./peers/send-frame";
 import { fullyQualifiedAgentId } from "./tui/row-keys";
 import { initializeMachineName } from "./machine-name";
@@ -1279,6 +1279,7 @@ export async function rehireAgent(
 
 /** Spawn context for nuke/resume operations */
 export const nukeResumeSpawnCtx = new SpawnContext();
+export const resumeProcessCommandCtx = new InjectionContext((pid: number) => readProcessCommand(pid, true));
 /** Override delay for resume tests (null = use real delay) */
 let resumeDelayOverrideMs: number | null = null;
 
@@ -1495,18 +1496,13 @@ async function stopSandboxProxyForAgent(agentDir: string, meta: AgentMeta): Prom
       agentLogFile: join(agentDir, "agent.log"),
     };
     for (const pid of new Set(pidCandidates)) {
-      if (!await stopSandboxProxyProcess(pid, options, candidate => readResumeProcessCommand(nukeResumeSpawnCtx, candidate))) {
+      if (!await stopSandboxProxyProcess(pid, options, resumeProcessCommandCtx.fn)) {
         await logAgent(agentDir, `[sandbox] Could not verify or stop recorded proxy pid ${pid}`);
       }
     }
   }
   await rm(pidFile, { force: true });
   await rm(readyFile, { force: true });
-}
-
-async function readResumeProcessCommand(runner: SpawnContext, pid: number): Promise<string> {
-  const result = await runner.run(["/bin/ps", "-ww", "-p", String(pid), "-o", "command="]);
-  return result.exitCode === 0 ? result.stdout : "";
 }
 
 async function verifyBrokeredResumeWorktree(agent: Agent, workdir: string): Promise<boolean> {
@@ -1526,13 +1522,13 @@ async function verifyBrokeredResumeSession(session: string): Promise<"missing" |
   throw new Error(`Could not verify that tmux session '${session}' is stopped. Use an operator terminal to inspect it.`);
 }
 
-async function brokeredResumeCliMatches(runner: SpawnContext, agent: Agent, agentDir: string, meta: AgentMeta, pid: number) {
+async function brokeredResumeCliMatches(agent: Agent, agentDir: string, meta: AgentMeta, pid: number) {
   const { readProcessCwdCtx, looksLikeClaudeArgv, looksLikeAgyArgv } = await import("./state-command");
   const workdir = join(agentDir, "repo");
   const cwd = await readProcessCwdCtx.fn(pid);
   if (!cwd || !sameRepoPath(cwd, workdir) || !await verifyBrokeredResumeWorktree(agent, workdir)) return false;
 
-  const command = await readResumeProcessCommand(runner, pid);
+  const command = (await resumeProcessCommandCtx.fn(pid))?.trim() ?? "";
   const cli = metadataCliOrClaude(meta.model);
   const hasArg = (arg: string) => ` ${command} `.includes(` ${arg} `);
   if (cli === "claude") {
@@ -1550,7 +1546,6 @@ async function stopBrokeredResumeProcesses(agent: Agent, agentDir: string, cli: 
       meta.session_id !== agent.meta.session_id || meta.worktree !== true || metadataCliOrClaude(meta.model) !== cli) {
     throw new Error(`Could not verify process metadata for '${agent.id}'`);
   }
-  const runner = nukeResumeSpawnCtx;
   const cliPid = Number(meta.claude_pid);
   if (cliPid > 1 && isPidAliveCtx.fn(cliPid)) {
     if (!hasProtectedLaunch) {
@@ -1559,7 +1554,7 @@ async function stopBrokeredResumeProcesses(agent: Agent, agentDir: string, cli: 
     const epoch = meta.claude_pid_epoch;
     if (cliPid === process.pid || !Number.isSafeInteger(cliPid) || epoch === undefined ||
         !isPidIdentityCurrentCtx.fn(cliPid, epoch) ||
-        !await brokeredResumeCliMatches(runner, agent, agentDir, meta, cliPid)) {
+        !await brokeredResumeCliMatches(agent, agentDir, meta, cliPid)) {
       if (isPidAliveCtx.fn(cliPid)) throw new Error(`Could not attribute live CLI pid ${cliPid} to '${agent.id}'`);
     } else {
       await verifyBrokeredResumeSession(meta.tmux_session);
@@ -1586,7 +1581,7 @@ async function stopBrokeredResumeProcesses(agent: Agent, agentDir: string, cli: 
   for (const pid of new Set([meta.sandbox_proxy_pid, filePid])) {
     if (!pid || !Number.isSafeInteger(pid) || pid <= 1 || !isPidAliveCtx.fn(pid)) continue;
     const start = processStartEpochSecondsCtx.fn(pid);
-    const command = await readResumeProcessCommand(runner, pid);
+    const command = (await resumeProcessCommandCtx.fn(pid))?.trim() ?? "";
     if (!isPidAliveCtx.fn(pid)) continue;
     if (pid === process.pid || port === undefined || !Number.isSafeInteger(port) || port < 1 || port > 65535 ||
         start === null || processStartEpochSecondsCtx.fn(pid) !== start ||
@@ -6577,7 +6572,7 @@ async function stopAgentSessionAfterWatchdogFailure(
   if (meta?.tmux_session === tmuxSession && Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid &&
       isPidAliveCtx.fn(pid)) {
     if (typeof pidEpoch !== "number" || !isPidIdentityCurrentCtx.fn(pid, pidEpoch) ||
-        (brokeredAgent && !await brokeredResumeCliMatches(runner, brokeredAgent, agentDir, meta, pid))) {
+        (brokeredAgent && !await brokeredResumeCliMatches(brokeredAgent, agentDir, meta, pid))) {
       details.push(`Could not verify CLI pid ${pid} for '${basename(agentDir)}'`);
     } else {
       const stopped = await terminateProcess({

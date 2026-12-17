@@ -2032,7 +2032,7 @@ export class PeerService {
             void this.trackMove(held.promise);
             return () => held.resolve();
           },
-          awaitSettle: (archiveKey, release) => {
+          awaitSettle: archiveKey => new Promise<void>(release => {
             const stop = this.deps.setTimer(MOVE_SETTLE_WAIT_MS, () => settle());
             const settle = () => {
               if (this.unsettledExports.get(archiveKey) !== settle) return;
@@ -2042,7 +2042,7 @@ export class PeerService {
             };
             this.unsettledExports.get(archiveKey)?.();
             this.unsettledExports.set(archiveKey, settle);
-          },
+          }),
           settleMove: archiveKey => this.unsettledExports.get(archiveKey)?.(),
           notifyMergePush: (peerId, result, signal) => this.notifyMergePush(peerId, result, signal),
           receiveMergePush: (peerId, result) => this.acceptMergePush(peerId, result),

@@ -2274,11 +2274,11 @@ export interface PeerResponderDeps {
    */
   holdMove?(rollback?: boolean): (() => void) | null;
   /**
-   * Keep a sent export's hold (`release`) until the machine that took it says
-   * how its import ended (`move-settled`, or a `move-restore`), or until a
-   * while has passed: a rollback can still come for it.
+   * Settles when the machine that took the export of `archiveKey` says how
+   * its import ended (`move-settled`, or a `move-restore`), or once a while
+   * has passed: the export keeps its hold until then.
    */
-  awaitSettle?(archiveKey: string, release: () => void): void;
+  awaitSettle?(archiveKey: string): Promise<void>;
   /** The machine that took the export of `archiveKey` says how its import ended: let its hold go. */
   settleMove?(archiveKey: string): void;
   /** The right-pane reads' slots, shared by all connections served by this ib watch. Without it each connection counts its own. */
@@ -3392,8 +3392,11 @@ async function serveMoveBundleFetch(request: PeerRequest, { conn, stream, deps, 
  * Serve a `move-export`: retire one of this machine's agents and stream its
  * pack as a framed reply, holding the one bundle slot. A refusal before the
  * reply's first byte is an error reply; an export that failed after the
- * retirement has rehired the agent here already. A reply that cannot be
- * written rehires it here too: the requester cannot have it.
+ * retirement has rehired the agent here already. A reply that fails before
+ * its FIN is attempted rehires it here too: the requester cannot have it.
+ * Once FIN may have gone out, the requester may have the whole pack and be
+ * importing it, so the agent stays retired here until the requester says
+ * how its import ended (`move-settled`, or a `move-restore`).
  */
 async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from, peerName, stillPaired, signal }: PeerOpContext): Promise<void> {
   let exported: ExportedAgent | undefined;
@@ -3402,6 +3405,8 @@ async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from,
   let writing = false;
   let held = false;
   let releaseMove: (() => void) | undefined;
+  /** Set once FIN may go out: settles when the requester says how its import ended (or a while passes). */
+  let settling: Promise<void> | undefined;
   // Spaces before the frame while the agent is stopped, retired and packed.
   const heartbeat = moveHeartbeat(conn, stream, deps, "move export");
   const slot = (deps as ServedDeps).moveBundleSlot;
@@ -3433,18 +3438,21 @@ async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from,
       op: MOVE_EXPORT_OP, archiveKey: exported.archiveKey, size: exported.size, sha256: exported.sha256, running: exported.running,
     }), deps.setTimer, signal);
     await sendFileBody(body, stream, { ...options, onProgress: bytes => transfer?.progress(bytes) });
+    // From here the requester may get the whole pack: registered first, so
+    // its word on the import (even an early one) is never missed.
+    settling = deps.awaitSettle?.(exported.archiveKey) ?? Promise.resolve();
     await waitForIO(options, () => stream.finish());
     transfer?.ok();
     deps.log(`peer link: ${singleLine(peerName)} took ${parsed.id} from ${parsed.repo} (archive ${exported.archiveKey})`);
-    // Sent, as far as this side can tell: held until the requester says how its import ended.
-    if (releaseMove && deps.awaitSettle) {
-      deps.awaitSettle(exported.archiveKey, releaseMove);
-      releaseMove = undefined;
-    }
   } catch (err) {
-    // Retired here, but the pack did not go out whole: the agent stays here.
-    if (exported) {
-      const id = (request as { id?: string }).id!;
+    const id = (request as { id?: string }).id!;
+    if (exported && settling) {
+      // FIN may have gone out: the requester may be importing it. It stays
+      // retired here until the requester says how its import ended.
+      deps.log(`peer link: move-export of ${exported.archiveKey} to ${from} ended without a sure FIN (${sendDiagnostic(errorDetail(err))}); ` +
+        `${id} stays retired here until ${from} says how its import ended`);
+    } else if (exported) {
+      // Retired here, but the pack did not go out whole: the agent stays here.
       deps.log(`peer link: move-export of ${exported.archiveKey} to ${from} failed; ${restoredText(await exported.restore(), id, "here", `ib rehire ${id} restores it`)}`);
     }
     // A refusal follows a space still under way; a stalled one ends the stream instead.
@@ -3461,7 +3469,10 @@ async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from,
     if (held) slot.busy = false;
     await handle?.close().catch(() => {});
     await exported?.cleanup().catch(() => {});
-    releaseMove?.();
+    // Held through the cleanup, and, once FIN may have gone out, until the requester settles it.
+    const release = releaseMove;
+    if (settling) void settling.finally(() => release?.());
+    else release?.();
   }
 }
 
@@ -3476,9 +3487,11 @@ function moveHeartbeat(conn: PairConnection, stream: PairStream, deps: Pick<Peer
   let beating: Promise<void> | undefined;
   let stalled = false;
   let closed = false;
+  const givenUp = Promise.withResolvers<void>();
   const giveUp = () => {
     if (stalled) return;
     stalled = true;
+    givenUp.resolve();
     void settledWithinGrace(stream.cancel(), deps).then(settled => { if (!settled) closeQuietly(conn, PEER_CLOSE.error, `${label} reply stalled`); });
   };
   return {
@@ -3492,9 +3505,8 @@ function moveHeartbeat(conn: PairConnection, stream: PairStream, deps: Pick<Peer
     /** No more spaces; a space under way settles first. False: the stream was given up. */
     settle: async (): Promise<boolean> => {
       closed = true;
-      // A stream already given up: the write behind it may never settle.
-      if (stalled) return false;
-      if (beating && !await settledWithinGrace(beating, deps, IDLE_TIMEOUT_MS)) giveUp();
+      // A space under way settles, or meets its own deadline (which gives the stream up): never a second wait.
+      if (beating && !stalled) await Promise.race([beating, givenUp.promise]);
       return !stalled;
     },
     get stalled() { return stalled; },

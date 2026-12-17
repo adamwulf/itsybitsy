@@ -1,7 +1,7 @@
 import { randomUUID } from "crypto";
 import { constants } from "fs";
 import { copyFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile, type FileHandle } from "fs/promises";
-import { dirname, join } from "path";
+import { dirname, join, resolve } from "path";
 import { metadataCli } from "../agent-cli";
 import { isSafeRetirementRelativePath, newArchiveKey, parseRetirementManifest, type RetiredAgentArchive, type RetirementManifestV1 } from "../agent-lifecycle";
 import { readAgentMeta, type Agent, type AgentMeta } from "../agents";
@@ -76,11 +76,12 @@ export interface MoveAgentDeps extends MoveBundleDeps {
   /** `ib rehire` from exactly `archiveKey`; `resume` false reconstructs it paused. */
   rehire(id: string, opts: { repoPath: string; archiveKey: string; resume: boolean }): Promise<IbCommandResult>;
   /**
-   * The paths of the worktree's submodules with changes a move would lose
-   * (uncommitted edits, untracked files, a checked-out commit other than the
-   * recorded one), or null when they could not be listed.
+   * What a retirement of agent `id` would not carry from its worktree
+   * ({@link uncarriedWork}, an unfinished rebase, merge, cherry-pick or
+   * revert, and submodule commits on no remote), or null when git could not
+   * say.
    */
-  submoduleChanges(worktree: string): Promise<string[] | null>;
+  worktreeProblems(worktree: string, id: string): Promise<string[] | null>;
   findArchives(repoPath: string, id: string): Promise<RetiredAgentArchive[]>;
   machineName(): Promise<string>;
   repoId(repoPath: string): Promise<string>;
@@ -397,28 +398,27 @@ async function exportAgent(request: MoveExportRequest, deps: MoveAgentDeps, { si
         (running ? `${agent.id} is still running where it was` : await resumeHere()));
     }
   }
-  // A cancel while it stopped: the checkout is intact.
-  try {
-    await allowed?.();
-    signal?.throwIfAborted();
-  } catch (err) {
-    throw new Error(`${err instanceof Error ? err.message : String(err)}; ${await resumeHere()}`, { cause: err });
-  }
   const stopped = (await deps.resolveAgent(agent.id, repo)).agent ?? agent;
   const sourceWorktree = join(runtimeNames.agentDir(repo.path, agent.id), "repo");
-  // Retirement keeps the superproject's diff only: a submodule's own changes would be lost.
-  const submodules = await deps.submoduleChanges(sourceWorktree).catch(() => null);
-  if (submodules === null) throw new Error(`Could not list the submodules of ${agent.id}'s worktree; ${await resumeHere()}`);
-  if (submodules.length) {
-    throw new Error(`${agent.id} cannot move: a move does not carry changes inside a submodule (${submodules.join(", ")}): ` +
-      `commit and push them there, and commit the new submodule commit in its worktree; ${await resumeHere()}`);
-  }
+  // A retirement keeps HEAD, the worktree's diff against it and its untracked
+  // files: work held anywhere else would be lost, so it stops the move.
+  const uncarried = await deps.worktreeProblems(sourceWorktree, agent.id).catch(() => null);
+  if (uncarried === null) throw new Error(`Could not read the state of ${agent.id}'s worktree; ${await resumeHere()}`);
+  if (uncarried.length) throw new Error(`${agent.id} cannot move: ${uncarried.join("; ")}; ${await resumeHere()}`);
   let transcript: string | undefined;
   try {
     // Found now, with Claude stopped: the session as it ends here.
     transcript = await deps.findTranscript(stopped.meta, sourceWorktree);
   } catch { /* reported below */ }
   if (!transcript) throw new Error(`The Claude session of ${agent.id} was not found on this machine; ${await resumeHere()}`);
+  // Last, right before the retirement: a cancel while it stopped or was
+  // checked leaves the checkout intact.
+  try {
+    await allowed?.();
+    signal?.throwIfAborted();
+  } catch (err) {
+    throw new Error(`${err instanceof Error ? err.message : String(err)}; ${await resumeHere()}`, { cause: err });
+  }
 
   const { result: retired, archiveKey } = await deps.retire(stopped).catch(err => ({ result: failed(err), archiveKey: null }));
   // This retirement's own archive, by the key it chose: never another's.
@@ -698,7 +698,8 @@ async function importAgent(packFile: string, request: MoveImportRequest, deps: M
     const existed = await lstat(folder).then(() => true, () => false);
     rehired = await deps.rehire(request.id, { repoPath: repo.path, archiveKey, resume: header.running }).catch(failed);
     // Reconstructed, but it did not start: the agent is here, stopped. So is
-    // one whose rehire failed after it made the agent's folder: it landed.
+    // one whose rehire failed once the agent's metadata was in a folder that
+    // was not there before: it landed (a bare folder is not enough).
     if (!rehired.ok && !isReconstructed(rehired, request.id)) {
       if (existed || !await lstat(join(folder, "meta.json")).then(() => true, () => false)) {
         throw new Error(`Could not rehire ${request.id} here: ${rehired.stderr || rehired.stdout}`);
@@ -835,23 +836,78 @@ export function restoreOutcomeText(outcome: RestoreOutcome, id: string, machine:
 }
 
 /**
- * The submodules with changes in `git status --porcelain=v2 -z
- * --ignore-submodules=none` output: an entry whose submodule field is not
- * `S...` (a new commit, tracked changes or untracked files in it).
+ * What a retirement of agent `id` would not carry, from `git status
+ * --porcelain=v2 -z --branch --ignore-submodules=none` in its worktree. A
+ * retirement keeps HEAD (and deletes `agent/<id>`), the diff of the files
+ * against HEAD, and the untracked files. So it loses: commits on
+ * `agent/<id>` when HEAD is elsewhere (a rebase stops detached), unmerged
+ * entries, staged content that differs from the file, and anything about a
+ * submodule (its pointer, staged or not, and the work inside it).
  */
-export function changedSubmodules(porcelain: string): string[] {
-  const changed: string[] = [];
+export function uncarriedWork(porcelain: string, id: string): string[] {
+  const problems: string[] = [];
+  const unmerged: string[] = [];
+  const staged: string[] = [];
+  const submodules: string[] = [];
   const fields = porcelain.split("\0");
   for (let at = 0; at < fields.length; at++) {
-    const parts = fields[at]!.split(" ");
+    const entry = fields[at]!;
+    if (entry.startsWith("# branch.head ")) {
+      const head = entry.slice("# branch.head ".length);
+      if (head !== `agent/${id}`) {
+        problems.push(`its worktree is on ${head === "(detached)" ? "a detached HEAD" : head}, not agent/${id}: a retirement keeps only HEAD`);
+      }
+      continue;
+    }
+    const parts = entry.split(" ");
     // The path follows a fixed number of fields: 8 for a change, 9 for a rename (its old path is the next entry), 10 for a conflict.
     const before = parts[0] === "1" ? 8 : parts[0] === "2" ? 9 : parts[0] === "u" ? 10 : null;
     if (before === null) continue;
     if (parts[0] === "2") at++;
-    const sub = parts[2] ?? "";
-    if (sub.startsWith("S") && sub !== "S...") changed.push(parts.slice(before).join(" "));
+    const path = parts.slice(before).join(" ");
+    const xy = parts[1] ?? "..";
+    const sub = parts[2] ?? "N...";
+    if (parts[0] === "u") unmerged.push(path);
+    else if (sub.startsWith("S") && (sub !== "S..." || xy !== "..")) submodules.push(path);
+    else if (!sub.startsWith("S") && xy[0] !== "." && xy[1] !== ".") staged.push(path);
   }
-  return changed;
+  if (unmerged.length) problems.push(`it has unmerged files (${unmerged.join(", ")})`);
+  if (staged.length) {
+    problems.push(`it has staged changes that differ from the files (${staged.join(", ")}), which a retirement does not keep: commit or unstage them`);
+  }
+  if (submodules.length) {
+    problems.push(`a move does not carry changes to submodules (${submodules.join(", ")}): commit and push them in the submodule, ` +
+      "then commit the new submodule commit in the agent's worktree");
+  }
+  return problems;
+}
+
+/** The git operations whose unfinished state a retirement would drop, by the file each leaves in the worktree's git folder. */
+const UNFINISHED = [["rebase-merge", "a rebase"], ["rebase-apply", "a rebase"], ["MERGE_HEAD", "a merge"],
+  ["CHERRY_PICK_HEAD", "a cherry-pick"], ["REVERT_HEAD", "a revert"]] as const;
+
+/**
+ * {@link MoveAgentDeps.worktreeProblems} with `run` (git): the status, the
+ * unfinished operations, and each initialized submodule's checked-out commit
+ * when no remote-tracking ref has it (it would leave with the worktree).
+ */
+export async function readWorktreeProblems(run: MoveBundleDeps["run"], worktree: string, id: string): Promise<string[] | null> {
+  const status = await run(["git", "-C", worktree, "status", "--porcelain=v2", "-z", "--branch", "--ignore-submodules=none"]);
+  if (status.exitCode !== 0) return null;
+  const problems = uncarriedWork(status.stdout, id);
+  const paths = await run(["git", "-C", worktree, "rev-parse", ...UNFINISHED.flatMap(([name]) => ["--git-path", name])]);
+  if (paths.exitCode !== 0) return null;
+  const found = new Set<string>();
+  for (const [n, line] of paths.stdout.trim().split("\n").entries()) {
+    if (await lstat(resolve(worktree, line)).then(() => true, () => false)) found.add(UNFINISHED[n]![1]);
+  }
+  for (const what of found) problems.push(`${what} is unfinished in its worktree`);
+  const local = await run(["git", "-C", worktree, "submodule", "foreach", "--quiet", "--recursive",
+    'test -z "$(git rev-list -n 1 HEAD --not --remotes)" || echo "$displaypath"']);
+  if (local.exitCode !== 0) return null;
+  const only = local.stdout.split("\n").filter(Boolean);
+  if (only.length) problems.push(`submodules have commits on no remote (${only.join(", ")}), which leave with the worktree: push them first`);
+  return problems;
 }
 
 /** Delete `refs/itsybitsy/incoming/<id>` when the head it keeps is `head` or in its history. Best effort. */
@@ -883,10 +939,7 @@ export async function localMoveAgentDeps(): Promise<MoveAgentDeps> {
     pause: agent => ib.pauseAgent(agent),
     resume: agent => ib.resumeAgent(agent),
     findTranscript: check.findTranscript,
-    submoduleChanges: async worktree => {
-      const status = await check.run(["git", "-C", worktree, "status", "--porcelain=v2", "-z", "--ignore-submodules=none"]);
-      return status.exitCode === 0 ? changedSubmodules(status.stdout) : null;
-    },
+    worktreeProblems: (worktree, id) => readWorktreeProblems(check.run, worktree, id),
     retire: async agent => {
       let archiveKey: string | null = null;
       const result = await ib.retireAgent(agent, { onArchiveKey: key => { archiveKey = key; } });

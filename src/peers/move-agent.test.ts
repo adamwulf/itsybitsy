@@ -10,7 +10,7 @@ import type { RepoEntry } from "../registry";
 import * as runtimeNames from "../runtime-names";
 import { waitFor } from "../test-utils";
 import {
-  changedSubmodules, exportForMove, importMovedAgent, MOVE_HEARTBEAT_MS, MOVE_IMPORT_OP, packArchive, receiveMoveImport, restoreMoved, unpackArchive,
+  exportForMove, readWorktreeProblems, uncarriedWork, importMovedAgent, MOVE_HEARTBEAT_MS, MOVE_IMPORT_OP, packArchive, receiveMoveImport, restoreMoved, unpackArchive,
   type MoveAgentDeps,
 } from "./move-agent";
 import { PEER_CLOSE, PeerErrorReply, requestMoveExport, requestMoveImport, requestMoveRestore, requestMoveSettled, serveTrustedConnection } from "./peer-link";
@@ -86,8 +86,8 @@ interface Fixture {
 
 interface FixtureOptions {
   rehire?: (id: string, opts: { repoPath: string; archiveKey: string; resume: boolean }) => Promise<IbCommandResult>;
-  /** Submodules of the worktree with changes (none by default; null: they could not be listed). */
-  submodules?: string[] | null;
+  /** What a retirement would not carry from the worktree (nothing by default; null: git could not say). */
+  uncarried?: string[] | null;
   /** Problems the source half of the check finds right before the move. */
   problems?: string[];
   /** A retirement that fails before choosing its archive, or after publishing it (its folder left behind with `folderLeft`). */
@@ -166,7 +166,7 @@ async function depsFor(repoPath: string, machine: string, claudeHome: string, op
       if (options.rehire) return options.rehire(id, opts);
       return { ok: true, exitCode: 0, stdout: opts.resume ? `Rehired agent: ${id}` : `Reconstructed paused agent '${id}' from ${opts.archiveKey}`, stderr: "" };
     },
-    submoduleChanges: async () => options.submodules === undefined ? [] : options.submodules,
+    worktreeProblems: async () => options.uncarried === undefined ? [] : options.uncarried,
     findArchives: findRetiredAgentArchives,
     machineName: async () => machine,
     repoId: async () => machine === "laptop-a" ? "rid-a" : "rid-b",
@@ -395,35 +395,75 @@ describe("moving an agent", () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
-  test("changes inside a submodule stop the move after the stop, and the agent is resumed", async () => {
+  test("work a retirement would not carry stops the move after the stop, and the agent is resumed", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-")));
     try {
       const { source, main } = await machines(dir);
-      const a = await depsFor(source, "laptop-a", join(dir, "claude-a"), { submodules: ["vendor/lib"] });
-      await expect(exportForMove({ repo: "app", id: "worker-1", shared: main[1]! }, a.deps)).rejects.toThrow(
-        "worker-1 cannot move: a move does not carry changes inside a submodule (vendor/lib): commit and push them there, " +
-        "and commit the new submodule commit in its worktree; worker-1 was resumed where it was");
+      const a = await depsFor(source, "laptop-a", join(dir, "claude-a"), { uncarried: ["a rebase is unfinished in its worktree"] });
+      await expect(exportForMove({ repo: "app", id: "worker-1", shared: main[1]! }, a.deps))
+        .rejects.toThrow("worker-1 cannot move: a rebase is unfinished in its worktree; worker-1 was resumed where it was");
       expect(a.calls.steps).toEqual(["capture worker-1", "pause worker-1", "resume worker-1"]);
-      // The parser: a changed submodule, a clean one, a renamed one with changes, a plain file.
+      // The parser: the branch, unmerged files, staged content that differs from the file, and submodules.
       const porcelain = [
+        "# branch.oid aaaa", "# branch.head agent/worker-1",
         "1 .M S.M. 160000 160000 160000 aaaa aaaa vendor/lib",
-        "1 .M SC.. 160000 160000 160000 aaaa aaaa vendor/moved on",
-        "1 .M S... 160000 160000 160000 aaaa aaaa vendor/clean",
+        "1 M. S... 160000 160000 160000 aaaa bbbb vendor/staged",
+        "1 .M S... 160000 160000 160000 aaaa aaaa vendor/clean-but-listed",
+        "1 .. S... 160000 160000 160000 aaaa aaaa vendor/clean",
         "2 R. S..U 160000 160000 160000 aaaa aaaa R100 vendor/new name", "vendor/old name",
-        "1 .M N... 100644 100644 100644 bbbb bbbb src/a.ts",
+        "1 MM N... 100644 100644 100644 bbbb cccc src/a.ts",
+        "1 M. N... 100644 100644 100644 bbbb cccc src/b.ts",
+        "u UU N... 100644 100644 100644 100644 aaaa bbbb cccc src/c.ts",
         "? notes.txt", "",
       ].join("\0");
-      expect(changedSubmodules(porcelain)).toEqual(["vendor/lib", "vendor/moved on", "vendor/new name"]);
-      // A real repo with a dirty submodule, as git reports it.
-      const sub = join(dir, "sub");
-      await run(["git", "init", "-q", "-b", "main", sub]);
-      await writeFile(join(sub, "a.txt"), "a\n");
-      await git(sub, "add", "a.txt");
-      await commit(sub, "sub");
-      await git(source, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "vendor/lib");
-      await writeFile(join(source, "vendor", "lib", "a.txt"), "changed\n");
-      const status = await run(["git", "-C", source, "status", "--porcelain=v2", "-z", "--ignore-submodules=none"]);
-      expect(changedSubmodules(status.stdout)).toEqual(["vendor/lib"]);
+      expect(uncarriedWork(porcelain, "worker-1")).toEqual([
+        "it has unmerged files (src/c.ts)",
+        "it has staged changes that differ from the files (src/a.ts), which a retirement does not keep: commit or unstage them",
+        "a move does not carry changes to submodules (vendor/lib, vendor/staged, vendor/clean-but-listed, vendor/new name): " +
+        "commit and push them in the submodule, then commit the new submodule commit in the agent's worktree",
+      ]);
+      expect(uncarriedWork("# branch.head (detached)\0", "worker-1"))
+        .toEqual(["its worktree is on a detached HEAD, not agent/worker-1: a retirement keeps only HEAD"]);
+
+      // Real git: a repo on agent/worker-1 with a submodule cloned from one that has a remote.
+      const upstream = join(dir, "upstream");
+      await run(["git", "init", "-q", "-b", "main", upstream]);
+      await writeFile(join(upstream, "a.txt"), "a\n");
+      await git(upstream, "add", "a.txt");
+      await commit(upstream, "sub");
+      const work = join(dir, "work");
+      await run(["git", "init", "-q", "-b", "agent/worker-1", work]);
+      await git(work, "-c", "protocol.file.allow=always", "submodule", "add", "-q", upstream, "vendor/lib");
+      await writeFile(join(work, "f.txt"), "one\n");
+      await git(work, "add", ".");
+      await commit(work, "base");
+      const problems = () => readWorktreeProblems(run, work, "worker-1");
+      expect(await problems()).toEqual([]);
+      // An edit inside the submodule.
+      await writeFile(join(work, "vendor", "lib", "a.txt"), "changed\n");
+      expect((await problems())!.join()).toContain("changes to submodules (vendor/lib)");
+      // A commit there, staged in the parent: the pointer alone is a change, and the commit is on no remote.
+      await commit(join(work, "vendor", "lib"), "local");
+      await git(join(work, "vendor", "lib"), "checkout", "-q", "--", ".");
+      await git(work, "add", "vendor/lib");
+      expect((await problems())!.join()).toContain("changes to submodules (vendor/lib)");
+      // Committed in the parent: nothing in the status, but the commit would leave with the worktree.
+      await commit(work, "bump");
+      expect(await problems()).toEqual(["submodules have commits on no remote (vendor/lib), which leave with the worktree: push them first"]);
+      await git(join(work, "vendor", "lib"), "update-ref", "refs/remotes/origin/main", "HEAD");
+      expect(await problems()).toEqual([]);
+      // Staged content that differs from the file.
+      await writeFile(join(work, "f.txt"), "two\n");
+      await git(work, "add", "f.txt");
+      await writeFile(join(work, "f.txt"), "one\n");
+      expect((await problems())!.join()).toContain("staged changes that differ from the files (f.txt)");
+      await git(work, "reset", "-q", "--", "f.txt");
+      // An unfinished merge, and a detached HEAD (a rebase stops on one).
+      await writeFile(join(work, ".git", "MERGE_HEAD"), `${await git(work, "rev-parse", "HEAD")}\n`);
+      expect(await problems()).toEqual(["a merge is unfinished in its worktree"]);
+      await rm(join(work, ".git", "MERGE_HEAD"));
+      await git(work, "checkout", "-q", "--detach");
+      expect(await problems()).toEqual(["its worktree is on a detached HEAD, not agent/worker-1: a retirement keeps only HEAD"]);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
@@ -612,7 +652,7 @@ describe("moving an agent over the trusted link", () => {
     const done = serveTrustedConnection(link.b, {
       setTimer: clock.setTimer, now: clock.now, peerName: async () => pairing.name,
       holdMove: () => { holds.taken++; return () => { holds.released++; }; },
-      awaitSettle: (archiveKey, release) => { holds.settling.push(archiveKey); settleHeld.set(archiveKey, release); },
+      awaitSettle: archiveKey => new Promise<void>(settled => { holds.settling.push(archiveKey); settleHeld.set(archiveKey, settled); }),
       settleMove: archiveKey => { holds.settled.push(archiveKey); settleHeld.get(archiveKey)?.(); settleHeld.delete(archiveKey); },
       snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
       receiveMoveImport: (header, body, options, stillPaired, received, phaseDone, beat) =>
@@ -774,10 +814,17 @@ describe("moving an agent over the trusted link", () => {
       side.clock.advance(MOVE_HEARTBEAT_MS);
       // The space is written a turn after the beat; its idle deadline is armed with it.
       await waitFor(() => writes.length === 1, { message: "a space written" });
-      side.clock.advance(60_000);
-      await waitFor(() => cancelled, { message: "the stream given up at the idle deadline" });
+      // 30 s on, packed while that space is still pending: the reply waits for
+      // it, but only until the space's own deadline (70 s), not 60 s from now.
+      side.clock.advance(30_000);
       gate.resolve();
-      await waitFor(() => b.calls.rehired.length === 1, { message: "rehired there" });
+      await waitFor(async () => (await readdir(join(runtimeNames.runtimeDir(source), "move-bundles")).catch(() => [] as string[]))
+        .some(name => name.startsWith("bundle-")), { message: "packing" });
+      await Bun.sleep(200);
+      expect(b.calls.rehired).toEqual([]);
+      side.clock.advance(30_000);
+      await waitFor(() => cancelled, { message: "the stream given up at the space's own deadline" });
+      await waitFor(() => b.calls.rehired.length === 1, { message: "rehired there, without a second wait" });
       expect(b.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: source, archiveKey: KEY, resume: true } }]);
       await waitFor(() => side.holds.released === side.holds.taken, { message: "its hold released" });
       await fetching;
@@ -788,28 +835,63 @@ describe("moving an agent over the trusted link", () => {
     }
   });
 
-  test("a receiver's spaces after its receipt count toward the limit: past it the push's outcome is unknown", async () => {
-    const link = createMemoryLink(ID_A, ID_B);
-    const clock = createFakeClock();
+  test("an export whose FIN may have gone out keeps the agent retired there until the requester says how its import ended", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-link-")));
+    const { source, main } = await machines(dir);
+    const b = await depsFor(source, "laptop-b", join(dir, "claude-b"));
+    // The FIN goes out, but the server's wait for it never ends: the link drops first.
+    const side = serve(b, link => {
+      const accept = link.b.acceptBi.bind(link.b);
+      link.b.acceptBi = async () => {
+        const stream = await accept();
+        const finish = stream.finish.bind(stream);
+        stream.finish = async () => { await finish(); await new Promise(() => {}); };
+        return stream;
+      };
+    });
     try {
-      await writeFile(join(dir, "0"), "pack");
-      const pushed = requestMoveImport(link.a, { op: MOVE_IMPORT_OP, repo: "app", id: "worker-1", shared: "c".repeat(40), archiveKey: KEY, size: 4, sha256: "0".repeat(64) },
-        dir, "laptop-b", clock.setTimer).catch((err: Error) => err);
-      const far = await link.b.acceptBi();
-      await far.readToEnd(65_536);
-      // The receipt, then (as a rehire's heartbeat sends them) one space more than a 4-byte pack's 725 allows.
-      await far.writeAll(new TextEncoder().encode("\n"));
-      await Bun.sleep(10);
-      for (let n = 0; n < 726; n += 121) {
-        await far.writeAll(new TextEncoder().encode(" ".repeat(121)));
-        await Bun.sleep(1);
-      }
-      expect(String(await pushed)).toContain("outcome unknown — check laptop-b");
+      const fetched = await requestMoveExport(side.link.a, { repo: "app", id: "worker-1", shared: main[1]! }, async () => {}, "laptop-b", side.clock.setTimer);
+      expect(fetched.archiveKey).toBe(KEY);
+      side.link.a.close(PEER_CLOSE.done, "gone");
+      await waitFor(() => side.logs.some(line => line.includes("ended without a sure FIN")), { message: "the unsure FIN" });
+      // Not rehired here: the requester has the pack, and may be importing it.
+      expect(b.calls.rehired).toEqual([]);
+      expect(side.holds).toMatchObject({ settling: [KEY], released: 0 });
     } finally {
-      link.a.close(PEER_CLOSE.done, "done");
+      side.link.a.close(PEER_CLOSE.done, "done");
+      await side.done;
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("a receiver's spaces after its receipt have their own limit, whatever the pack's size: past it the push's outcome is unknown", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-link-")));
+    try {
+      // 64 KiB: the body would allow 65 markers, none of them used.
+      await writeFile(join(dir, "0"), Buffer.alloc(65_536));
+      const header = { op: MOVE_IMPORT_OP, repo: "app", id: "worker-1", shared: "c".repeat(40), archiveKey: KEY, size: 65_536, sha256: "0".repeat(64) } as const;
+      const push = async (spaces: number) => {
+        const link = createMemoryLink(ID_A, ID_B);
+        const clock = createFakeClock();
+        try {
+          const pushed = requestMoveImport(link.a, header, dir, "laptop-b", clock.setTimer).catch((err: Error) => err);
+          const far = await link.b.acceptBi();
+          await far.readToEnd(1 << 20);
+          // The receipt, then spaces as a rehire's heartbeat sends them, then the reply.
+          await far.writeAll(new TextEncoder().encode("\n"));
+          await Bun.sleep(10);
+          for (let n = 0; n < spaces; n += 100) {
+            await far.writeAll(new TextEncoder().encode(" ".repeat(Math.min(100, spaces - n))));
+            await Bun.sleep(1);
+          }
+          await far.writeAll(new TextEncoder().encode(JSON.stringify({ op: MOVE_IMPORT_OP, ok: true, message: "Rehired agent: worker-1", resumed: true, warnings: [] })));
+          await far.finish();
+          return await pushed;
+        } finally { link.a.close(PEER_CLOSE.done, "done"); }
+      };
+      expect(await push(724)).toEqual({ message: "Rehired agent: worker-1", resumed: true, warnings: [] });
+      expect(String(await push(725))).toContain("outcome unknown — check laptop-b");
+    } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
   test("a machine whose ib has no moves is named as such, in both directions", async () => {

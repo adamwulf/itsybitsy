@@ -47,6 +47,8 @@ export const archiveDir = (repo: string): string => join(runtimeDir(repo), "arch
 export const promptsDir = (repo: string): string => join(runtimeDir(repo), "prompts");
 export const repoIdFile = (repo: string): string => join(runtimeDir(repo), "repo-id");
 export const userQuestionsFile = (repo: string): string => join(runtimeDir(repo), "user-questions.json");
+/** One marker file per push or pull of the repo's main branch running now (src/repo-sync.ts). */
+export const repoSyncDir = (repo: string): string => join(runtimeDir(repo), "sync");
 
 // iroh peering (docs/plans/iroh-peering.md): one directory per install, under
 // the user home, never under a repo. Resolved through userHome() so tests

@@ -21,7 +21,7 @@ import {
 } from "fs/promises";
 import { tmpdir } from "os";
 import { pathToFileURL } from "url";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, realpathSync, symlinkSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, realpathSync, symlinkSync } from "fs";
 import type { Agent, AgentMeta } from "./agents";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
 import {
@@ -154,6 +154,8 @@ import { setUserHome, resetUserHome, userHome } from "./home";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
 import type { AgentState } from "./parse-state";
 import type { SpawnFn, SpawnResult } from "./types";
+import { readRepoSync, type RepoSyncState } from "./repo-sync";
+import * as runtimeNames from "./runtime-names";
 import { canonicalizeSandboxPath, sandboxProfileTag, SEAL_HELPER_RESULT_PREFIX } from "./sandbox";
 import { sandboxProfilePath } from "./sandbox-log-paths";
 import { repoCodexStartupPrompt } from "./repo-codex-startup";
@@ -7252,6 +7254,47 @@ describe("mergeAgent (native)", () => {
       expect(existsSync(agentDir)).toBe(false);
     });
 
+    // SPEC.md §3.7: the repo row shows ↓ while the pre-merge pull runs (the
+    // agent says merging) and ↑ while the push runs (the agent is gone). The
+    // merge runs from a subdirectory (as `ib merge` in a repo subdirectory
+    // does), so a marker keyed by targetDir instead of the repo would be missed.
+    test("the repo holds a pull marker during the pre-merge fetch and a push marker during the push, and none after", async () => {
+      await setPushAfterMerge(true);
+      const agentDir = await makePushAgentDir();
+      const targetDir = join(tempDir, "sub");
+      await mkdir(targetDir);
+      const atFetch: (RepoSyncState | null)[] = [];
+      const run = makePushMock();
+      const release = Promise.withResolvers<void>();
+      useRunner((cmd, opts) => {
+        const result = run(cmd, opts);
+        if (cmd[0] !== "git") return result;
+        if (cmd[3] === "fetch") {
+          // Both readers run in this process, so a live marker reads as live.
+          const names = readdirSync(runtimeNames.repoSyncDir(tempDir));
+          atFetch.push({ push: names.some((n) => n.startsWith("push-")), pull: names.some((n) => n.startsWith("pull-")) });
+        }
+        if (cmd[3] !== "push") return result;
+        return { ...result, exited: release.promise.then(() => result.exited) };
+      });
+
+      const completion = mergeAgent(makeAgent("agent-abc", tempDir), targetDir);
+      try {
+        await waitFor(() => pushCalls().length === 1, { message: "held push to start" });
+        expect(pushCalls()).toEqual([["git", "-C", targetDir, "push", "origin", "main"]]);
+        expect(existsSync(agentDir)).toBe(false);
+        expect(await readRepoSync(tempDir)).toEqual({ push: true, pull: false });
+      } finally {
+        release.resolve();
+        await completion;
+      }
+
+      expect((await completion).ok).toBe(true);
+      expect(atFetch).toEqual([{ push: false, pull: true }]);
+      expect(await readRepoSync(tempDir)).toBeNull();
+      expect(readdirSync(runtimeNames.repoSyncDir(tempDir))).toEqual([]);
+    });
+
     test("--keep returns locally and releases its marker while the push is held", async () => {
       await setPushAfterMerge(true);
       const agentDir = await makePushAgentDir();
@@ -7479,6 +7522,8 @@ describe("mergeAgent (native)", () => {
       expect(pushCalls()).toEqual([]);
       expect(onBackgroundPush).not.toHaveBeenCalled();
       expect(await Bun.file(join(agentDir, "agent.log")).text()).toContain("Did not push main after merging: this process is sandboxed");
+      // SPEC.md §3.7: a skipped pull or push reaches no remote, so it writes no marker (the first would create sync/).
+      expect(existsSync(runtimeNames.repoSyncDir(tempDir))).toBe(false);
     });
 
     test("a failed push leaves the merge successful (exit 0), still closes the agent, and names the failure", async () => {
@@ -8139,6 +8184,9 @@ describe("mergeAgent --keep (real git)", () => {
       expect(await git("-C", tempDir, "rev-parse", "origin/main")).toBe(mainBefore);
       expect(await git("-C", tempDir, "rev-parse", "agent/agent-abc^")).toBe(mainBefore);
       expect(await Bun.file(join(tempDir, "remote.txt")).exists()).toBe(false);
+      // SPEC.md §3.7: the skipped pull wrote no marker (the first would create sync/).
+      expect(existsSync(runtimeNames.runtimeDir(tempDir))).toBe(true);
+      expect(existsSync(runtimeNames.repoSyncDir(tempDir))).toBe(false);
     });
 
     test("a repo whose only remote is a URL-less config entry merges without pulling", async () => {

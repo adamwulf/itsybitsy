@@ -6,6 +6,7 @@ import type { Component } from "@mariozechner/pi-tui";
 import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import { computeAge, resolveAgentIcon, isRunningState, isVisibleUnderRunningFilter, nonStoppedSubtrees, type Agent, type FlatEntry, type RemoteEntry } from "../agents";
 import type { RepoHealthReport } from "../health-check";
+import { repoSyncArrow, type RepoSyncState } from "../repo-sync";
 import type { Selection } from "./selection";
 import { getStateColors } from "./color-scheme";
 import { RESET, BOLD, DIM, ITALIC, REVERSE, RED, UNDERLINE, YELLOW } from "./colors";
@@ -431,6 +432,8 @@ export class AgentTreeComponent implements Component {
    */
   questionAgentKeys: Set<string> = new Set();
   healthReports: Map<string, RepoHealthReport> = new Map();
+  /** Pushes and pulls running per local repo path: the repo header shows `↑`, `↓` or `↕` after its name (SPEC.md §3.7). */
+  repoSync: ReadonlyMap<string, RepoSyncState> = new Map();
   suppressSelection = false;
   /**
    * Tri-state view filter cycled by the dashboard's V key:
@@ -648,6 +651,8 @@ export class AgentTreeComponent implements Component {
     }
     // These public sets can change in place. Only the active filters depend on them.
     if (this.repoFilter !== "all") {
+      // The watcher publishes a new Map each refresh, so its identity is the input.
+      inputs.push(this.repoSync);
       inputs.push(this.pinnedRepoPaths.size);
       for (const path of this.pinnedRepoPaths) inputs.push(path);
       inputs.push(this.pinnedRemoteRepoNames.size);
@@ -758,7 +763,9 @@ export class AgentTreeComponent implements Component {
    * The V filter's header rule (repoFilter "non-empty" / "running-only") over
    * `entries`, whose agent rows repoRows already filtered. Callers skip it
    * for "all". A header with no shown agent stays when it is selected,
-   * pinned, sticky-revealed, or (local) passes the mode's repo test.
+   * pinned, sticky-revealed, or (local) passes the mode's repo test or has a
+   * push or pull running (its ↑/↓/↕, SPEC §3.7: the push after a merge starts
+   * once the merged agent, maybe the repo's last, is gone).
    */
   private applyRepoFilter(entries: FlatEntry[], repoFilter: Exclude<RepoFilter, "all">): FlatEntry[] {
     const sticky = this._stickyRevealedRepoPath;
@@ -768,7 +775,7 @@ export class AgentTreeComponent implements Component {
       if (next?.kind === "agent" || next?.kind === "remote-agent" || this.isSelectedRow(f)) return true;
       if (f.kind === "remote-repo-header") return this.pinnedRemoteRepoNames.has(f.repoRegistryName.toLowerCase());
       const passes = repoFilter === "non-empty" ? f.hasAgents : f.hasNonStoppedAgents;
-      return passes || this.pinnedRepoPaths.has(f.repoPath) || f.repoPath === sticky;
+      return passes || this.pinnedRepoPaths.has(f.repoPath) || f.repoPath === sticky || this.repoSync.has(f.repoPath);
     });
   }
 
@@ -1523,7 +1530,9 @@ export class AgentTreeComponent implements Component {
           const hasError = report.warnings.some((w) => w.severity === "error");
           healthIndicator = hasError ? " 🔴" : " ⚠️";
         }
-        const truncated = truncateToWidth(`${repoIndent}${BOLD}${triangle} ${item.repoName}${healthIndicator}${RESET}`, width, "");
+        const sync = this.repoSync.get(item.repoPath);
+        const syncIndicator = sync ? ` ${repoSyncArrow(sync)}` : "";
+        const truncated = truncateToWidth(`${repoIndent}${BOLD}${triangle} ${item.repoName}${syncIndicator}${healthIndicator}${RESET}`, width, "");
         lines.push(highlightRow(truncated, selected, width));
       } else {
         const hasQ = this.questionAgentKeys.has(this.agentKey(item.agent));

@@ -608,7 +608,7 @@ The TS `mergeAgent` always uses auto-detection (no `--into` equivalent) since it
    - **User caller (top-level merge)**: `git merge --no-ff <agent-branch> -m "Merge agent <id> work"` — always creates a merge commit
 4. **Automatic push.** When `merge.pushAfterMerge` (§7.2) is on and the merge landed at least one commit on a checked-out `main` or `master`, push the target to each remote listed in step 0. Complete the local merge and closing cleanup (§3.5) or keep operation (§3.6) and release the agent’s `merging` marker before starting the push. Each remote gets the same non-forced `git push <remote> <target>` as `ib push`, with `GIT_TERMINAL_PROMPT=0` so git cannot prompt for HTTPS credentials. If another push updates the same target ref during that push and git reports the expected and actual object IDs differ, retry that remote once using the current branch tip. SSH remotes use the machine’s SSH credentials. A sandboxed caller skips the push and reports how to run `ib push <repo>` outside the sandbox. A merge with the option off, no eligible target, no new commits or no remotes makes no push.
 
-   The dashboard reports the local merge result as soon as the lifecycle work finishes. A push failure raises a separate red notice and leaves the merge in place. The CLI waits for the push report after releasing the agent and prints each remote’s result and a retry hint on failure. The receiving machine uses its own push setting for a paired dashboard merge (§20.4).
+   The dashboard reports the local merge result as soon as the lifecycle work finishes. While the push runs, the repo's header shows `↑` (§3.7). A push failure raises a separate red notice and leaves the merge in place. The CLI waits for the push report after releasing the agent and prints each remote’s result and a retry hint on failure. The receiving machine uses its own push setting for a paired dashboard merge (§20.4).
 
 ### 3.5 Post-Merge Cleanup
 
@@ -651,6 +651,29 @@ After merging, including when there are zero commits to merge:
 **Dashboard**: `ib watch`'s `m` key opens the merge confirmation with an unchecked “Keep agent after merge” checkbox. Focus starts on Cancel. Tab or Right cycles Cancel → Merge → checkbox → Cancel; Shift-Tab or Left reverses that order. Space toggles the focused checkbox, as indicated by its hint. Enter activates Cancel or Merge; it does nothing on the checkbox. Confirming Merge passes the checkbox value to `mergeAgent`'s `keep` option; leaving it unchecked performs the closing merge.
 
 **Not affected**: hooks (`agent-path` already treats `ib merge` as manager-only and skips flags when locating the target id; the Stop hook still counts a `--keep`-merged agent as an unfinished sub-agent, which is correct — it must still be merged or retired) and the watchdog (`merging` is a render label only; the same transient marker is already used by merge-check on live agents).
+
+### 3.7 Repo Push/Pull Indicator (TypeScript only)
+
+While a repo's main branch is being pushed or pulled, `ib watch` shows an arrow after the repo's name on its header in the agent tree: `↑` for a push, `↓` for a pull, `↕` when both run at once (for example the next merge's §3.4 step 0 pull while the previous merge's step 4 push is still running). The arrow sits before any health indicator (§14.5.1): `▾ my-app ↑ ⚠️`. Nothing queues pushes or pulls, so `↕` means both are in flight, not that one waits for the other.
+
+**What shows an arrow.** Every push or pull that reaches a remote, whichever process runs it:
+
+| Operation | Arrow | While |
+|---|---|---|
+| §3.4 step 0, the pull before a merge | `↓` | its fetches and fast-forward or rebase run; the agent row says `merging` at the same time |
+| §3.4 step 4, the push after a merge | `↑` | its `git push` calls run. The agent is already gone from the tree: the push starts after the closing cleanup (§3.5) |
+| `ib push <repo>` | `↑` | its `git push` calls run |
+| `ib pull <repo>`, and `ib watch`'s automatic pulls for peers (§20.4) | `↓` | its fetches and fast-forward or rebase run |
+
+A sandboxed caller's skipped pull or push (§3.4) shows nothing, since it reaches no remote.
+
+**How.** Each of these runs inside `withRepoSync(repoPath, kind, run)` (`src/repo-sync.ts`). It creates an empty marker file `<repo>/.itsybitsy/sync/<kind>-<pid>-<pidEpoch>-<seq>` before the run and removes it when the run settles, success or failure. `repoPath` is the registered repo whose header shows the arrow (`agent.repoPath` for a merge, even when the CLI merges from a subdirectory). `pidEpoch` is the writer's own process start (0 when it cannot be read). The marker is best-effort: when it cannot be written (no `.itsybitsy/` in the repo, a write the sandbox denies), the push or pull still runs, without an arrow. The sync directory is created on demand, but `.itsybitsy/` itself is not. In a repo that git-ignores `.itsybitsy/` as a whole, the usual setup since agents live there, a marker never shows as untracked. A repo that ignores only some of its subdirectories would show `sync/` as untracked while a push or pull runs, and an `ib merge` started then would refuse on §3.2's clean-target check. The pull's own clean check ignores untracked files.
+
+`ib watch` reads every registered repo's sync directory (one listing per repo, no file reads) on each 2 s watcher refresh, so an arrow appears and clears within one refresh. A push shorter than that may never show. A marker whose writer is gone (killed or crashed mid-push) does not count. Its PID must be alive, and the process's start must be within 60 s (`CLAUDE_PID_START_MARGIN_SECONDS`) of `pidEpoch`, the same rule as `isPidAliveSince`. With `pidEpoch` 0, or a start time that cannot be read, a live PID is enough, so a dead writer's epoch-0 marker whose PID was reused shows until that new process exits. The reader deletes a marker whose writer reads as gone once a fresh, uncached process-start read confirms it.
+
+**Filters.** Under the V filter (`non-empty`, `running-only`), a local header whose repo has a push or pull running stays shown even with no agent shown beneath it, as a pinned header does: the push after a merge starts once the merged agent, perhaps the repo's last, is gone. The Favorites view keeps its own rule (§17.1, a header shows only above a shown agent), so there an agentless repo's arrow is hidden.
+
+**Not covered.** Remote-repo headers (a paired machine's repos, §20.5) show no arrow; the peer link does not carry sync state. With a single registered repo and no peer repos, the tree draws no repo header (§20.5), so no arrow shows. The REPO pane and the info panel do not show the arrow.
 
 ---
 
@@ -798,6 +821,7 @@ After installing the updated `ib`, relaunch `ib watch` with that binary. With th
   .itsybitsy/
     repo-id                          # 8-char hex, unique per repo
     user-questions.json              # Pending agent questions
+    sync/                            # One empty marker per running push/pull of main (§3.7)
     agents/
       <agent-id>/
         meta.json                    # Agent metadata
@@ -2700,7 +2724,7 @@ When a repo has health warnings, the repo header in the agent tree shows a warni
 ▸ clean-repo          ← no warnings (no indicator)
 ```
 
-The indicator shows the highest severity across all warnings for that repo: `🔴` if any errors exist, `⚠️` if only warnings/info, nothing if clean.
+The indicator shows the highest severity across all warnings for that repo: `🔴` if any errors exist, `⚠️` if only warnings/info, nothing if clean. A running push or pull's arrow (§3.7) comes before it: `▾ my-app ↑ 🔴`.
 
 #### 14.5.2 REPO Pane Mode Details
 
@@ -3284,7 +3308,7 @@ The legacy `"teams-tree"` focus target is retained in the `FocusTarget` union so
 - **Favorites.** `AgentTreeComponent.favoriteAgentIds` (a `Set` of fully qualified ids `<machine>/<repo>/<agent>` — the row keys, see **Row keys** below; `isFavorite(agent)` checks one). Persisted in `layout.json` as `favoriteAgentIds` (§13.7), restored in `applyLayout()` and written by `persistLayout()`. `loadLayout` keeps only the entries that are fully qualified ids (three non-empty `/`-separated segments) and silently drops the rest, such as a bare id saved before row keys were qualified; there is no conversion, the user favorites again. Ids of agents that no longer exist are kept; there is no pruning. Local keys start with this machine's clean name, so `applyLayout()` rewrites a favorite whose first segment cleans to that name, and is not already it (`MacBook Pro/web/agent-1` → `macbook-pro/web/agent-1`), to the clean name. Every other favorite, including a remote one keyed by a peer's stored name, is kept as saved. `layout.json` is not rewritten on load; the next save writes the new keys.
 - **Which rows show** (`visibleList` with `favoritesOnly` on):
   - An agent shows iff it is a favorite OR any ancestor in its `meta.manager` chain is a favorite — so a favorite's descendants in the same repo show, recursively. The chain is followed through the manager links (`meta.manager`), not through the drawn tree: the tree enters a manager cycle at its first member (§20.5), so a member can be drawn above the agent it names as its manager, and favoriting any member of a cycle shows every member. A hidden repo coordinator is part of the chain, though it has no row: favoriting the agent that manages a coordinator shows the agents the coordinator manages, and favoriting the coordinator (from the Teams tab) shows them too. A manager is always in its agent's own repo (`ib new-agent` resolves it in that repo's agents dir), so each manager is looked up, and checked, by its full id in the agent's repo: the same id in another repo is another agent. Agents a favorite spawns in other repos (`ib new-agent --repo` records only `meta.spawned_by`, never `meta.manager`) are not shown. The walk is cycle-guarded: it ends where the chain comes back to an agent it has passed. A manager that is gone from the flat list (retired or merged — `ib retire` / `ib merge` do not cascade, so its children stay as orphans in the same repo) still counts when its full id is a favorite, so the orphans of a gone favorite manager keep showing; the walk ends at the gone manager because its own manager is unknown.
-  - A repo header shows iff at least one of its agents shows. Pins do not apply (they are a V-filter concept), so a pinned repo without favorites is hidden.
+  - A repo header shows iff at least one of its agents shows. Pins do not apply (they are a V-filter concept), so a pinned repo without favorites is hidden. Neither does a running push or pull (§3.7), which keeps a header under the V filter only.
   - The system-coordinator row always shows, first, as in the Agents tab (also under V). It is not an agent, so it can never be a favorite (see the `.` key below).
   - A parent-header shows only while it still has a surviving repo header (`pruneEmptyParentHeaders`).
   - Connectors are drawn again for the shown rows (`drawForest`, src/tui/agent-forest.ts), as in running-only mode, because hidden managers and siblings break the precomputed ones.

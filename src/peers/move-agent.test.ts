@@ -88,6 +88,8 @@ interface FixtureOptions {
   rehire?: (id: string, opts: { repoPath: string; archiveKey: string; resume: boolean }) => Promise<IbCommandResult>;
   /** What a retirement would not carry from the worktree (nothing by default; null: git could not say). */
   uncarried?: string[] | null;
+  /** Called while the worktree is checked, after the stop. */
+  onWorktreeCheck?: () => void;
   /** Problems the source half of the check finds right before the move. */
   problems?: string[];
   /** A retirement that fails before choosing its archive, or after publishing it (its folder left behind with `folderLeft`). */
@@ -166,7 +168,7 @@ async function depsFor(repoPath: string, machine: string, claudeHome: string, op
       if (options.rehire) return options.rehire(id, opts);
       return { ok: true, exitCode: 0, stdout: opts.resume ? `Rehired agent: ${id}` : `Reconstructed paused agent '${id}' from ${opts.archiveKey}`, stderr: "" };
     },
-    worktreeProblems: async () => options.uncarried === undefined ? [] : options.uncarried,
+    worktreeProblems: async () => { options.onWorktreeCheck?.(); return options.uncarried === undefined ? [] : options.uncarried; },
     findArchives: findRetiredAgentArchives,
     machineName: async () => machine,
     repoId: async () => machine === "laptop-a" ? "rid-a" : "rid-b",
@@ -359,10 +361,11 @@ describe("moving an agent", () => {
       const still = await depsFor(source, "laptop-a", join(dir, "claude-a"), { pauseFails: { running: true } });
       await expect(exportForMove(wanted, still.deps)).rejects.toThrow("Could not stop worker-1 to move it: Watchdog did not stop; worker-1 is still running where it was");
       expect(still.calls.steps).toEqual(["capture worker-1", "pause worker-1"]);
-      // The CLI gone while it stopped: resumed, nothing retired.
-      const cancelled = await depsFor(source, "laptop-a", join(dir, "claude-a"));
-      let asked = 0;
-      await expect(exportForMove(wanted, cancelled.deps, { allowed: async () => { if (++asked === 2) throw new Error("Move interrupted"); } }))
+      // The CLI gone while its worktree is checked, after the stop: the check
+      // right before the retirement sees it, and it is resumed, nothing retired.
+      let gone_ = false;
+      const cancelled = await depsFor(source, "laptop-a", join(dir, "claude-a"), { onWorktreeCheck: () => { gone_ = true; } });
+      await expect(exportForMove(wanted, cancelled.deps, { allowed: async () => { if (gone_) throw new Error("Move interrupted"); } }))
         .rejects.toThrow("Move interrupted; worker-1 was resumed where it was");
       expect(cancelled.calls.steps).toEqual(["capture worker-1", "pause worker-1", "resume worker-1"]);
     } finally { await rm(dir, { recursive: true, force: true }); }
@@ -449,7 +452,9 @@ describe("moving an agent", () => {
       expect((await problems())!.join()).toContain("changes to submodules (vendor/lib)");
       // Committed in the parent: nothing in the status, but the commit would leave with the worktree.
       await commit(work, "bump");
-      expect(await problems()).toEqual(["submodules have commits on no remote (vendor/lib), which leave with the worktree: push them first"]);
+      expect(await problems()).toEqual([
+        "submodules hold commits no remote has (vendor/lib: on HEAD, a branch or a stash), which leave with the worktree: push or drop them first",
+      ]);
       await git(join(work, "vendor", "lib"), "update-ref", "refs/remotes/origin/main", "HEAD");
       expect(await problems()).toEqual([]);
       // Staged content that differs from the file.
@@ -464,6 +469,47 @@ describe("moving an agent", () => {
       await rm(join(work, ".git", "MERGE_HEAD"));
       await git(work, "checkout", "-q", "--detach");
       expect(await problems()).toEqual(["its worktree is on a detached HEAD, not agent/worker-1: a retirement keeps only HEAD"]);
+      await git(work, "checkout", "-q", "agent/worker-1");
+      expect(await problems()).toEqual([]);
+      const lib = join(work, "vendor", "lib");
+      // A draft in a submodule that hides its untracked files.
+      await git(lib, "config", "status.showUntrackedFiles", "no");
+      await writeFile(join(lib, "draft.txt"), "draft\n");
+      expect((await problems())!.join()).toContain("changes to submodules (vendor/lib)");
+      await rm(join(lib, "draft.txt"));
+      // A topic branch in the submodule, its HEAD back on the pinned commit; then a stash there.
+      await git(lib, "checkout", "-q", "-b", "topic");
+      await commit(lib, "topic work");
+      await git(lib, "checkout", "-q", "--detach", "origin/main");
+      await git(lib, "branch", "-q", "-f", "main", "origin/main");
+      await git(work, "-c", "protocol.file.allow=always", "submodule", "update", "-q");
+      expect((await problems())!.join()).toContain("submodules hold commits no remote has (vendor/lib");
+      await git(lib, "branch", "-q", "-D", "topic");
+      expect(await problems()).toEqual([]);
+      await writeFile(join(lib, "a.txt"), "stashed\n");
+      await git(lib, "-c", "user.name=T", "-c", "user.email=t@example.com", "stash", "-q");
+      expect((await problems())!.join()).toContain("submodules hold commits no remote has (vendor/lib");
+      await git(lib, "stash", "drop", "-q");
+      expect(await problems()).toEqual([]);
+      // An edit hidden by assume-unchanged; a skip-worktree file that is absent (a sparse checkout) is fine.
+      await writeFile(join(work, "f.txt"), "local\n");
+      await git(work, "update-index", "--assume-unchanged", "f.txt");
+      expect((await problems())!.join()).toContain("its tracked files f.txt are marked assume-unchanged or skip-worktree");
+      await git(work, "update-index", "--no-assume-unchanged", "f.txt");
+      await git(work, "checkout", "-q", "--", "f.txt");
+      await git(work, "update-index", "--skip-worktree", "f.txt");
+      await rm(join(work, "f.txt"));
+      expect(await problems()).toEqual([]);
+      await git(work, "update-index", "--no-skip-worktree", "f.txt");
+      await git(work, "checkout", "-q", "--", "f.txt");
+      // A staged deletion whose file is still there.
+      await git(work, "rm", "-q", "--cached", "f.txt");
+      expect((await problems())!.join()).toContain("staged changes that differ from the files (f.txt)");
+      await git(work, "reset", "-q", "--", "f.txt");
+      // The rest of a multi-commit cherry-pick, once one step is committed.
+      await mkdir(join(work, ".git", "sequencer"));
+      await writeFile(join(work, ".git", "sequencer", "todo"), "pick aaaa next\n");
+      expect(await problems()).toEqual(["a cherry-pick or revert is unfinished in its worktree"]);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
@@ -641,23 +687,26 @@ describe("moving an agent over the trusted link", () => {
   const ID_B = "b2".repeat(32);
 
   /** B serves the trusted ALPN with move deps over its copy of `app`. */
-  function serve(fixture: Fixture, prepare?: (link: ReturnType<typeof createMemoryLink>) => void) {
+  function serve(fixture: Fixture, prepare?: (link: ReturnType<typeof createMemoryLink>) => void, cleanupGate?: Promise<void>) {
     const link = createMemoryLink(ID_A, ID_B);
     prepare?.(link);
     const clock = createFakeClock();
     const logs: string[] = [];
     const slot = { busy: false };
     const holds = { taken: 0, released: 0, settling: [] as string[], settled: [] as string[] };
-    const pairing = { name: "Alice" as string | null };
+    const pairing = { name: "Alice" as string | null, asked: 0 };
     const done = serveTrustedConnection(link.b, {
-      setTimer: clock.setTimer, now: clock.now, peerName: async () => pairing.name,
+      setTimer: clock.setTimer, now: clock.now, peerName: async () => { pairing.asked++; return pairing.name; },
       holdMove: () => { holds.taken++; return () => { holds.released++; }; },
       awaitSettle: archiveKey => new Promise<void>(settled => { holds.settling.push(archiveKey); settleHeld.set(archiveKey, settled); }),
       settleMove: archiveKey => { holds.settled.push(archiveKey); settleHeld.get(archiveKey)?.(); settleHeld.delete(archiveKey); },
       snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
       receiveMoveImport: (header, body, options, stillPaired, received, phaseDone, beat) =>
         receiveMoveImport(header, body, options, stillPaired, fixture.deps, received, phaseDone, beat),
-      exportForMove: (request, options) => exportForMove(request, fixture.deps, options),
+      exportForMove: async (request, options) => {
+        const exported = await exportForMove(request, fixture.deps, options);
+        return { ...exported, cleanup: async () => { await cleanupGate; await exported.cleanup(); } };
+      },
       restoreMove: request => restoreMoved(request, fixture.deps),
       moveBundleSlot: slot,
       log: line => logs.push(line),
@@ -704,8 +753,9 @@ describe("moving an agent over the trusted link", () => {
     await rm(transcriptPath(join(dir, "claude-a"), target));
     const gate = Promise.withResolvers<void>();
     const b = await depsFor(source, "laptop-b", join(dir, "claude-b"), { retireGate: gate.promise });
-    // B has the agent this time; A pulls it.
-    const side = serve(b);
+    // B has the agent this time; A pulls it. Its scratch is removed only when the test says.
+    const cleaned = Promise.withResolvers<void>();
+    const side = serve(b, undefined, cleaned.promise);
     try {
       const pack = join(dir, "pulled");
       const handle = await open(pack, "wx");
@@ -729,7 +779,10 @@ describe("moving an agent over the trusted link", () => {
       expect(moved.resumed).toBe(true);
       expect(a.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: target, archiveKey: await placedArchive(target), resume: true } }]);
       await requestMoveSettled(side.link.a, { repo: "app", id: "worker-1", archiveKey: KEY }, side.clock.setTimer);
-      expect(side.holds).toMatchObject({ taken: 1, released: 1, settled: [KEY] });
+      // Settled, but its scratch is still being removed: still held.
+      expect(side.holds).toMatchObject({ taken: 1, released: 0, settled: [KEY] });
+      cleaned.resolve();
+      await waitFor(() => side.holds.released === 1, { message: "released once cleaned up and settled" });
       // An agent it does not have is refused before anything is retired.
       await expect(requestMoveExport(side.link.a, { repo: "app", id: "worker-2", shared: main[1]! }, async () => {}, "laptop-b", side.clock.setTimer))
         .rejects.toThrow(new PeerErrorReply("Agent not found: worker-2"));
@@ -817,10 +870,11 @@ describe("moving an agent over the trusted link", () => {
       // 30 s on, packed while that space is still pending: the reply waits for
       // it, but only until the space's own deadline (70 s), not 60 s from now.
       side.clock.advance(30_000);
+      // The first pairing lookup after the retirement is the one right before the reply waits for the space.
+      const asked = side.pairing.asked;
       gate.resolve();
-      await waitFor(async () => (await readdir(join(runtimeNames.runtimeDir(source), "move-bundles")).catch(() => [] as string[]))
-        .some(name => name.startsWith("bundle-")), { message: "packing" });
-      await Bun.sleep(200);
+      await waitFor(() => side.pairing.asked > asked, { message: "packed, and the reply about to wait" });
+      await Bun.sleep(20);
       expect(b.calls.rehired).toEqual([]);
       side.clock.advance(30_000);
       await waitFor(() => cancelled, { message: "the stream given up at the space's own deadline" });

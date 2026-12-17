@@ -3046,27 +3046,36 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           // Set once a write to the reply has stalled (a marker, or the receipt):
           // the stream is given up, and nothing more is written to it.
           let markStalled = false;
-          const mark = (bytes: number) => {
-            const at = now();
-            if (marking || markFailed || at < nextMarkAt || bytes - markedAt < 1024) return;
-            nextMarkAt = at + MOVE_BUNDLE_PROGRESS_INTERVAL_MS;
-            markedAt = bytes;
-            const write: Promise<void> = stream.writeAll(MOVE_BUNDLE_PROGRESS).then(() => {}, () => { markFailed = true; })
-              .finally(() => { if (marking === write) marking = undefined; });
-            marking = write;
-          };
-          // A marker write under way settles before the receipt or a refusal
-          // starts; one that does not within the idle timeout is a reply path
-          // that stalled, and the stream is given up rather than written into.
-          // Giving the stream up: a reset that cannot settle behind the stalled
-          // write within its grace closes the connection, so a requester left
-          // waiting for that stream's teardown is not held on it.
+          // Giving the stream up, once: a reset that cannot settle behind the
+          // stalled write within its grace closes the connection, so a
+          // requester left waiting for that stream's teardown is not held on it.
+          const markGivenUp = Promise.withResolvers<void>();
           const giveUp = async () => {
+            if (markStalled) return;
             markStalled = true;
+            markGivenUp.resolve();
             if (!await settledWithinGrace(stream.cancel(), deps)) closeQuietly(conn, PEER_CLOSE.error, "move bundle reply stalled");
           };
+          // One marker write at a time, with its idle deadline armed as it
+          // starts: one that does not go out by then is a reply path that
+          // stalled, and the stream is given up rather than written into.
+          const writeMarker = () => {
+            const write: Promise<void> = stream.writeAll(MOVE_BUNDLE_PROGRESS).then(() => {}, () => { markFailed = true; })
+              .finally(() => { if (marking === write) marking = undefined; stopWatch(); });
+            marking = write;
+            const stopWatch = deps.setTimer(IDLE_TIMEOUT_MS, () => { if (marking === write) void giveUp(); });
+          };
+          const mark = (bytes: number) => {
+            const at = now();
+            if (marking || markFailed || markStalled || at < nextMarkAt || bytes - markedAt < 1024) return;
+            nextMarkAt = at + MOVE_BUNDLE_PROGRESS_INTERVAL_MS;
+            markedAt = bytes;
+            writeMarker();
+          };
+          // A marker write under way settles before the receipt or a refusal
+          // starts, or meets its own deadline: never a second wait.
           const afterMarker = async () => {
-            if (!markStalled && marking && !await settledWithinGrace(marking, deps, IDLE_TIMEOUT_MS)) await giveUp();
+            if (!markStalled && marking) await Promise.race([marking, markGivenUp.promise]);
             if (markStalled) throw new Error("The reply stream stalled");
           };
           // A space every 10 s while an import runs (a rehire can wait on a
@@ -3078,10 +3087,7 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           const beat = () => {
             if (marking || markFailed || markStalled || replying) return;
             transfer?.progress(header.size);
-            const write: Promise<void> = stream.writeAll(MOVE_BUNDLE_PROGRESS).then(() => {}, () => { markFailed = true; })
-              .finally(() => { if (marking === write) marking = undefined; stopWatch(); });
-            marking = write;
-            const stopWatch = deps.setTimer(IDLE_TIMEOUT_MS, () => { if (marking === write) void giveUp(); });
+            writeMarker();
           };
           try {
             // The ref changes only while the pairing holds (receiveMoveBundle asks
@@ -3422,7 +3428,12 @@ async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from,
     if (await stillPaired() === null) return;
     exported = await deps.exportForMove(parsed, {
       signal, setTimer: deps.setTimer,
-      allowed: async () => { if (await stillPaired() === null) throw new Error("Machine is no longer paired"); },
+      // Before the stop and right before the retirement: a requester whose
+      // stream was already given up (a space that could not go out) is gone.
+      allowed: async () => {
+        if (await stillPaired() === null) throw new Error("Machine is no longer paired");
+        if (heartbeat.stalled) throw new Error("The reply stream stalled");
+      },
       onBeat: heartbeat.beat,
     });
     const body = { handle: handle = await open(exported.file, "r"), size: exported.size };
@@ -3438,10 +3449,15 @@ async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from,
       op: MOVE_EXPORT_OP, archiveKey: exported.archiveKey, size: exported.size, sha256: exported.sha256, running: exported.running,
     }), deps.setTimer, signal);
     await sendFileBody(body, stream, { ...options, onProgress: bytes => transfer?.progress(bytes) });
-    // From here the requester may get the whole pack: registered first, so
-    // its word on the import (even an early one) is never missed.
-    settling = deps.awaitSettle?.(exported.archiveKey) ?? Promise.resolve();
-    await waitForIO(options, () => stream.finish());
+    // As the FIN is attempted, the requester may get the whole pack:
+    // registered right then, so its word on the import (even an early one) is
+    // never missed. A wait that ends before it is attempted leaves nothing
+    // the requester could import.
+    const archiveKey = exported.archiveKey;
+    await waitForIO(options, () => {
+      settling = deps.awaitSettle?.(archiveKey) ?? Promise.resolve();
+      return stream.finish();
+    });
     transfer?.ok();
     deps.log(`peer link: ${singleLine(peerName)} took ${parsed.id} from ${parsed.repo} (archive ${exported.archiveKey})`);
   } catch (err) {

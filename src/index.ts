@@ -577,8 +577,9 @@ const COMMAND_HELP: Record<string, string> = {
     "  archive, Claude session and commits over the peer link (no push or\n" +
     "  pull), and rehires it on the other machine. A move that fails for\n" +
     "  certain rehires it where it was; when the outcome is unknown, the\n" +
-    "  message says what to check before you rehire it. Needs ib watch\n" +
-    "  running here.\n" +
+    "  message says what to check before you rehire it. Git-ignored files\n" +
+    "  do not travel, and work a retirement would lose (a rebase under way,\n" +
+    "  submodule changes, ...) stops the move. Needs ib watch running here.\n" +
     "  --check         Check only, and change nothing\n" +
     "  --commits       Check, then carry the agent's commits to the machine that\n" +
     "                  would receive it, as a git bundle over the peer link (no\n" +

@@ -1448,8 +1448,9 @@ export class PeerService {
       // No frame read here: the paired machine rehires the agent itself when
       // its reply cannot be written, but a reply it wrote whole may have been lost.
       if (archiveKey === undefined) {
-        throw new Error(`${why}; ${wanted.id} may be retired on ${machine}: ${machine} rehires it itself when it could not send it, ` +
-          `but if it is retired there (ib list on ${machine}), ib rehire ${wanted.id} there restores it`, { cause: err });
+        throw new Error(`${why}; ${wanted.id} may be retired on ${machine}: ${machine} rehires it itself when its reply failed before ` +
+          `the end, but keeps it retired once that reply may have gone out whole; if it is retired there (ib list on ${machine}), ` +
+          `ib rehire ${wanted.id} there restores it`, { cause: err });
       }
       // Exactly the archive its export made, whatever its key's place among the
       // others there; under this ib watch's own lifetime, not the CLI's, which

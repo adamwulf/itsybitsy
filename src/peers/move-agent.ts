@@ -844,7 +844,9 @@ export function restoreOutcomeText(outcome: RestoreOutcome, id: string, machine:
  * entries, staged content that differs from the file, and anything about a
  * submodule (its pointer, staged or not, and the work inside it).
  */
-export function uncarriedWork(porcelain: string, id: string): string[] {
+export function uncarriedWork(porcelain: string, id: string,
+  /** Paths deleted from the index whose files are still there (a `git rm --cached`): staged state the diff would lose. */
+  keptAfterUnstage: ReadonlySet<string> = new Set()): string[] {
   const problems: string[] = [];
   const unmerged: string[] = [];
   const staged: string[] = [];
@@ -869,7 +871,7 @@ export function uncarriedWork(porcelain: string, id: string): string[] {
     const sub = parts[2] ?? "N...";
     if (parts[0] === "u") unmerged.push(path);
     else if (sub.startsWith("S") && (sub !== "S..." || xy !== "..")) submodules.push(path);
-    else if (!sub.startsWith("S") && xy[0] !== "." && xy[1] !== ".") staged.push(path);
+    else if (!sub.startsWith("S") && ((xy[0] !== "." && xy[1] !== ".") || (xy[0] === "D" && keptAfterUnstage.has(path)))) staged.push(path);
   }
   if (unmerged.length) problems.push(`it has unmerged files (${unmerged.join(", ")})`);
   if (staged.length) {
@@ -882,19 +884,44 @@ export function uncarriedWork(porcelain: string, id: string): string[] {
   return problems;
 }
 
-/** The git operations whose unfinished state a retirement would drop, by the file each leaves in the worktree's git folder. */
+/** The paths a porcelain v2 status lists as deleted from the index (`D` staged). */
+export function indexDeletions(porcelain: string): string[] {
+  const deleted: string[] = [];
+  const fields = porcelain.split("\0");
+  for (let at = 0; at < fields.length; at++) {
+    const parts = fields[at]!.split(" ");
+    if (parts[0] === "2") at++;
+    if (parts[0] === "1" && parts[1]?.[0] === "D") deleted.push(parts.slice(8).join(" "));
+  }
+  return deleted;
+}
+
+/**
+ * The git operations whose unfinished state a retirement would drop, by
+ * what each leaves in the worktree's git folder (the sequencer keeps the
+ * rest of a multi-commit cherry-pick or revert once one step is committed).
+ */
 const UNFINISHED = [["rebase-merge", "a rebase"], ["rebase-apply", "a rebase"], ["MERGE_HEAD", "a merge"],
-  ["CHERRY_PICK_HEAD", "a cherry-pick"], ["REVERT_HEAD", "a revert"]] as const;
+  ["CHERRY_PICK_HEAD", "a cherry-pick"], ["REVERT_HEAD", "a revert"], ["sequencer", "a cherry-pick or revert"]] as const;
 
 /**
  * {@link MoveAgentDeps.worktreeProblems} with `run` (git): the status, the
- * unfinished operations, and each initialized submodule's checked-out commit
- * when no remote-tracking ref has it (it would leave with the worktree).
+ * unfinished operations, tracked files present but marked assume-unchanged
+ * or skip-worktree (their edits are hidden from the retirement's diff; a
+ * sparse checkout's absent files are fine), and each initialized
+ * submodule's commits (HEAD, branches, stash) that no remote-tracking ref
+ * has: its repository leaves with the worktree.
  */
 export async function readWorktreeProblems(run: MoveBundleDeps["run"], worktree: string, id: string): Promise<string[] | null> {
-  const status = await run(["git", "-C", worktree, "status", "--porcelain=v2", "-z", "--branch", "--ignore-submodules=none"]);
+  // Untracked files shown everywhere: a submodule's own `status.showUntrackedFiles=no` would hide its drafts.
+  const status = await run(["git", "-c", "status.showUntrackedFiles=all", "-C", worktree, "status", "--porcelain=v2", "-z", "--branch",
+    "--ignore-submodules=none"]);
   if (status.exitCode !== 0) return null;
-  const problems = uncarriedWork(status.stdout, id);
+  const kept = new Set<string>();
+  for (const path of indexDeletions(status.stdout)) {
+    if (await lstat(join(worktree, path)).then(() => true, () => false)) kept.add(path);
+  }
+  const problems = uncarriedWork(status.stdout, id, kept);
   const paths = await run(["git", "-C", worktree, "rev-parse", ...UNFINISHED.flatMap(([name]) => ["--git-path", name])]);
   if (paths.exitCode !== 0) return null;
   const found = new Set<string>();
@@ -902,11 +929,31 @@ export async function readWorktreeProblems(run: MoveBundleDeps["run"], worktree:
     if (await lstat(resolve(worktree, line)).then(() => true, () => false)) found.add(UNFINISHED[n]![1]);
   }
   for (const what of found) problems.push(`${what} is unfinished in its worktree`);
+  const flagged = await run(["git", "-C", worktree, "ls-files", "-v", "-z"]);
+  if (flagged.exitCode !== 0) return null;
+  const hidden: string[] = [];
+  for (const entry of flagged.stdout.split("\0")) {
+    // `h` (and any lowercase tag): assume-unchanged; `S`: skip-worktree.
+    const tag = entry[0];
+    if (!tag || entry[1] !== " " || !(tag === "S" || (tag >= "a" && tag <= "z"))) continue;
+    const path = entry.slice(2);
+    if (await lstat(join(worktree, path)).then(() => true, () => false)) hidden.push(path);
+  }
+  if (hidden.length) {
+    problems.push(`its tracked files ${hidden.join(", ")} are marked assume-unchanged or skip-worktree, which hides their edits from a retirement: ` +
+      "clear the marks (git update-index --no-assume-unchanged / --no-skip-worktree) and review them first");
+  }
+  // Every stash entry (a --glob would miss refs/stash itself), HEAD and the
+  // branches. A failed git fails the whole scan, rather than reading as none.
   const local = await run(["git", "-C", worktree, "submodule", "foreach", "--quiet", "--recursive",
-    'test -z "$(git rev-list -n 1 HEAD --not --remotes)" || echo "$displaypath"']);
+    'stashes=$(git stash list --format=%H) || exit 1; ' +
+    'out=$(git rev-list -n 1 HEAD --branches $stashes --not --remotes) || exit 1; test -z "$out" || echo "$displaypath"']);
   if (local.exitCode !== 0) return null;
   const only = local.stdout.split("\n").filter(Boolean);
-  if (only.length) problems.push(`submodules have commits on no remote (${only.join(", ")}), which leave with the worktree: push them first`);
+  if (only.length) {
+    problems.push(`submodules hold commits no remote has (${only.join(", ")}: on HEAD, a branch or a stash), which leave with the worktree: ` +
+      "push or drop them first");
+  }
   return problems;
 }
 

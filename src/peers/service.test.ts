@@ -4225,8 +4225,9 @@ describe("PeerService moving agents", () => {
       await stream.readToEnd(4096);
       far.close(PEER_CLOSE.done, "gone");
       const failed = await moving;
-      expect((failed as Error).message).toEndWith("; worker-1 may be retired on laptop-c: laptop-c rehires it itself when it could not send it, " +
-        "but if it is retired there (ib list on laptop-c), ib rehire worker-1 there restores it");
+      expect((failed as Error).message).toEndWith("; worker-1 may be retired on laptop-c: laptop-c rehires it itself when its reply failed " +
+        "before the end, but keeps it retired once that reply may have gone out whole; if it is retired there (ib list on laptop-c), " +
+        "ib rehire worker-1 there restores it");
     } finally { await service.shutdown(); }
   });
 
@@ -4267,6 +4268,29 @@ describe("PeerService moving agents", () => {
     await expect(service.moveAgent(ID_REMOTE, { direction: "pull", repo: "app", id: "worker-1", shared: pack.head }))
       .rejects.toThrow("ib watch is quitting; the move did not start");
     await service.shutdown();
+  });
+
+  test("quitting ib watch waits for a move it serves, a rollback the paired machine asked for included", async () => {
+    const pack = await packed();
+    const rehiring = Promise.withResolvers<IbCommandResult>();
+    const started = Promise.withResolvers<void>();
+    const deps = moveDeps(pack.repo, { rehire: async () => { started.resolve(); return rehiring.promise; } });
+    const { service, endpoint, logs } = await connected(deps);
+    const inbound = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    try {
+      const stream = await inbound.openBi();
+      await stream.writeAll(new TextEncoder().encode(JSON.stringify({ op: "move-restore", repo: "app", id: "worker-1", archiveKey: KEY, resume: true })));
+      await stream.finish();
+      await started.promise;
+      let stopped = false;
+      const stopping = service.shutdown().then(() => { stopped = true; });
+      await waitFor(() => logs.includes("peering: waiting up to 120 s for a move of an agent to finish"), { message: "waiting" });
+      await Bun.sleep(20);
+      expect(stopped).toBe(false);
+      rehiring.resolve({ ok: true, exitCode: 0, stdout: "Rehired agent: worker-1", stderr: "" });
+      await stopping;
+      expect(logs.some(line => line.includes("had worker-1 rehired here from") && line.endsWith(": resumed"))).toBe(true);
+    } finally { inbound.close(PEER_CLOSE.done, "done"); }
   });
 
   test("quitting ib watch waits for a move under way to finish", async () => {

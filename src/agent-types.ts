@@ -552,16 +552,12 @@ async function readRawTypeFile(
   name: string, home = userHome(), parse = parseAgentTypeFile,
 ): Promise<{ frontmatter: Record<string, unknown>; body: string }> {
   const typeFile = join(home, ".itsybitsy", "agent-types", `${name}.md`);
-
-  const file = Bun.file(typeFile);
-  if (!(await file.exists())) {
-    throw new Error(
-      `Unknown agent type '${name}'. Run 'ib init-types' to restore default type files, or create ${typeFile}`,
-    );
+  const content = await Bun.file(typeFile).text();
+  try {
+    return parse(content);
+  } catch (error) {
+    throw new Error(`${typeFile}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
-
-  const content = await file.text();
-  return parse(content);
 }
 
 /** Validate permission values before the ordinary parser can normalize them. */
@@ -608,13 +604,15 @@ async function resolveChain(
   try {
     raw = await readRawTypeFile(name, home, parse);
   } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    const expectedPath = join(home, ".itsybitsy", "agent-types", `${name}.md`);
     if (visited.length === 0) {
-      // Leaf type doesn't exist — re-throw the clean "unknown agent type" message
-      throw err;
+      throw new Error(
+        `Unknown agent type '${name}'. Run 'ib init-types' to restore default type files, or create ${expectedPath}`,
+      );
     }
     // Missing parent — produce a child-aware error
     const child = visited[visited.length - 1]!;
-    const expectedPath = join(home, ".itsybitsy", "agent-types", `${name}.md`);
     throw new Error(
       `Type '${child}' inherits from unknown type '${name}' (file not found: ${expectedPath})`,
     );
@@ -929,12 +927,13 @@ export async function loadAgentType(name: string, home = userHome(), { strictPer
   if (strictPermissions) {
     for (const layer of chain) {
       const permissions = layer.frontmatter.permissions;
-      if (permissions === undefined) continue;
-      if (permissions === null || typeof permissions !== "object" || Array.isArray(permissions)) {
+      if (permissions === undefined || permissions === null) continue;
+      if (typeof permissions !== "object" || Array.isArray(permissions)) {
         throw new Error(`Type '${layer.name}': permissions must be an object with allow and deny lists`);
       }
       for (const [key, entries] of Object.entries(permissions)) {
-        if ((key === "allow" || key === "deny") &&
+        // YAML represents a bare key (including a list with only comments) as null.
+        if ((key === "allow" || key === "deny") && entries !== null &&
             (!Array.isArray(entries) || entries.some(entry => typeof entry !== "string"))) {
           throw new Error(`Type '${layer.name}': permissions.${key} must be a list of strings`);
         }

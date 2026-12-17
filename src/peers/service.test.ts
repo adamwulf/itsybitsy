@@ -66,6 +66,9 @@ import type { RemoteSpawnDeps } from "./new-agent";
 import { createAttachmentReceiver } from "./receive-attachments";
 import { encodeSnapshotReply } from "./remote-snapshot";
 import { encodeFrameHeader } from "./send-frame";
+import { packArchive, type MoveAgentDeps } from "./move-agent";
+import { findRetiredAgentArchives } from "../agent-lifecycle";
+import type { IbCommandResult } from "../ib-commands";
 import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
 import { connect } from "node:net";
 import { AGENT_TYPE_PUBLISH_OP, AGENT_TYPE_PUBLISH_PROGRESS_BYTE, AGENT_TYPE_PUBLISH_REPLY_IDLE_MS, encodeAgentTypePublish } from "./agent-type-publish";
@@ -4071,3 +4074,161 @@ test("usage sync publishes local history and independently replaces two peers' s
     await service.shutdown();
   }
 }, 15_000);
+
+// `ib move` (SPEC §20.4 "Moving an agent"): the pull's import, and quitting, against a paired machine the test plays.
+describe("PeerService moving agents", () => {
+  const KEY = "20261217-101500-worker-1";
+  const SESSION = "11111111-2222-4333-8444-555555555555";
+
+  /**
+   * Repo `app` here (one commit, the agent's head), and the pack of worker-1's
+   * archive the paired machine would send for it.
+   */
+  async function packed() {
+    const repo = join(home, "app");
+    const git = async (...args: string[]) => {
+      const proc = Bun.spawn(["git", "-C", repo, ...args], { stdout: "pipe", stderr: "pipe" });
+      const out = await new Response(proc.stdout).text();
+      if (await proc.exited !== 0) throw new Error(`git ${args.join(" ")} failed`);
+      return out.trim();
+    };
+    await mkdir(repo, { recursive: true });
+    await git("init", "-q", "-b", "main");
+    await git("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "one");
+    const head = await git("rev-parse", "HEAD");
+    const archive = join(home, "archive");
+    await mkdir(archive);
+    await writeFile(join(archive, "meta.json"), JSON.stringify({
+      id: "worker-1", session_id: SESSION, tmux_session: "x", queue_key: "laptop-c/app/worker-1", prompt: "work", manager: null,
+      created: "2026-12-17T10:00:00Z", created_epoch: 1, worktree: true, worker: true, model: "claude:opus", claude_pid: "", agentType: "worker",
+    }));
+    await writeFile(join(archive, "retirement.json"), JSON.stringify({
+      version: 1, agentId: "worker-1", retiredAt: "2026-12-17T10:15:00Z", repoPath: "/c/app", archiveKey: KEY, worktree: true,
+      gitHead: head, headRef: `refs/itsybitsy/retired/${KEY}/head`, untrackedFiles: [], prunedTeams: [],
+    }));
+    await writeFile(join(archive, "worktree.patch"), "");
+    await writeFile(join(archive, "transcript.jsonl"), "{}\n");
+    const file = join(home, "pack");
+    await packArchive(archive, null, { agentId: "worker-1", archiveKey: KEY, from: { machine: "laptop-c", worktree: "/c/app/.itsybitsy/agents/worker-1/repo" } }, file);
+    const bytes = new Uint8Array(await readFile(file));
+    return { repo, head, bytes, sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex") };
+  }
+
+  /** This machine's move deps over `repo`: `rehire` and `derivePolicy` are the test's. */
+  function moveDeps(repo: string, overrides: Partial<MoveAgentDeps>): MoveAgentDeps {
+    const unused = async (): Promise<never> => { throw new Error("not in a pull's import"); };
+    return {
+      listRepos: async () => [{ path: repo, name: "app" }],
+      resolveAgent: async () => ({ agent: null }),
+      run: async (cmd, signal) => {
+        signal?.throwIfAborted();
+        const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      },
+      checkSource: unused, pause: unused, resume: unused, findTranscript: unused, retire: unused,
+      rehire: async id => ({ ok: true, exitCode: 0, stdout: `Rehired agent: ${id}`, stderr: "" }),
+      findArchives: findRetiredAgentArchives,
+      machineName: async () => "laptop",
+      repoId: async () => "rid",
+      derivePolicy: async () => ({ sandbox: { enabled: false } as never, paths: { allowRead: [], allowWrite: [], deny: [] }, warnings: [] }),
+      claudeHome: () => join(home, "claude"),
+      notify: async () => {},
+      ...overrides,
+    };
+  }
+
+  /** A service connected to ID_REMOTE over a memory link whose far end the test drives. */
+  async function connected(deps: MoveAgentDeps) {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const rig = makeService({ moveAgents: async () => deps });
+    const fars: MemoryConnection[] = [];
+    rig.endpoint.connectImpl = async id => {
+      const link = createMemoryLink("00".repeat(32), id);
+      fars.push(link.b);
+      return serviceConnection(link.a, PEER_ALPN);
+    };
+    await rig.service.bootIfPaired();
+    await waitFor(() => fars.length === 1, { message: "dialed" });
+    const far = fars[0]!;
+    const first = await far.acceptBi();
+    await first.readToEnd(4096);
+    await first.writeAll(encodeAgentsReply({ coordinator: null, repos: [], agents: [], questions: [] }));
+    await first.finish();
+    await waitFor(() => rig.service.view().links[0]?.connected === true, { message: "connected" });
+    /** Answer the move-export request with the pack, then FIN. */
+    const sendPack = async (pack: { bytes: Uint8Array; sha256: string }) => {
+      const stream = await far.acceptBi();
+      expect(JSON.parse(new TextDecoder().decode(await stream.readToEnd(4096)))).toMatchObject({ op: "move-export", repo: "app", id: "worker-1" });
+      await stream.writeAll(encodeFrameHeader({ op: "move-export", archiveKey: KEY, size: pack.bytes.length, sha256: pack.sha256 }));
+      await stream.writeAll(pack.bytes);
+      await stream.finish();
+    };
+    return { ...rig, far, sendPack };
+  }
+
+  test("a pull whose link drops once the whole pack is here still imports and rehires the agent here", async () => {
+    const pack = await packed();
+    const policy = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    const rehired: string[] = [];
+    const deps = moveDeps(pack.repo, {
+      derivePolicy: async () => {
+        reached.resolve();
+        await policy.promise;
+        return { sandbox: { enabled: false } as never, paths: { allowRead: [], allowWrite: [], deny: [] }, warnings: [] };
+      },
+      rehire: async (id, opts) => { rehired.push(opts.archiveKey); return { ok: true, exitCode: 0, stdout: `Rehired agent: ${id}`, stderr: "" }; },
+    });
+    const { service, far, sendPack } = await connected(deps);
+    try {
+      const moving = service.moveAgent(ID_REMOTE, { direction: "pull", repo: "app", id: "worker-1", shared: pack.head });
+      await sendPack(pack);
+      await reached.promise;
+      // The paired machine goes away while this machine is importing.
+      far.close(PEER_CLOSE.done, "gone");
+      await waitFor(() => service.view().links[0]?.connected === false, { message: "disconnected" });
+      policy.resolve();
+      expect(await moving).toEqual({ message: "Rehired agent: worker-1", resumed: true, warnings: [] });
+      expect(rehired).toEqual([expect.stringMatching(/^\d{8}-\d{6}-worker-1$/)]);
+    } finally { await service.shutdown(); }
+  });
+
+  test("a pull whose import fails asks the paired machine to rehire the agent from what it just retired", async () => {
+    const pack = await packed();
+    const deps = moveDeps(pack.repo, { rehire: async () => ({ ok: false, exitCode: 1, stdout: "", stderr: "tmux is gone" }) });
+    const { service, far, sendPack } = await connected(deps);
+    try {
+      const moving = service.moveAgent(ID_REMOTE, { direction: "pull", repo: "app", id: "worker-1", shared: pack.head }).catch((err: Error) => err);
+      await sendPack(pack);
+      const restore = await far.acceptBi();
+      expect(JSON.parse(new TextDecoder().decode(await restore.readToEnd(4096)))).toMatchObject({ op: "lifecycle", action: "rehire", id: "worker-1", repo: "app" });
+      await restore.writeAll(new TextEncoder().encode(JSON.stringify({ ok: true, output: "Rehired agent: worker-1" })));
+      await restore.finish();
+      const failed = await moving;
+      expect(failed).toBeInstanceOf(Error);
+      expect((failed as Error).message).toBe("Could not rehire worker-1 here: tmux is gone; worker-1 was rehired on laptop-c");
+      // Nothing of it stays here.
+      expect(await readdir(join(pack.repo, ".itsybitsy", "archive")).catch(() => [])).toEqual([]);
+    } finally { await service.shutdown(); }
+  });
+
+  test("quitting ib watch waits for a move under way to finish", async () => {
+    const pack = await packed();
+    const rehiring = Promise.withResolvers<IbCommandResult>();
+    const started = Promise.withResolvers<void>();
+    const deps = moveDeps(pack.repo, { rehire: async () => { started.resolve(); return rehiring.promise; } });
+    const { service, logs, sendPack } = await connected(deps);
+    const moving = service.moveAgent(ID_REMOTE, { direction: "pull", repo: "app", id: "worker-1", shared: pack.head });
+    await sendPack(pack);
+    await started.promise;
+    let stopped = false;
+    const stopping = service.shutdown().then(() => { stopped = true; });
+    await waitFor(() => logs.includes("peering: waiting up to 120 s for a move of an agent to finish"), { message: "waiting" });
+    await Bun.sleep(20);
+    expect(stopped).toBe(false);
+    rehiring.resolve({ ok: true, exitCode: 0, stdout: "Rehired agent: worker-1", stderr: "" });
+    expect((await moving).resumed).toBe(true);
+    await stopping;
+  });
+});

@@ -74,6 +74,15 @@ function formatArchiveTimestamp(date: Date = new Date()): string {
   );
 }
 
+/**
+ * A new archive key for `agentId`, from this machine's clock. Keys sort by
+ * that local time, and rehire takes the newest: a moved archive gets one
+ * here too (src/peers/move-agent.ts), not the other machine's.
+ */
+export function newArchiveKey(agentId: string, date: Date = new Date()): string {
+  return `${formatArchiveTimestamp(date)}-${agentId}`;
+}
+
 const RETIREMENT_PAYLOAD_DIR = ".retirement";
 const RETIREMENT_MANIFEST_FILE = "retirement.json";
 const WORKTREE_PATCH_FILE = "worktree.patch";
@@ -305,7 +314,7 @@ export async function prepareAgentRetirement(
     throw new Error(`invalid agent id: ${agentId}`);
   }
 
-  const archiveKey = `${formatArchiveTimestamp()}-${agentId}`;
+  const archiveKey = newArchiveKey(agentId);
   const archivePath = join(runtimeNames.runtimeDir(repoPath), "archive", archiveKey);
   if (await lstat(archivePath).then(() => true).catch(() => false)) {
     throw new Error(`retirement archive already exists: ${archiveKey}`);

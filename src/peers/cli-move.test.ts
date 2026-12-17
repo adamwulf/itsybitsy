@@ -146,16 +146,18 @@ describe("runMove", () => {
     expect(pulled.moves).toEqual([{ peer: LAPTOP_B.id, machine: "laptop-b", request: { direction: "pull", repo: "app", id: "worker-9", shared: BASE } }]);
   });
 
-  test("a move the check refuses is not handed over; one whose session did not resume says how to resume it", async () => {
+  test("a move the check refuses is not handed over; one that left the agent stopped says what starts it", async () => {
     const refused = fixture({ replies: { "laptop-b": ok({ problems: ["An agent worker-1 is already active in app"], warnings: [], shared: BASE }) } });
     expect((await runMove(["worker-1", "laptop-b"], refused.deps)).stderr)
       .toBe("worker-1 cannot move from laptop-a to laptop-b:\n  laptop-b: An agent worker-1 is already active in app");
     expect(refused.moves).toEqual([]);
     const stopped = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: BASE }) },
-      moved: ok({ message: "Reconstructed stopped agent 'worker-1'", resumed: false, warnings: ["Resume failed: tmux"] }) });
+      moved: ok({ message: "Reconstructed stopped agent 'worker-1'", resumed: false,
+        stopped: "Re-seal failed: disk full (ib sandbox refresh worker-1, then ib resume worker-1 starts it)", warnings: ["Re-seal failed: disk full"] }) });
     expect(await runMove(["worker-1", "laptop-b"], stopped.deps)).toEqual({
-      ok: true, exitCode: 0, stdout: "Moved worker-1 from laptop-a to laptop-b, but its session did not resume: run ib resume worker-1 on laptop-b",
-      stderr: "Warning: laptop-b: Resume failed: tmux",
+      ok: true, exitCode: 0,
+      stdout: "Moved worker-1 from laptop-a to laptop-b, but it is stopped on laptop-b: Re-seal failed: disk full (ib sandbox refresh worker-1, then ib resume worker-1 starts it)",
+      stderr: "Warning: laptop-b: Re-seal failed: disk full",
     });
   });
 
@@ -172,7 +174,7 @@ describe("runMove", () => {
     cancelled.deps.move = async () => { stopping.abort(); return { ok: false, exitCode: 130, stdout: "", stderr: "outcome unknown — check laptop-b and this machine" }; };
     expect(await runMove(["worker-1", "laptop-b"], cancelled.deps, stopping.signal)).toEqual({
       ok: false, exitCode: 130, stdout: "",
-      stderr: "Move cancelled: check laptop-a and laptop-b for worker-1 (ib rehire worker-1 restores it where it is retired)",
+      stderr: "Move cancelled: check laptop-b first (its ib watch log says whether worker-1 moved there); if it did not, ib rehire worker-1 on laptop-a restores it",
     });
   });
 

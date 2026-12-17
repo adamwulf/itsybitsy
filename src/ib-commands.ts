@@ -786,9 +786,8 @@ export async function rehireAgent(
   agentId: string,
   /**
    * `archiveKey` names the exact archive to rehire from, rather than the
-   * newest: a move brings an archive whose key comes from the other
-   * machine's clock, which an older local archive of the same agent could
-   * otherwise outrank.
+   * newest: a move (src/peers/move-agent.ts) rehires the archive it just
+   * placed, or the one its retirement just made, and no other.
    */
   opts: { repoPath?: string; archiveKey?: string } = {},
 ): Promise<IbCommandResult> {

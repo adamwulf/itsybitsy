@@ -1,14 +1,17 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rm, symlink, writeFile } from "fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from "fs/promises";
 import { tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
 import { findRetiredAgentArchives } from "../agent-lifecycle";
 import type { Agent } from "../agents";
 import { encodeClaudeProjectPath } from "../claude-project-name";
 import type { IbCommandResult } from "../ib-commands";
 import type { RepoEntry } from "../registry";
 import * as runtimeNames from "../runtime-names";
-import { exportForMove, importMovedAgent, MOVE_IMPORT_OP, packArchive, receiveMoveImport, unpackArchive, type MoveAgentDeps } from "./move-agent";
+import { waitFor } from "../test-utils";
+import {
+  exportForMove, importMovedAgent, MOVE_HEARTBEAT_MS, MOVE_IMPORT_OP, packArchive, receiveMoveImport, unpackArchive, type MoveAgentDeps,
+} from "./move-agent";
 import { PEER_CLOSE, PeerErrorReply, requestMoveExport, requestMoveImport, serveTrustedConnection } from "./peer-link";
 import { createFakeClock, createMemoryLink } from "./test-pair-transport";
 import { incomingCommitsRef, type RunCommand } from "./move-commits";
@@ -32,7 +35,12 @@ const commit = (cwd: string, message: string) =>
   git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", message);
 
 const SESSION = "11111111-2222-4333-8444-555555555555";
+/** The session a /clear started: the archive keeps its transcript, a rehire resumes {@link SESSION}. */
+const NEWER = "99999999-2222-4333-8444-555555555555";
 const KEY = "20261217-101500-worker-1";
+/** What the resumed session's transcript holds on the agent's machine. */
+const CONVERSATION = `{"sessionId":"${SESSION}","n":1}\n`;
+const isLocalKey = expect.stringMatching(/^\d{8}-\d{6}-worker-1$/);
 
 /**
  * Two machines' copies of repo `app`: the source has main 0..2 and agent
@@ -62,19 +70,53 @@ const agentMeta = (repoPath: string) => ({
   prompt: "work", manager: "boss", created: "2026-12-17T10:00:00Z", created_epoch: 1, worktree: true, worker: true,
   model: "claude:opus", claude_pid: "4242", agentType: "worker", sandbox: { enabled: true, rawAllow: [`${repoPath}/x`], domains: [] },
   paths: { allowRead: [repoPath], allowWrite: [], deny: [] }, sandbox_proxy_port: 9999, watchdog_pid: 77,
+  spawned_by: { agent_id: "boss", repo_path: repoPath }, transcript: { sessionId: NEWER, path: "/elsewhere" },
 });
 
-interface Fixture { deps: MoveAgentDeps; calls: { retired: string[]; rehired: Array<{ id: string; opts: unknown }>; notes: string[] } }
+/** Where Claude keeps session `id` for worker-1's worktree in `repoPath`. */
+const transcriptPath = (claudeHome: string, repoPath: string, id = SESSION) =>
+  join(claudeHome, "projects", encodeClaudeProjectPath(join(repoPath, ".itsybitsy", "agents", "worker-1", "repo")), `${id}.jsonl`);
 
-/** One machine's deps over its copy of `app`. `retire` builds a retirement archive as `ib retire` does. */
-function depsFor(repoPath: string, machine: string, claudeHome: string, rehire?: (id: string, opts: { repoPath: string; archiveKey: string }) => Promise<IbCommandResult>): Fixture {
-  const calls: Fixture["calls"] = { retired: [], rehired: [], notes: [] };
+interface Fixture {
+  deps: MoveAgentDeps;
+  calls: { steps: string[]; rehired: Array<{ id: string; opts: { repoPath: string; archiveKey: string } }>; notes: string[] };
+}
+
+interface FixtureOptions {
+  rehire?: (id: string, opts: { repoPath: string; archiveKey: string }) => Promise<IbCommandResult>;
+  /** Problems the source half of the check finds right before the move. */
+  problems?: string[];
+  /** A retirement that fails before publishing its archive, or after. */
+  retireFails?: "before" | "after";
+  /** Waited on by the retirement, once it starts. */
+  retireGate?: Promise<void>;
+}
+
+/**
+ * One machine's deps over its copy of `app`, its agent worker-1 running.
+ * `retire` builds a retirement archive as `ib retire` does; the agent's
+ * Claude session is on this machine.
+ */
+async function depsFor(repoPath: string, machine: string, claudeHome: string, options: FixtureOptions = {}): Promise<Fixture> {
+  const calls: Fixture["calls"] = { steps: [], rehired: [], notes: [] };
+  const sessionFile = transcriptPath(claudeHome, repoPath);
+  await mkdir(dirname(sessionFile), { recursive: true });
+  await writeFile(sessionFile, CONVERSATION);
   const deps: MoveAgentDeps = {
     listRepos: async () => [{ path: repoPath, name: "app" } as RepoEntry],
-    resolveAgent: async id => ({ agent: id === "worker-1" ? { id, repoPath, meta: agentMeta(repoPath) } as unknown as Agent : null }),
+    resolveAgent: async id => ({ agent: id === "worker-1" ? { id, repoPath, state: "running", meta: agentMeta(repoPath) } as unknown as Agent : null }),
     run,
+    checkSource: async () => ({ problems: options.problems ?? [], warnings: [] }),
+    pause: async agent => { calls.steps.push(`pause ${agent.id}`); return { ok: true, exitCode: 0, stdout: "", stderr: "" }; },
+    resume: async agent => { calls.steps.push(`resume ${agent.id}`); return { ok: true, exitCode: 0, stdout: "", stderr: "" }; },
+    findTranscript: async (meta, checkout) => {
+      const path = join(claudeHome, "projects", encodeClaudeProjectPath(checkout), `${meta.session_id}.jsonl`);
+      return await lstat(path).then(() => path, () => undefined);
+    },
     retire: async agent => {
-      calls.retired.push(agent.id);
+      calls.steps.push(`retire ${agent.id}`);
+      await options.retireGate;
+      if (options.retireFails === "before") return { ok: false, exitCode: 1, stdout: "", stderr: "Could not prepare retirement: disk full" };
       const archive = join(runtimeNames.archiveDir(repoPath), KEY);
       await mkdir(join(archive, "untracked", "notes"), { recursive: true });
       const gitHead = await git(repoPath, "rev-parse", "agent/worker-1");
@@ -82,16 +124,24 @@ function depsFor(repoPath: string, machine: string, claudeHome: string, rehire?:
       await writeFile(join(archive, "meta.json"), JSON.stringify(agentMeta(repoPath)));
       await writeFile(join(archive, "retirement.json"), JSON.stringify({
         version: 1, agentId: "worker-1", retiredAt: "2026-12-17T10:15:00Z", repoPath, archiveKey: KEY, worktree: true,
-        gitHead, headRef: runtimeNames.retiredHeadRef(KEY), untrackedFiles: ["notes/todo.txt", "notes/link"], prunedTeams: [],
+        gitHead, headRef: runtimeNames.retiredHeadRef(KEY), untrackedFiles: ["notes/todo.txt", "notes/link"],
+        prunedTeams: [{ team: "crew", id: "worker-1" }],
       }));
       await writeFile(join(archive, "worktree.patch"), "");
-      await writeFile(join(archive, "untracked", "notes", "todo.txt"), "todo\n");
+      await writeFile(join(archive, "untracked", "notes", "todo.txt"), "todo\n", { mode: 0o600 });
+      await chmod(join(archive, "untracked", "notes", "todo.txt"), 0o600);
       await symlink("todo.txt", join(archive, "untracked", "notes", "link"));
-      await writeFile(join(archive, "transcript.jsonl"), `{"sessionId":"${SESSION}"}\n`);
+      // After /clear the archive keeps the newer session's transcript.
+      await writeFile(join(archive, "transcript.jsonl"), `{"sessionId":"${NEWER}"}\n`);
       await writeFile(join(archive, "start.sh"), "#!/bin/sh\n", { mode: 0o755 });
+      if (options.retireFails === "after") return { ok: false, exitCode: 1, stdout: "", stderr: "Could not retire agent 'worker-1'\nseal cleanup failed" };
       return { ok: true, exitCode: 0, stdout: "", stderr: "" };
     },
-    rehire: rehire ?? (async (id, opts) => { calls.rehired.push({ id, opts }); return { ok: true, exitCode: 0, stdout: `Rehired agent: ${id}`, stderr: "" }; }),
+    rehire: async (id, opts) => {
+      calls.rehired.push({ id, opts });
+      calls.steps.push(`rehire ${id}`);
+      return options.rehire ? options.rehire(id, opts) : { ok: true, exitCode: 0, stdout: `Rehired agent: ${id}`, stderr: "" };
+    },
     findArchives: findRetiredAgentArchives,
     machineName: async () => machine,
     repoId: async () => machine === "laptop-a" ? "rid-a" : "rid-b",
@@ -102,29 +152,43 @@ function depsFor(repoPath: string, machine: string, claudeHome: string, rehire?:
   return { deps, calls };
 }
 
+/** The one archive of worker-1 that `repoPath` has, other than `except`. */
+async function placedArchive(repoPath: string, except?: string): Promise<string> {
+  const keys = (await readdir(runtimeNames.archiveDir(repoPath)).catch(() => [] as string[])).filter(key => key !== except);
+  expect(keys).toEqual([isLocalKey]);
+  return keys[0]!;
+}
+
 describe("packing an archive", () => {
-  test("a pack round-trips files, modes and symlinks, and an unsafe path is refused before anything is written", async () => {
+  test("a pack round-trips files, their modes and symlinks, and an unsafe path is refused before anything is written", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-pack-")));
     try {
       const archive = join(dir, "archive");
       await mkdir(join(archive, "untracked", "a"), { recursive: true });
       await writeFile(join(archive, "meta.json"), "{}");
-      await writeFile(join(archive, "start.sh"), "#!/bin/sh\n", { mode: 0o755 });
+      await writeFile(join(archive, "start.sh"), "#!/bin/sh\n");
+      await chmod(join(archive, "start.sh"), 0o755);
       await writeFile(join(archive, "untracked", "a", "b.txt"), "b");
+      await chmod(join(archive, "untracked", "a", "b.txt"), 0o640);
+      await writeFile(join(archive, "transcript.jsonl"), "archived");
+      await writeFile(join(dir, "session.jsonl"), "resumed");
       await symlink("b.txt", join(archive, "untracked", "a", "link"));
       await writeFile(join(dir, "bundle"), "BUNDLE");
       const about = { agentId: "worker-1", archiveKey: KEY, from: { machine: "laptop-a", worktree: "/a/repo" } };
-      await packArchive(archive, join(dir, "bundle"), about, join(dir, "pack"));
+      await packArchive(archive, join(dir, "bundle"), about, join(dir, "pack"), { "transcript.jsonl": join(dir, "session.jsonl") });
       const header = await unpackArchive(join(dir, "pack"), join(dir, "out"), join(dir, "out-bundle"));
       expect(header.from).toEqual(about.from);
       expect(await readFile(join(dir, "out", "untracked", "a", "b.txt"), "utf8")).toBe("b");
       expect(await readlink(join(dir, "out", "untracked", "a", "link"))).toBe("b.txt");
-      expect(((await lstat(join(dir, "out", "start.sh"))).mode & 0o111) !== 0).toBe(true);
+      expect((await lstat(join(dir, "out", "start.sh"))).mode & 0o777).toBe(0o755);
+      expect((await lstat(join(dir, "out", "untracked", "a", "b.txt"))).mode & 0o777).toBe(0o640);
+      // A replaced entry is packed from its own file.
+      expect(await readFile(join(dir, "out", "transcript.jsonl"), "utf8")).toBe("resumed");
       expect(await readFile(join(dir, "out-bundle"), "utf8")).toBe("BUNDLE");
       // A path that climbs out, or one below a symlink, is refused.
       for (const [path, links] of [["../evil", []], ["link/below", [{ path: "link", target: "/etc" }]]] as const) {
         const header = Buffer.from(JSON.stringify({ version: 1, agentId: "worker-1", archiveKey: KEY, from: about.from,
-          files: [{ path, size: 1, executable: false }], symlinks: links, bundle: 0 }));
+          files: [{ path, size: 1, mode: 0o644 }], symlinks: links, bundle: 0 }));
         const length = Buffer.alloc(4);
         length.writeUInt32BE(header.length);
         await writeFile(join(dir, "bad"), Buffer.concat([length, header, Buffer.from("x")]));
@@ -136,36 +200,42 @@ describe("packing an archive", () => {
 });
 
 describe("moving an agent", () => {
-  test("the agent's machine retires and packs it; the other places it, rewrites what names the first, and rehires it", async () => {
+  test("the agent's machine stops, retires and packs it; the other places it, rewrites what names the first, and rehires it", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-")));
     try {
       const { source, target, main, head } = await machines(dir);
-      const claudeA = join(dir, "claude-a");
       const claudeB = join(dir, "claude-b");
-      const a = depsFor(source, "laptop-a", claudeA);
-      const b = depsFor(target, "laptop-b", claudeB);
+      const a = await depsFor(source, "laptop-a", join(dir, "claude-a"));
+      const b = await depsFor(target, "laptop-b", claudeB);
+      await rm(transcriptPath(claudeB, target));
       // A carry left the commits under the hidden ref: the move's branch takes over from it.
       await git(target, "fetch", "-q", source, `+refs/heads/agent/worker-1:${incomingCommitsRef("worker-1")}`);
       const exported = await exportForMove({ repo: "app", id: "worker-1", shared: main[1]! }, a.deps);
       try {
-        expect(a.calls.retired).toEqual(["worker-1"]);
+        // Stopped first, so nothing it writes misses the snapshot.
+        expect(a.calls.steps).toEqual(["pause worker-1", "retire worker-1"]);
         const imported = await importMovedAgent(exported.file, { repo: "APP", id: "worker-1", archiveKey: KEY, shared: main[1]! }, b.deps);
         expect(imported).toEqual({ message: "Rehired agent: worker-1", resumed: true, warnings: [] });
       } finally { await exported.cleanup(); }
-      expect(b.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: target, archiveKey: KEY } }]);
-      const archive = join(runtimeNames.archiveDir(target), KEY);
+      // Under a key from this machine's clock: rehire takes the newest key here.
+      const key = await placedArchive(target);
+      expect(b.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: target, archiveKey: key } }]);
+      const archive = join(runtimeNames.archiveDir(target), key);
       const meta = JSON.parse(await readFile(join(archive, "meta.json"), "utf8"));
-      const transcript = join(claudeB, "projects", encodeClaudeProjectPath(join(target, ".itsybitsy", "agents", "worker-1", "repo")), `${SESSION}.jsonl`);
+      const transcript = transcriptPath(claudeB, target);
       expect(meta).toMatchObject({
         tmux_session: runtimeNames.tmuxSessionName("rid-b", "worker-1"), queue_key: "laptop-b/app/worker-1", manager: null, claude_pid: "",
         sandbox: { enabled: true, rawAllow: [`${target}/x`], domains: [] }, paths: { allowRead: [target], allowWrite: [], deny: [] },
         transcript: { sessionId: SESSION, path: transcript },
       });
-      for (const gone of ["sandbox_proxy_port", "watchdog_pid"]) expect(meta).not.toHaveProperty(gone);
-      expect(JSON.parse(await readFile(join(archive, "retirement.json"), "utf8"))).toMatchObject({ repoPath: target, headRef: runtimeNames.retiredHeadRef(KEY) });
-      expect(await git(target, "rev-parse", runtimeNames.retiredHeadRef(KEY))).toBe(head);
-      expect(await readFile(transcript, "utf8")).toBe(`{"sessionId":"${SESSION}"}\n`);
+      for (const gone of ["sandbox_proxy_port", "watchdog_pid", "spawned_by"]) expect(meta).not.toHaveProperty(gone);
+      expect(JSON.parse(await readFile(join(archive, "retirement.json"), "utf8")))
+        .toMatchObject({ archiveKey: key, repoPath: target, headRef: runtimeNames.retiredHeadRef(key), prunedTeams: [] });
+      expect(await git(target, "rev-parse", runtimeNames.retiredHeadRef(key))).toBe(head);
+      // The session a rehire resumes, not the newer one the archive kept after /clear.
+      expect(await readFile(transcript, "utf8")).toBe(CONVERSATION);
       expect(await readlink(join(archive, "untracked", "notes", "link"))).toBe("todo.txt");
+      expect((await lstat(join(archive, "untracked", "notes", "todo.txt"))).mode & 0o777).toBe(0o600);
       expect((await run(["git", "-C", target, "rev-parse", "--verify", "--quiet", incomingCommitsRef("worker-1")])).exitCode).not.toBe(0);
       expect(b.calls.notes).toEqual([
         `You were moved from laptop-a to laptop-b. Your worktree is now ${join(target, ".itsybitsy", "agents", "worker-1", "repo")} ` +
@@ -174,25 +244,32 @@ describe("moving an agent", () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
-  test("a rehire that fails leaves nothing behind on the receiving machine", async () => {
+  test("a rehire that fails leaves nothing behind on the receiving machine; one that left it stopped says what starts it", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-")));
     try {
       const { source, target, main } = await machines(dir);
       const claudeB = join(dir, "claude-b");
-      const a = depsFor(source, "laptop-a", join(dir, "claude-a"));
-      const b = depsFor(target, "laptop-b", claudeB, async () => ({ ok: false, exitCode: 1, stdout: "", stderr: "Branch already exists: agent/worker-1" }));
+      const a = await depsFor(source, "laptop-a", join(dir, "claude-a"));
+      let answer: IbCommandResult = { ok: false, exitCode: 1, stdout: "", stderr: "Branch already exists: agent/worker-1" };
+      const b = await depsFor(target, "laptop-b", claudeB, { rehire: async () => answer });
+      await rm(transcriptPath(claudeB, target));
       const exported = await exportForMove({ repo: "app", id: "worker-1", shared: main[1]! }, a.deps);
       try {
         await expect(importMovedAgent(exported.file, { repo: "app", id: "worker-1", archiveKey: KEY, shared: main[1]! }, b.deps))
           .rejects.toThrow("Could not rehire worker-1 here: Branch already exists: agent/worker-1");
+        expect(await readdir(runtimeNames.archiveDir(target)).catch(() => [])).toEqual([]);
+        expect((await git(target, "for-each-ref", "refs/itsybitsy/retired/"))).toBe("");
+        expect(await lstat(transcriptPath(claudeB, target)).then(() => true, () => false)).toBe(false);
+        // The agent's machine can restore it from its own archive.
+        expect((await exported.restore()).ok).toBe(true);
+        expect(a.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: source, archiveKey: KEY } }]);
+
+        answer = { ok: false, exitCode: 1, stdout: `Reconstructed stopped agent 'worker-1' from x`, stderr: "Re-seal failed: disk full" };
+        expect(await importMovedAgent(exported.file, { repo: "app", id: "worker-1", archiveKey: KEY, shared: main[1]! }, b.deps)).toEqual({
+          message: "Reconstructed stopped agent 'worker-1' from x", resumed: false,
+          stopped: "Re-seal failed: disk full (ib sandbox refresh worker-1, then ib resume worker-1 starts it)", warnings: ["Re-seal failed: disk full"],
+        });
       } finally { await exported.cleanup(); }
-      expect(await lstat(join(runtimeNames.archiveDir(target), KEY)).then(() => true, () => false)).toBe(false);
-      expect((await run(["git", "-C", target, "rev-parse", "--verify", "--quiet", runtimeNames.retiredHeadRef(KEY)])).exitCode).not.toBe(0);
-      const transcript = join(claudeB, "projects", encodeClaudeProjectPath(join(target, ".itsybitsy", "agents", "worker-1", "repo")), `${SESSION}.jsonl`);
-      expect(await lstat(transcript).then(() => true, () => false)).toBe(false);
-      // The agent's machine can restore it from its own archive.
-      expect((await exported.restore()).ok).toBe(true);
-      expect(a.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: source, archiveKey: KEY } }]);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
@@ -200,11 +277,151 @@ describe("moving an agent", () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-")));
     try {
       const { source } = await machines(dir);
-      const a = depsFor(source, "laptop-a", join(dir, "claude-a"));
+      const a = await depsFor(source, "laptop-a", join(dir, "claude-a"));
       // A shared commit the agent's history does not have: the bundle cannot be built.
       await expect(exportForMove({ repo: "app", id: "worker-1", shared: "e".repeat(40) }, a.deps))
         .rejects.toThrow(`Commit eeeeeeeeee is not in the history of ${runtimeNames.retiredHeadRef(KEY)}; worker-1 was rehired where it was`);
       expect(a.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: source, archiveKey: KEY } }]);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("the check runs again before anything changes; a retirement that fails restores the agent from what it left", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-")));
+    try {
+      const { source, main } = await machines(dir);
+      const wanted = { repo: "app", id: "worker-1", shared: main[1]! };
+      // A child spawned since the CLI's check: nothing is stopped.
+      const busy = await depsFor(source, "laptop-a", join(dir, "claude-a"), { problems: ["worker-1 manages worker-2: merge, retire or reassign it first"] });
+      await expect(exportForMove(wanted, busy.deps)).rejects.toThrow("worker-1 cannot move: worker-1 manages worker-2: merge, retire or reassign it first");
+      expect(busy.calls.steps).toEqual([]);
+      // Nothing may go ahead (the CLI gone): nothing is stopped either.
+      await expect(exportForMove(wanted, busy.deps, { allowed: async () => { throw new Error("Move interrupted"); } })).rejects.toThrow();
+      expect(busy.calls.steps).toEqual([]);
+      // A retirement that failed before its archive: the stopped agent is resumed.
+      const before = await depsFor(source, "laptop-a", join(dir, "claude-a"), { retireFails: "before" });
+      await expect(exportForMove(wanted, before.deps)).rejects.toThrow("Could not prepare retirement: disk full; worker-1 was resumed where it was");
+      expect(before.calls.steps).toEqual(["pause worker-1", "retire worker-1", "resume worker-1"]);
+      // One that failed after publishing it: rehired from exactly that archive.
+      const after = await depsFor(source, "laptop-a", join(dir, "claude-a"), { retireFails: "after" });
+      await expect(exportForMove(wanted, after.deps)).rejects.toThrow("seal cleanup failed; worker-1 was rehired where it was");
+      expect(after.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: source, archiveKey: KEY } }]);
+      // A session that is not on this machine: refused before the retirement.
+      const lost = await depsFor(source, "laptop-a", join(dir, "claude-lost"));
+      await rm(transcriptPath(join(dir, "claude-lost"), source));
+      await expect(exportForMove(wanted, lost.deps)).rejects.toThrow("The Claude session of worker-1 was not found on this machine; worker-1 was resumed where it was");
+      expect(lost.calls.steps).toEqual(["pause worker-1", "resume worker-1"]);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("moving back replaces this machine's earlier copy of the session it continues, and puts it back when the move fails", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-")));
+    try {
+      const { source, target, main } = await machines(dir);
+      const claudeB = join(dir, "claude-b");
+      const a = await depsFor(source, "laptop-a", join(dir, "claude-a"));
+      let fail = true;
+      const b = await depsFor(target, "laptop-b", claudeB, {
+        rehire: async id => fail ? { ok: false, exitCode: 1, stdout: "", stderr: "tmux" } : { ok: true, exitCode: 0, stdout: `Rehired agent: ${id}`, stderr: "" },
+      });
+      // The agent lived here before, and went on working where it is now.
+      const earlier = `{"sessionId":"${SESSION}"}\n`;
+      await writeFile(transcriptPath(join(dir, "claude-a"), source), earlier + `{"more":true}\n`);
+      await writeFile(transcriptPath(claudeB, target), earlier);
+      const exported = await exportForMove({ repo: "app", id: "worker-1", shared: main[1]! }, a.deps);
+      try {
+        const request = { repo: "app", id: "worker-1", archiveKey: KEY, shared: main[1]! };
+        await expect(importMovedAgent(exported.file, request, b.deps)).rejects.toThrow("Could not rehire worker-1 here: tmux");
+        expect(await readFile(transcriptPath(claudeB, target), "utf8")).toBe(earlier);
+        fail = false;
+        expect((await importMovedAgent(exported.file, request, b.deps)).resumed).toBe(true);
+        expect(await readFile(transcriptPath(claudeB, target), "utf8")).toBe(earlier + `{"more":true}\n`);
+        // Nothing else is left in the project folder.
+        expect(await readdir(dirname(transcriptPath(claudeB, target)))).toEqual([`${SESSION}.jsonl`]);
+        // A session that went another way here is not overwritten.
+        await rm(join(runtimeNames.agentsDir(target)), { recursive: true, force: true });
+        await rm(runtimeNames.archiveDir(target), { recursive: true, force: true });
+        await writeFile(transcriptPath(claudeB, target), `{"sessionId":"${SESSION}","other":1}\n`);
+        await expect(importMovedAgent(exported.file, request, b.deps)).rejects.toThrow(`A different Claude session ${SESSION} is already here`);
+      } finally { await exported.cleanup(); }
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("the receiving machine reads only what the pack carried, as regular files, for a Claude agent with a session", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-")));
+    try {
+      const { target, main } = await machines(dir);
+      const b = await depsFor(target, "laptop-b", join(dir, "claude-b"));
+      await rm(transcriptPath(join(dir, "claude-b"), target));
+      const gitHead = main[1]!;
+      /** Pack an archive whose records `change` edits; `build` adds to it. */
+      const attempt = async (change: (meta: Record<string, unknown>, manifest: Record<string, unknown>) => void,
+        build: (archive: string) => Promise<void> = async () => {}) => {
+        const archive = join(dir, `archive-${crypto.randomUUID()}`);
+        await mkdir(archive);
+        const meta: Record<string, unknown> = { ...agentMeta(target), tmux_session: "x" };
+        const manifest: Record<string, unknown> = {
+          version: 1, agentId: "worker-1", retiredAt: "2026-12-17T10:15:00Z", repoPath: "/a/app", archiveKey: KEY, worktree: true,
+          gitHead, headRef: runtimeNames.retiredHeadRef(KEY), untrackedFiles: [], prunedTeams: [],
+        };
+        change(meta, manifest);
+        await writeFile(join(archive, "meta.json"), JSON.stringify(meta));
+        await writeFile(join(archive, "retirement.json"), JSON.stringify(manifest));
+        await writeFile(join(archive, "worktree.patch"), "");
+        await writeFile(join(archive, "transcript.jsonl"), "{}\n");
+        await build(archive);
+        const pack = join(dir, `pack-${crypto.randomUUID()}`);
+        await packArchive(archive, null, { agentId: "worker-1", archiveKey: KEY, from: { machine: "laptop-a", worktree: "/a/repo" } }, pack);
+        return importMovedAgent(pack, { repo: "app", id: "worker-1", archiveKey: KEY, shared: gitHead }, b.deps);
+      };
+      expect((await attempt(() => {})).resumed).toBe(true);
+      await rm(runtimeNames.archiveDir(target), { recursive: true, force: true });
+      await rm(dirname(transcriptPath(join(dir, "claude-b"), target)), { recursive: true, force: true });
+      // Its metadata a link to a file elsewhere.
+      await writeFile(join(dir, "elsewhere.json"), JSON.stringify(agentMeta(target)));
+      await expect(attempt(() => {}, async archive => {
+        await rm(join(archive, "meta.json"));
+        await symlink(join(dir, "elsewhere.json"), join(archive, "meta.json"));
+      })).rejects.toThrow("Malformed move pack: meta.json");
+      // An untracked file the manifest names but the pack does not carry.
+      await expect(attempt((_meta, manifest) => { manifest.untrackedFiles = ["secret"]; })).rejects.toThrow("Malformed move pack: untracked/secret");
+      // No session a rehire resumes, a coordinator, an agent without its own worktree.
+      await expect(attempt(meta => { meta.session_id = "../../x"; })).rejects.toThrow("worker-1 has no Claude session to resume");
+      await expect(attempt(meta => { meta.agentType = "repo-coordinator"; })).rejects.toThrow("worker-1 has no agent type to derive its sandbox from here");
+      await expect(attempt(meta => { meta.worktree = false; })).rejects.toThrow("Only agents with their own worktree can move");
+      expect(await readdir(runtimeNames.archiveDir(target)).catch(() => [])).toEqual([]);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("while it stops and packs the agent, and while it imports it, a move says it is still at work every 10 s", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-")));
+    try {
+      const { source, target, main } = await machines(dir);
+      const clock = createFakeClock();
+      const gate = Promise.withResolvers<void>();
+      const a = await depsFor(source, "laptop-a", join(dir, "claude-a"), { retireGate: gate.promise });
+      let beats = 0;
+      const exporting = exportForMove({ repo: "app", id: "worker-1", shared: main[1]! }, a.deps, { setTimer: clock.setTimer, onBeat: () => { beats++; } });
+      await waitFor(() => a.calls.steps.includes("retire worker-1"), { message: "retiring" });
+      clock.advance(MOVE_HEARTBEAT_MS);
+      clock.advance(MOVE_HEARTBEAT_MS);
+      await waitFor(() => beats === 2, { message: "two beats" });
+      gate.resolve();
+      const exported = await exporting;
+      clock.advance(MOVE_HEARTBEAT_MS);
+      expect(beats).toBe(2);
+      try {
+        const rehiring = Promise.withResolvers<IbCommandResult>();
+        const b = await depsFor(target, "laptop-b", join(dir, "claude-b"), { rehire: () => rehiring.promise });
+        await rm(transcriptPath(join(dir, "claude-b"), target));
+        let importBeats = 0;
+        const importing = importMovedAgent(exported.file, { repo: "app", id: "worker-1", archiveKey: KEY, shared: main[1]! }, b.deps,
+          { setTimer: clock.setTimer, onBeat: () => { importBeats++; } });
+        await waitFor(() => b.calls.rehired.length === 1, { message: "rehiring" });
+        clock.advance(MOVE_HEARTBEAT_MS);
+        await waitFor(() => importBeats === 1, { message: "a beat during the rehire" });
+        rehiring.resolve({ ok: true, exitCode: 0, stdout: "Rehired agent: worker-1", stderr: "" });
+        expect((await importing).resumed).toBe(true);
+      } finally { await exported.cleanup(); }
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 });
@@ -221,29 +438,37 @@ describe("moving an agent over the trusted link", () => {
     const done = serveTrustedConnection(link.b, {
       setTimer: clock.setTimer, now: clock.now, peerName: async () => "Alice",
       snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
-      receiveMoveImport: (header, body, options, stillPaired, received, phaseDone) =>
-        receiveMoveImport(header, body, options, stillPaired, fixture.deps, received, phaseDone),
-      exportForMove: (request, signal) => exportForMove(request, fixture.deps, signal),
+      receiveMoveImport: (header, body, options, stillPaired, received, phaseDone, beat) =>
+        receiveMoveImport(header, body, options, stillPaired, fixture.deps, received, phaseDone, beat),
+      exportForMove: (request, options) => exportForMove(request, fixture.deps, options),
       log: line => logs.push(line),
     });
     return { link, clock, logs, done };
   }
 
-  test("a pushed pack is imported and the agent rehired on the receiving machine", async () => {
+  test("a pushed pack is imported and the agent rehired on the receiving machine, with a space every 10 s while it rehires", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-link-")));
     const { source, target, main } = await machines(dir);
-    const a = depsFor(source, "laptop-a", join(dir, "claude-a"));
-    const b = depsFor(target, "laptop-b", join(dir, "claude-b"));
+    const a = await depsFor(source, "laptop-a", join(dir, "claude-a"));
+    const rehiring = Promise.withResolvers<IbCommandResult>();
+    const b = await depsFor(target, "laptop-b", join(dir, "claude-b"), { rehire: () => rehiring.promise });
+    await rm(transcriptPath(join(dir, "claude-b"), target));
     const side = serve(b);
     try {
       const exported = await exportForMove({ repo: "app", id: "worker-1", shared: main[1]! }, a.deps);
       try {
-        const moved = await requestMoveImport(side.link.a, {
+        let progress = 0;
+        const moving = requestMoveImport(side.link.a, {
           op: MOVE_IMPORT_OP, repo: "app", id: "worker-1", shared: main[1]!, archiveKey: KEY, size: exported.size, sha256: exported.sha256,
-        }, exported.dir, "laptop-b", side.clock.setTimer);
-        expect(moved).toEqual({ message: "Rehired agent: worker-1", resumed: true, warnings: [] });
+        }, exported.dir, "laptop-b", side.clock.setTimer, { onProgress: () => { progress++; } });
+        await waitFor(() => b.calls.rehired.length === 1, { message: "rehiring" });
+        const before = progress;
+        side.clock.advance(MOVE_HEARTBEAT_MS);
+        await waitFor(() => progress > before, { message: "a space while it rehires" });
+        rehiring.resolve({ ok: true, exitCode: 0, stdout: "Rehired agent: worker-1", stderr: "" });
+        expect(await moving).toEqual({ message: "Rehired agent: worker-1", resumed: true, warnings: [] });
       } finally { await exported.cleanup(); }
-      expect(b.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: target, archiveKey: KEY } }]);
+      expect(b.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: target, archiveKey: await placedArchive(target) } }]);
       expect(side.logs).toContain("peer link: Alice moved worker-1 here, into app");
     } finally {
       side.link.a.close(PEER_CLOSE.done, "done");
@@ -252,26 +477,34 @@ describe("moving an agent over the trusted link", () => {
     }
   });
 
-  test("a fetched pack is the paired machine's agent, retired there and streamed here", async () => {
+  test("a fetched pack is the paired machine's agent, retired there and streamed here, after a space every 10 s while it is packed", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-link-")));
     const { source, target, main } = await machines(dir);
-    const a = depsFor(target, "laptop-a", join(dir, "claude-a"));
-    const b = depsFor(source, "laptop-b", join(dir, "claude-b"));
+    const a = await depsFor(target, "laptop-a", join(dir, "claude-a"));
+    await rm(transcriptPath(join(dir, "claude-a"), target));
+    const gate = Promise.withResolvers<void>();
+    const b = await depsFor(source, "laptop-b", join(dir, "claude-b"), { retireGate: gate.promise });
     // B has the agent this time; A pulls it.
     const side = serve(b);
     try {
       const pack = join(dir, "pulled");
       const handle = await open(pack, "wx");
       let fetched: { archiveKey: string; size: number };
+      let beats = 0;
       try {
-        fetched = await requestMoveExport(side.link.a, { repo: "app", id: "worker-1", shared: main[1]! },
-          chunk => handle.write(chunk).then(() => {}), "laptop-b", side.clock.setTimer);
+        const fetching = requestMoveExport(side.link.a, { repo: "app", id: "worker-1", shared: main[1]! },
+          chunk => handle.write(chunk).then(() => {}), "laptop-b", side.clock.setTimer, { onBeat: () => { beats++; } });
+        await waitFor(() => b.calls.steps.includes("retire worker-1"), { message: "retiring" });
+        side.clock.advance(MOVE_HEARTBEAT_MS);
+        await waitFor(() => beats === 1, { message: "a space before the frame" });
+        gate.resolve();
+        fetched = await fetching;
       } finally { await handle.close(); }
       expect(fetched.archiveKey).toBe(KEY);
-      expect(b.calls.retired).toEqual(["worker-1"]);
+      expect(b.calls.steps).toEqual(["pause worker-1", "retire worker-1"]);
       const moved = await importMovedAgent(pack, { repo: "app", id: "worker-1", archiveKey: KEY, shared: main[1]! }, a.deps);
       expect(moved.resumed).toBe(true);
-      expect(a.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: target, archiveKey: KEY } }]);
+      expect(a.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: target, archiveKey: await placedArchive(target) } }]);
       // An agent it does not have is refused before anything is retired.
       await expect(requestMoveExport(side.link.a, { repo: "app", id: "worker-2", shared: main[1]! }, async () => {}, "laptop-b", side.clock.setTimer))
         .rejects.toThrow(new PeerErrorReply("Agent not found: worker-2"));
@@ -301,6 +534,14 @@ describe("moving an agent over the trusted link", () => {
       await farFetch.writeAll(new TextEncoder().encode(JSON.stringify({ op: "error", reason: 'unknown op "move-export"' })));
       await farFetch.finish();
       expect(await fetched).toEqual(new PeerErrorReply("laptop-b runs an ib without moves; update ib there"));
+      // A refusal after spaces (the export failed after a while) still reads as one.
+      const late = requestMoveExport(link.a, { repo: "app", id: "worker-1", shared: "c".repeat(40) }, async () => {}, "laptop-b", clock.setTimer)
+        .catch((err: Error) => err);
+      const farLate = await link.b.acceptBi();
+      await farLate.readToEnd(4096);
+      await farLate.writeAll(new TextEncoder().encode("      " + JSON.stringify({ op: "error", reason: "disk full; worker-1 was rehired where it was" })));
+      await farLate.finish();
+      expect(await late).toEqual(new PeerErrorReply("disk full; worker-1 was rehired where it was"));
     } finally {
       link.a.close(PEER_CLOSE.done, "done");
       await rm(dir, { recursive: true, force: true });

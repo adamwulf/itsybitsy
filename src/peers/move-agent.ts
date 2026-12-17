@@ -1,20 +1,23 @@
+import { randomUUID } from "crypto";
 import { constants } from "fs";
 import { copyFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile, type FileHandle } from "fs/promises";
 import { dirname, join } from "path";
 import { metadataCli } from "../agent-cli";
-import { isSafeRetirementRelativePath, parseRetirementManifest, type RetiredAgentArchive, type RetirementManifestV1 } from "../agent-lifecycle";
+import { isSafeRetirementRelativePath, newArchiveKey, parseRetirementManifest, type RetiredAgentArchive, type RetirementManifestV1 } from "../agent-lifecycle";
 import { readAgentMeta, type Agent, type AgentMeta } from "../agents";
+import { isCoordinatorType } from "../coordinator-type-names";
 import { encodeClaudeProjectPath } from "../claude-project-name";
 import type { IbCommandResult } from "../ib-commands";
 import * as runtimeNames from "../runtime-names";
 import type { PathsConfig, SandboxConfig } from "../sandbox";
 import { isStoredRepoName } from "../registry";
-import { isValidAgentId } from "../validation";
+import { isValidAgentId, isValidSessionId } from "../validation";
 import { hashFile } from "./attachment-manifest";
 import {
-  bundleScratch, prepareScratch, receiveBundleFile, registeredRepo, removeScratch, withinPhaseDeadline, writeWhole,
+  bundleScratch, MOVE_BUNDLE_PROGRESS_INTERVAL_MS, prepareScratch, receiveBundleFile, registeredRepo, removeScratch, withinPhaseDeadline, writeWhole,
   type FileBodyStream, type MoveBundleDeps,
 } from "./move-bundle";
+import type { MoveCheckFindings } from "./move-check";
 import type { FileBodyOptions } from "./send-frame";
 import {
   createAgentBundle, hasCommit, incomingCommitsRef, isAncestor, keepIncomingRef, OBJECT_ID, storeAgentBundle,
@@ -37,13 +40,15 @@ export const MAX_MOVE_PACK_BYTES = 512 * 1024 * 1024;
 const MAX_PACK_HEADER_BYTES = 4 * 1024 * 1024;
 const MAX_PACK_ENTRIES = 100_000;
 const MAX_TEXT = 4096;
+/** The most a moved archive's metadata or manifest may take: either is a few KiB. */
+const MAX_RECORD_BYTES = 1024 * 1024;
 
 export interface MovePackHeader {
   version: 1;
   agentId: string;
   archiveKey: string;
-  /** Every regular file of the archive, in the order its body follows the header. */
-  files: Array<{ path: string; size: number; executable: boolean }>;
+  /** Every regular file of the archive, in the order its body follows the header; `mode` its permission bits. */
+  files: Array<{ path: string; size: number; mode: number }>;
   symlinks: Array<{ path: string; target: string }>;
   /** The size of the bundle after the files' bodies; 0 when there is none. */
   bundle: number;
@@ -52,6 +57,13 @@ export interface MovePackHeader {
 }
 
 export interface MoveAgentDeps extends MoveBundleDeps {
+  /** The source half of the move check (`checkMoveSource`), asked again right before the agent is stopped. */
+  checkSource(agent: Agent, signal?: AbortSignal): Promise<MoveCheckFindings>;
+  /** Stop the agent's Claude and tmux, keeping its worktree (`ib pause`). */
+  pause(agent: Agent): Promise<IbCommandResult>;
+  resume(agent: Agent): Promise<IbCommandResult>;
+  /** The transcript of the session a rehire resumes (`findClaudeTranscript`). */
+  findTranscript(meta: AgentMeta, checkout: string): Promise<string | undefined>;
   retire(agent: Agent): Promise<IbCommandResult>;
   rehire(id: string, opts: { repoPath: string; archiveKey: string }): Promise<IbCommandResult>;
   findArchives(repoPath: string, id: string): Promise<RetiredAgentArchive[]>;
@@ -65,6 +77,54 @@ export interface MoveAgentDeps extends MoveBundleDeps {
   notify(id: string, repoPath: string, text: string): Promise<void>;
 }
 
+/** How often a move says it is still at work while a phase runs: each beat renews the other side's wait. */
+export const MOVE_HEARTBEAT_MS = MOVE_BUNDLE_PROGRESS_INTERVAL_MS;
+
+type Timer = (ms: number, callback: () => void) => () => void;
+
+/** Call `beat` every {@link MOVE_HEARTBEAT_MS} until the returned function is called. */
+function heartbeat(setTimer: Timer | undefined, beat: (() => unknown) | undefined): () => void {
+  if (!setTimer || !beat) return () => {};
+  let stopped = false;
+  let cancel: (() => void) | undefined;
+  const arm = () => {
+    cancel = setTimer(MOVE_HEARTBEAT_MS, () => {
+      if (stopped) return;
+      void Promise.resolve().then(beat).catch(() => {});
+      arm();
+    });
+  };
+  arm();
+  return () => { stopped = true; cancel?.(); };
+}
+
+/** A rehire that reconstructed the agent but could not start it: it is there, stopped. */
+export function isReconstructed(result: IbCommandResult, id: string): boolean {
+  return !result.ok && result.stdout.startsWith(`Reconstructed stopped agent '${id}'`);
+}
+
+/**
+ * Why a reconstructed agent did not start, and what starts it: a sandbox seal
+ * that could not be written needs `ib sandbox refresh` before `ib resume`.
+ */
+export function stoppedReason(result: IbCommandResult, id: string): string {
+  const reason = result.stderr.split("\n").find(Boolean) ?? "it did not start";
+  const seal = reason.startsWith("Re-seal failed") || reason.startsWith("Could not remove stale disabled-agent seal");
+  return `${reason} (${seal ? `ib sandbox refresh ${id}, then ib resume ${id}` : `ib resume ${id}`} starts it)`;
+}
+
+/**
+ * What a rehire meant to undo a move left, said of `where` ("here", "where it
+ * was", "on <machine>"); `again` is the command that restores it otherwise.
+ */
+export function restoredText(result: IbCommandResult | null, id: string, where: string, again: string): string {
+  if (result?.ok) return `${id} was rehired ${where}`;
+  if (result && isReconstructed(result, id)) return `${id} was rehired ${where} but is stopped: ${stoppedReason(result, id)}`;
+  return `${id} is retired ${where}: ${again}`;
+}
+
+const failed = (err: unknown): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr: err instanceof Error ? err.message : String(err) });
+
 const isArchiveKey = (value: unknown, id: string): value is string =>
   typeof value === "string" && value.endsWith(`-${id}`) && /^\d{8}-\d{6}-[a-zA-Z0-9_-]+$/.test(value);
 const isLine = (value: unknown): value is string =>
@@ -75,22 +135,32 @@ const isLine = (value: unknown): value is string =>
 /**
  * Pack `archiveDir` (its regular files and symlinks; anything else is left
  * out) and `bundleFile` into `out`: a u32 big-endian header length, the JSON
- * header, each file's body in header order, then the bundle.
+ * header, each file's body in header order, then the bundle. `replace` maps
+ * an archive path to a regular file packed there instead.
  */
 export async function packArchive(archiveDir: string, bundleFile: string | null,
-  about: Pick<MovePackHeader, "agentId" | "archiveKey" | "from">, out: string): Promise<{ size: number }> {
+  about: Pick<MovePackHeader, "agentId" | "archiveKey" | "from">, out: string,
+  replace: Record<string, string> = {}): Promise<{ size: number }> {
   const files: MovePackHeader["files"] = [];
   const symlinks: MovePackHeader["symlinks"] = [];
+  const sources = new Map<string, string>();
   const walk = async (rel: string): Promise<void> => {
     for (const name of (await readdir(join(archiveDir, rel))).sort()) {
       const path = rel ? `${rel}/${name}` : name;
+      if (Object.hasOwn(replace, path)) continue;
       const info = await lstat(join(archiveDir, path));
       if (info.isDirectory()) await walk(path);
-      else if (info.isFile()) files.push({ path, size: info.size, executable: (info.mode & 0o111) !== 0 });
+      else if (info.isFile()) files.push({ path, size: info.size, mode: info.mode & 0o777 });
       else if (info.isSymbolicLink()) symlinks.push({ path, target: await readlink(join(archiveDir, path)) });
     }
   };
   await walk("");
+  for (const [path, source] of Object.entries(replace)) {
+    const info = await lstat(source);
+    if (!info.isFile()) throw new Error(`${source} is not a regular file`);
+    files.push({ path, size: info.size, mode: 0o600 });
+    sources.set(path, source);
+  }
   const bundle = bundleFile ? (await stat(bundleFile)).size : 0;
   const header: MovePackHeader = { version: 1, ...about, files, symlinks, bundle };
   const headerBytes = Buffer.from(JSON.stringify(header));
@@ -104,7 +174,7 @@ export async function packArchive(archiveDir: string, bundleFile: string | null,
     length.writeUInt32BE(headerBytes.length);
     await writeWhole(handle, length);
     await writeWhole(handle, headerBytes);
-    for (const file of files) await copyBody(join(archiveDir, file.path), file.size, handle);
+    for (const file of files) await copyBody(sources.get(file.path) ?? join(archiveDir, file.path), file.size, handle);
     if (bundleFile) await copyBody(bundleFile, bundle, handle);
   } finally { await handle.close(); }
   return { size };
@@ -148,9 +218,10 @@ function parsePackHeader(raw: unknown): MovePackHeader {
   };
   const parsedFiles = files.map(file => {
     if (typeof file !== "object" || file === null) throw bad("file");
-    const { path, size, executable } = file as Record<string, unknown>;
-    if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0 || typeof executable !== "boolean") throw bad("file");
-    return { path: add(path), size, executable };
+    const { path, size, mode } = file as Record<string, unknown>;
+    if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 0 ||
+        typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0o777) throw bad("file");
+    return { path: add(path), size, mode };
   });
   const parsedLinks = symlinks.map(link => {
     if (typeof link !== "object" || link === null) throw bad("symlink");
@@ -193,8 +264,10 @@ export async function unpackArchive(packFile: string, destDir: string, bundleOut
     await mkdir(destDir, { mode: 0o700 });
     let at = 4 + headerLength;
     const copyOut = async (target: string, size: number, mode: number) => {
-      const out = await open(target, "wx", mode);
+      const out = await open(target, "wx", 0o600);
       try {
+        // The permission bits the file had (no set-id or sticky bits), whatever the umask.
+        await out.chmod(mode);
         const buffer = Buffer.alloc(64 * 1024);
         let left = size;
         while (left > 0) {
@@ -209,7 +282,7 @@ export async function unpackArchive(packFile: string, destDir: string, bundleOut
     for (const file of header.files) {
       const target = join(destDir, file.path);
       await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-      await copyOut(target, file.size, file.executable ? 0o755 : 0o644);
+      await copyOut(target, file.size, file.mode);
     }
     if (header.bundle > 0) await copyOut(bundleOut, header.bundle, 0o600);
     for (const link of header.symlinks) {
@@ -233,31 +306,87 @@ export interface ExportedAgent {
   sha256: string;
   dir: string;
   cleanup(): Promise<void>;
-  /** Rehire the agent here from its archive (a move that did not land). */
+  /** Rehire the agent here from its archive (a move that did not land); never throws. */
   restore(): Promise<IbCommandResult>;
+}
+
+/** What can stop an export before it changes anything, and what hears it is still at work. */
+export interface ExportOptions {
+  signal?: AbortSignal;
+  setTimer?: Timer;
+  /** Throws when the move may no longer go ahead (the CLI gone, the pairing ended): asked right before the agent is stopped. */
+  allowed?: () => Promise<void>;
+  /** Called every {@link MOVE_HEARTBEAT_MS} until the export is packed. */
+  onBeat?: () => unknown;
 }
 
 /**
  * Retire agent `id` of registered repo `repo` (a Claude agent) and pack its
- * archive with a bundle of its retained HEAD's commits after `shared`. A
- * failure after the retirement rehires it here before it is reported.
+ * archive, the transcript of the session a rehire resumes, and a bundle of
+ * its retained HEAD's commits after `shared`. The move check runs again
+ * first, then the agent is stopped, so nothing it writes misses the
+ * snapshot. A failure after it was stopped restores it here (resumed, or
+ * rehired from its archive) before it is reported.
  */
-export async function exportForMove(request: MoveExportRequest, deps: MoveAgentDeps, signal?: AbortSignal): Promise<ExportedAgent> {
+export async function exportForMove(request: MoveExportRequest, deps: MoveAgentDeps, options: ExportOptions = {}): Promise<ExportedAgent> {
+  const stopBeat = heartbeat(options.setTimer, options.onBeat);
+  try { return await exportAgent(request, deps, options); } finally { stopBeat(); }
+}
+
+async function exportAgent(request: MoveExportRequest, deps: MoveAgentDeps, { signal, allowed }: ExportOptions): Promise<ExportedAgent> {
   const repo = await registeredRepo(deps, request.repo, signal);
   const { agent } = await deps.resolveAgent(request.id, repo);
   if (!agent || agent.id !== request.id) throw new Error(`Agent not found: ${request.id}`);
   if (agent.metadataError) throw new Error(`The metadata of ${agent.id} could not be read`);
   const cli = metadataCli(agent.meta.model);
   if (cli !== "claude") throw new Error(`Only Claude agents can move; ${agent.id} runs ${cli ?? "an unknown CLI"}`);
+  // The CLI's check is seconds old: the agent may have spawned a child since.
+  const findings = await deps.checkSource(agent, signal);
+  if (findings.problems.length) throw new Error(`${agent.id} cannot move: ${findings.problems.join("; ")}`);
+  await allowed?.();
   signal?.throwIfAborted();
+
+  // Stopped before the snapshot: a commit or edit after it would not travel.
+  const wasRunning = agent.state !== "stopped";
+  if (wasRunning) {
+    const paused = await deps.pause(agent).catch(failed);
+    if (!paused.ok) {
+      throw new Error(`Could not stop ${agent.id} to move it: ${paused.stderr || paused.stdout}; ` +
+        `if it is stopped, ib resume ${agent.id} there restores it`);
+    }
+  }
+  const stopped = (await deps.resolveAgent(agent.id, repo)).agent ?? agent;
+  /** Undo the stop, when nothing was retired: the agent is still here, its worktree intact. */
+  const resumeHere = async (): Promise<string> => {
+    if (!wasRunning) return `${agent.id} is stopped where it was, as it was before`;
+    const resumed = await deps.resume(stopped).catch(failed);
+    return resumed.ok ? `${agent.id} was resumed where it was`
+      : `${agent.id} is stopped where it was (${resumed.stderr || resumed.stdout}): ib resume ${agent.id} there restores it`;
+  };
+  const sourceWorktree = join(runtimeNames.agentDir(repo.path, agent.id), "repo");
+  let transcript: string | undefined;
+  try {
+    // Found now, with Claude stopped: the session as it ends here.
+    transcript = await deps.findTranscript(stopped.meta, sourceWorktree);
+  } catch { /* reported below */ }
+  if (!transcript) throw new Error(`The Claude session of ${agent.id} was not found on this machine; ${await resumeHere()}`);
+
   const before = new Set((await deps.findArchives(repo.path, agent.id)).map(archive => archive.archiveKey));
-  const retired = await deps.retire(agent);
-  if (!retired.ok) throw new Error(retired.stderr || retired.stdout || `Could not retire ${agent.id}`);
+  const retired = await deps.retire(stopped).catch(failed);
   const made = (await deps.findArchives(repo.path, agent.id)).filter(archive => !before.has(archive.archiveKey) && archive.manifest);
-  if (made.length !== 1) throw new Error(`Retired ${agent.id}, but could not find its archive: ib rehire ${agent.id} restores it`);
+  if (!retired.ok) {
+    const why = retired.stderr || retired.stdout || `Could not retire ${agent.id}`;
+    // Its archive was published before the retirement failed: the agent's worktree may be gone, so rehire it from that.
+    if (made.length === 1) {
+      const rehired = await deps.rehire(agent.id, { repoPath: repo.path, archiveKey: made[0]!.archiveKey }).catch(failed);
+      throw new Error(`${why}; ${restoredText(rehired, agent.id, "where it was", `ib rehire ${agent.id} there restores it`)}`);
+    }
+    throw new Error(`${why}; ${await resumeHere()}`);
+  }
+  if (made.length !== 1) throw new Error(`Retired ${agent.id}, but could not find its archive: ib rehire ${agent.id} there restores it`);
   const archive = made[0]!;
   const manifest = archive.manifest!;
-  const restore = () => deps.rehire(agent.id, { repoPath: repo.path, archiveKey: archive.archiveKey });
+  const restore = () => deps.rehire(agent.id, { repoPath: repo.path, archiveKey: archive.archiveKey }).catch(failed);
   let dir: string | undefined;
   try {
     dir = await bundleScratch(repo.path);
@@ -269,9 +398,10 @@ export async function exportForMove(request: MoveExportRequest, deps: MoveAgentD
     }
     // File `0`: the peer link streams a staged body by its index.
     const file = join(dir, "0");
-    const from = { machine: await deps.machineName(), worktree: join(runtimeNames.agentDir(repo.path, agent.id), "repo") };
+    const from = { machine: await deps.machineName(), worktree: sourceWorktree };
+    // The transcript a rehire resumes, whichever session the archive kept (after /clear it keeps the newer one).
     const { size } = await packArchive(archive.archiveDir, bundled ? bundleFile : null,
-      { agentId: agent.id, archiveKey: archive.archiveKey, from }, file);
+      { agentId: agent.id, archiveKey: archive.archiveKey, from }, file, { "transcript.jsonl": transcript });
     const handle = await open(file, "r");
     let sha256: string;
     try { sha256 = await hashFile({ handle, size }, signal); } finally { await handle.close(); }
@@ -279,12 +409,9 @@ export async function exportForMove(request: MoveExportRequest, deps: MoveAgentD
     return { archiveKey: archive.archiveKey, file, size, sha256, dir: scratch, cleanup: () => removeScratch(scratch), restore };
   } catch (err) {
     if (dir) void removeScratch(dir);
-    const restored = await restore().catch(() => null);
     const message = err instanceof Error ? err.message : String(err);
     // Said of the machine it was on, which may be the other end of the link.
-    throw new Error(restored?.ok
-      ? `${message}; ${agent.id} was rehired where it was`
-      : `${message}; ${agent.id} is retired where it was: ib rehire ${agent.id} there restores it`);
+    throw new Error(`${message}; ${restoredText(await restore(), agent.id, "where it was", `ib rehire ${agent.id} there restores it`)}`);
   }
 }
 
@@ -332,10 +459,10 @@ export function parseMoveImportHeader(value: unknown): MoveImportHeader {
 
 /** What a move reports, as a reply or the handoff's output gives it; null when malformed. */
 export function parseImportedAgent(raw: Record<string, unknown>): ImportedAgent | null {
-  const { message, resumed, warnings } = raw;
+  const { message, resumed, stopped, warnings } = raw;
   if (typeof message !== "string" || typeof resumed !== "boolean" || !Array.isArray(warnings) ||
-      !warnings.every(line => typeof line === "string")) return null;
-  return { message, resumed, warnings: warnings as string[] };
+      !warnings.every(line => typeof line === "string") || (stopped !== undefined && typeof stopped !== "string")) return null;
+  return { message, resumed, ...stopped !== undefined && { stopped }, warnings: warnings as string[] };
 }
 
 /**
@@ -343,142 +470,246 @@ export function parseImportedAgent(raw: Record<string, unknown>): ImportedAgent 
  * registered here once; the pack is checked, `received` is called (the
  * sender's wait then starts again), and the agent is imported and rehired
  * only while the pairing still holds. `phaseDone` runs between the import's
- * phases, as for a bundle.
+ * phases, as for a bundle, and `beat` every {@link MOVE_HEARTBEAT_MS} while
+ * it imports.
  */
 export async function receiveMoveImport(header: MoveImportHeader, body: FileBodyStream, options: FileBodyOptions,
   stillPaired: () => Promise<boolean>, deps: MoveAgentDeps, received?: () => Promise<void>,
-  phaseDone?: () => Promise<void>): Promise<ImportedAgent> {
+  phaseDone?: () => Promise<void>, beat?: () => unknown): Promise<ImportedAgent> {
   const scratch = await prepareScratch(deps, header.repo, header.id, options.signal, options.setTimer);
   return receiveBundleFile(scratch, header.size, header.sha256, body, options, async file => {
     await received?.();
     return importMovedAgent(file, header, deps, {
-      signal: options.signal, setTimer: options.setTimer, onPhase: phaseDone,
+      signal: options.signal, setTimer: options.setTimer, onPhase: phaseDone, onBeat: beat,
       allowed: async () => { if (!await stillPaired()) throw new Error("Machine is no longer paired"); },
     });
   });
 }
 
-/** What a move left on the receiving machine. `resumed` false: rehired, but its session has to be resumed by hand. */
-export interface ImportedAgent { message: string; resumed: boolean; warnings: string[] }
+/**
+ * What a move left on the receiving machine. `resumed` false: rehired, but
+ * stopped there, for the reason `stopped` gives (with what starts it).
+ */
+export interface ImportedAgent { message: string; resumed: boolean; stopped?: string; warnings: string[] }
+
+/** A file of the unpacked archive that the import reads: a regular file of a sane size, never a link. */
+async function readRecord(dir: string, name: string): Promise<string | null> {
+  const info = await lstat(join(dir, name)).catch(() => null);
+  if (!info) return null;
+  if (!info.isFile() || info.size > MAX_RECORD_BYTES) throw new Error(`Malformed move pack: ${name}`);
+  return readFile(join(dir, name), "utf8");
+}
+
+/** Replace a record of the unpacked archive (its packed mode may not let it be written). */
+async function rewriteRecord(dir: string, name: string, value: unknown): Promise<void> {
+  await rm(join(dir, name), { force: true });
+  await writeFile(join(dir, name), JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o644 });
+}
+
+/** A type name that loads a type file here: not a layer (`_all`), not a coordinator. */
+const isMovableTypeName = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(value) && !isCoordinatorType(value);
 
 /**
  * Place the moved agent's archive (pack `packFile`) in registered repo
- * `repo` and rehire it here. Nothing stays behind when it fails before the
- * agent exists here.
+ * `repo`, under a new archive key from this machine's clock, and rehire it
+ * here from exactly that archive. Nothing stays behind when it fails before
+ * the agent exists here.
  */
 export async function importMovedAgent(packFile: string, request: MoveImportRequest, deps: MoveAgentDeps,
   options: {
-    signal?: AbortSignal; setTimer?: (ms: number, callback: () => void) => () => void; allowed?: () => Promise<void>;
+    signal?: AbortSignal; setTimer?: Timer; allowed?: () => Promise<void>;
     /** Called between the import's phases (storing the commits, then the rehire): each has its own wait. */
     onPhase?: () => unknown;
+    /** Called every {@link MOVE_HEARTBEAT_MS} until the import is done. */
+    onBeat?: () => unknown;
   } = {}): Promise<ImportedAgent> {
+  const stopBeat = heartbeat(options.setTimer, options.onBeat);
+  try { return await importAgent(packFile, request, deps, options); } finally { stopBeat(); }
+}
+
+async function importAgent(packFile: string, request: MoveImportRequest, deps: MoveAgentDeps,
+  options: { signal?: AbortSignal; setTimer?: Timer; allowed?: () => Promise<void>; onPhase?: () => unknown }): Promise<ImportedAgent> {
   const { signal } = options;
   const allowed = options.allowed ?? (async () => {});
   const repo = await registeredRepo(deps, request.repo, signal);
   const archiveRoot = runtimeNames.archiveDir(repo.path);
-  const dest = join(archiveRoot, request.archiveKey);
-  if (await lstat(dest).then(() => true, () => false)) throw new Error(`An archive ${request.archiveKey} is already here`);
+  // This machine's clock, as its own retirements have: rehire takes the newest key.
+  const archiveKey = newArchiveKey(request.id);
+  const dest = join(archiveRoot, archiveKey);
+  if (await lstat(dest).then(() => true, () => false)) throw new Error(`An archive ${archiveKey} is already here; try again`);
   const scratch = await bundleScratch(repo.path);
-  const placed: { transcript?: string; ref?: string; archive?: string } = {};
+  const placed: { transcript?: PlacedTranscript; ref?: string; archive?: string } = {};
   const undo = async () => {
     if (placed.archive) await rm(placed.archive, { recursive: true, force: true }).catch(() => {});
     if (placed.ref) await deps.run(["git", "-c", "core.hooksPath=/dev/null", "-C", repo.path, "update-ref", "-d", placed.ref]).catch(() => {});
-    if (placed.transcript) await rm(placed.transcript, { force: true }).catch(() => {});
+    await placed.transcript?.undo().catch(() => {});
   };
+  let rehired: IbCommandResult;
+  let manifest: RetirementManifestV1;
+  let header: MovePackHeader;
+  let policy: { warnings: string[] };
+  const worktree = join(runtimeNames.agentDir(repo.path, request.id), "repo");
+  const machine = await deps.machineName();
   try {
     const unpacked = join(scratch, "archive");
     const bundleFile = join(scratch, "bundle");
-    const header = await unpackArchive(packFile, unpacked, bundleFile);
+    header = await unpackArchive(packFile, unpacked, bundleFile);
     if (header.agentId !== request.id || header.archiveKey !== request.archiveKey) throw new Error("The pack is not the archive asked for");
-    const manifest = parseRetirementManifest(await readFile(join(unpacked, "retirement.json"), "utf8").then(JSON.parse, () => null), request.id);
-    if (!manifest || manifest.archiveKey !== request.archiveKey) throw new Error(`The archive of ${request.id} has no retirement manifest a rehire reads`);
+    const parsed = parseRetirementManifest(await readRecord(unpacked, "retirement.json").then(text => text === null ? null : JSON.parse(text), () => null), request.id);
+    if (!parsed || parsed.archiveKey !== request.archiveKey) throw new Error(`The archive of ${request.id} has no retirement manifest a rehire reads`);
+    manifest = parsed;
+    // What rehire reads from the archive is what the pack carried: regular
+    // files where it expects them, and nothing reached through a link.
+    const packed = new Set(header.files.map(file => file.path));
+    const linked = new Set(header.symlinks.map(link => link.path));
+    if (!manifest.worktree || !packed.has("worktree.patch")) throw new Error(`Only agents with their own worktree can move; the archive of ${request.id} has none`);
+    for (const path of manifest.untrackedFiles) {
+      if (!packed.has(`untracked/${path}`) && !linked.has(`untracked/${path}`)) throw new Error(`Malformed move pack: untracked/${path}`);
+    }
+    if (await readRecord(unpacked, "meta.json") === null) throw new Error(`The archive of ${request.id} has no metadata a rehire reads`);
     const { meta } = await readAgentMeta(unpacked);
     if (!meta || meta.id !== request.id) throw new Error(`The archive of ${request.id} has no metadata a rehire reads`);
     if (metadataCli(meta.model) !== "claude") throw new Error(`Only Claude agents can move; ${request.id} does not run claude`);
-    if (typeof meta.agentType !== "string" || !meta.agentType) throw new Error(`${request.id} has no agent type to derive its sandbox from here`);
+    if (meta.worktree === false) throw new Error(`Only agents with their own worktree can move; ${request.id} has none`);
+    if (!isMovableTypeName(meta.agentType)) throw new Error(`${request.id} has no agent type to derive its sandbox from here`);
+    if (typeof meta.session_id !== "string" || !isValidSessionId(meta.session_id) || meta.session_id.length > 128) {
+      throw new Error(`${request.id} has no Claude session to resume`);
+    }
+    if (!packed.has("transcript.jsonl")) throw new Error(`The pack of ${request.id} has no Claude session`);
 
     // Its commits: the retained HEAD must be here, from the bundle or already.
-    const headRef = runtimeNames.retiredHeadRef(request.archiveKey);
-    if (manifest.worktree) {
-      const gitHead = manifest.gitHead!;
-      if (header.bundle > 0) {
-        await withinPhaseDeadline(`Storing the commits of ${request.id}`, stopping => storeAgentBundle(deps.run, repo.path, request.id, bundleFile, {
-          ref: manifest.headRef!, expectedHead: gitHead, shared: request.shared, allowed,
-        }, stopping), signal, options.setTimer);
-      } else if (!await hasCommit(deps.run, repo.path, gitHead, signal)) {
-        throw new Error(`The commits of ${request.id} are not all here (head ${gitHead.slice(0, 10)})`);
-      }
+    const headRef = runtimeNames.retiredHeadRef(archiveKey);
+    const gitHead = manifest.gitHead!;
+    if (header.bundle > 0) {
+      await withinPhaseDeadline(`Storing the commits of ${request.id}`, stopping => storeAgentBundle(deps.run, repo.path, request.id, bundleFile, {
+        ref: manifest.headRef!, expectedHead: gitHead, shared: request.shared, allowed,
+      }, stopping), signal, options.setTimer);
+    } else if (!await hasCommit(deps.run, repo.path, gitHead, signal)) {
+      throw new Error(`The commits of ${request.id} are not all here (head ${gitHead.slice(0, 10)})`);
     }
 
-    // What names the other machine.
-    const policy = await deps.derivePolicy(meta.agentType, repo.path);
-    if ("error" in policy) throw new Error(`The sandbox of ${request.id} cannot be derived here: ${policy.error}`);
-    const worktree = join(runtimeNames.agentDir(repo.path, request.id), "repo");
-    const machine = await deps.machineName();
+    // What names the other machine, or ties the agent to what stayed there.
+    const derived = await deps.derivePolicy(meta.agentType, repo.path);
+    if ("error" in derived) throw new Error(`The sandbox of ${request.id} cannot be derived here: ${derived.error}`);
+    policy = derived;
+    const sessionId = meta.session_id;
+    const projectDir = join(deps.claudeHome(), "projects",
+      encodeClaudeProjectPath(join(await realpath(repo.path), runtimeNames.RUNTIME_DIR_NAME, "agents", request.id, "repo")));
+    const transcript = join(projectDir, `${sessionId}.jsonl`);
     const rewritten: AgentMeta = {
       ...meta,
       tmux_session: runtimeNames.tmuxSessionName(await deps.repoId(repo.path), request.id),
       queue_key: `${machine}/${repo.name}/${request.id}`,
+      // The manager and the spawner stay behind: hooks and the watchdog would route to them here.
       manager: null,
       claude_pid: "",
-      sandbox: policy.sandbox,
-      paths: policy.paths,
+      sandbox: derived.sandbox,
+      paths: derived.paths,
+      transcript: { sessionId, path: transcript },
     };
+    delete rewritten.spawned_by;
     delete rewritten.shared_checkout_manager;
     delete rewritten.sandbox_proxy_port;
     delete rewritten.sandbox_proxy_pid;
     delete rewritten.watchdog_pid;
-
-    // The Claude session, where Claude looks for it from the new worktree.
-    const transcript = join(unpacked, "transcript.jsonl");
-    if (await lstat(transcript).then(info => info.isFile(), () => false)) {
-      const projectDir = join(deps.claudeHome(), "projects",
-        encodeClaudeProjectPath(join(await realpath(repo.path), runtimeNames.RUNTIME_DIR_NAME, "agents", request.id, "repo")));
-      const target = join(projectDir, `${meta.session_id}.jsonl`);
-      const existing = await readFile(target).catch(() => null);
-      if (existing === null) {
-        await mkdir(projectDir, { recursive: true, mode: 0o700 });
-        await copyFile(transcript, target, constants.COPYFILE_EXCL);
-        placed.transcript = target;
-      } else if (!existing.equals(await readFile(transcript))) {
-        throw new Error(`A different Claude session ${meta.session_id} is already here`);
-      }
-      rewritten.transcript = { sessionId: meta.session_id, path: target };
-    } else {
-      delete rewritten.transcript;
-    }
-    const rewrittenManifest: RetirementManifestV1 = { ...manifest, repoPath: repo.path, headRef: manifest.worktree ? headRef : manifest.headRef };
-    await writeFile(join(unpacked, "meta.json"), JSON.stringify(rewritten, null, 2) + "\n");
-    await writeFile(join(unpacked, "retirement.json"), JSON.stringify(rewrittenManifest, null, 2) + "\n");
+    // Teams are this machine's own: one of the same name here is not the agent's.
+    const rewrittenManifest: RetirementManifestV1 = { ...manifest, archiveKey, repoPath: repo.path, headRef, prunedTeams: [] };
+    await rewriteRecord(unpacked, "meta.json", rewritten);
+    await rewriteRecord(unpacked, "retirement.json", rewrittenManifest);
 
     await options.onPhase?.();
     await allowed();
     signal?.throwIfAborted();
-    if (manifest.worktree) {
-      await keepIncomingRef(deps.run, repo.path, request.id, manifest.gitHead!, headRef);
-      placed.ref = headRef;
-    }
+    // The Claude session, where Claude looks for it from the new worktree.
+    placed.transcript = await placeTranscript(join(unpacked, "transcript.jsonl"), transcript, sessionId);
+    await keepIncomingRef(deps.run, repo.path, request.id, gitHead, headRef);
+    placed.ref = headRef;
     await mkdir(archiveRoot, { recursive: true });
     await rename(unpacked, dest);
     placed.archive = dest;
 
-    const rehired = await deps.rehire(request.id, { repoPath: repo.path, archiveKey: request.archiveKey });
-    // Reconstructed, but its session did not resume: the agent is here, stopped.
-    const reconstructed = !rehired.ok && rehired.stdout.startsWith(`Reconstructed stopped agent '${request.id}'`);
-    if (!rehired.ok && !reconstructed) throw new Error(`Could not rehire ${request.id} here: ${rehired.stderr || rehired.stdout}`);
-
-    // Its carried commits now have a branch: the hidden ref has no job left.
-    if (manifest.worktree) await dropIncomingRef(deps, repo.path, request.id, manifest.gitHead!);
-    await deps.notify(request.id, repo.path,
-      `You were moved from ${header.from.machine} to ${machine}. Your worktree is now ${worktree} (it was ${header.from.worktree}): ` +
-      "paths under the old worktree in earlier messages are under the new one now.").catch(() => {});
-    const warnings = [...policy.warnings, ...(rehired.stderr ? rehired.stderr.split("\n").filter(Boolean) : [])];
-    return { message: rehired.stdout || `Rehired agent: ${request.id}`, resumed: rehired.ok, warnings };
+    rehired = await deps.rehire(request.id, { repoPath: repo.path, archiveKey }).catch(failed);
+    // Reconstructed, but it did not start: the agent is here, stopped.
+    if (!rehired.ok && !isReconstructed(rehired, request.id)) throw new Error(`Could not rehire ${request.id} here: ${rehired.stderr || rehired.stdout}`);
   } catch (err) {
     await undo();
     throw err;
   } finally {
     void removeScratch(scratch);
+  }
+
+  // The agent exists here now: nothing after this may undo the move.
+  await placed.transcript?.done().catch(() => {});
+  // Its carried commits now have a branch: the hidden ref has no job left.
+  await dropIncomingRef(deps, repo.path, request.id, manifest.gitHead!).catch(() => {});
+  await deps.notify(request.id, repo.path,
+    `You were moved from ${header.from.machine} to ${machine}. Your worktree is now ${worktree} (it was ${header.from.worktree}): ` +
+    "paths under the old worktree in earlier messages are under the new one now.").catch(() => {});
+  const warnings = [...policy.warnings, ...(rehired.stderr ? rehired.stderr.split("\n").filter(Boolean) : [])];
+  return {
+    message: rehired.stdout || `Rehired agent: ${request.id}`, resumed: rehired.ok,
+    ...!rehired.ok && { stopped: stoppedReason(rehired, request.id) }, warnings,
+  };
+}
+
+/** A transcript the import put in place: `undo` puts back what was there, `done` lets go of it. */
+interface PlacedTranscript { undo(): Promise<void>; done(): Promise<void> }
+
+/**
+ * Put session `sessionId`'s transcript `source` at `target`. A copy of the
+ * same session already there (this machine's, from before the agent moved
+ * away) is replaced when `source` continues it, and kept aside until the
+ * move is done. Any other file there is refused.
+ */
+async function placeTranscript(source: string, target: string, sessionId: string): Promise<PlacedTranscript> {
+  const dir = dirname(target);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const existing = await lstat(target).catch(() => null);
+  if (existing === null) {
+    await copyFile(source, target, constants.COPYFILE_EXCL);
+    return { undo: () => rm(target, { force: true }), done: async () => {} };
+  }
+  if (!existing.isFile() || !await continues(target, source)) throw new Error(`A different Claude session ${sessionId} is already here`);
+  if (existing.size === (await lstat(source)).size) return { undo: async () => {}, done: async () => {} };
+  // Hidden names that do not end in .jsonl: Claude lists neither.
+  const tag = randomUUID();
+  const incoming = join(dir, `.${sessionId}.jsonl.ib-move-${tag}`);
+  const earlier = join(dir, `.${sessionId}.jsonl.ib-move-before-${tag}`);
+  await copyFile(source, incoming, constants.COPYFILE_EXCL);
+  try {
+    await rename(target, earlier);
+  } catch (err) {
+    await rm(incoming, { force: true });
+    throw err;
+  }
+  try {
+    await rename(incoming, target);
+  } catch (err) {
+    await rename(earlier, target).catch(() => {});
+    await rm(incoming, { force: true });
+    throw err;
+  }
+  return { undo: () => rename(earlier, target), done: () => rm(earlier, { force: true }) };
+}
+
+/** Whether file `longer` starts with every byte of file `shorter` (an append-only transcript that grew). */
+async function continues(shorter: string, longer: string): Promise<boolean> {
+  const [a, b] = await Promise.all([open(shorter, "r"), open(longer, "r")]);
+  try {
+    const [sizeA, sizeB] = [(await a.stat()).size, (await b.stat()).size];
+    if (sizeA > sizeB) return false;
+    const bufA = Buffer.alloc(64 * 1024);
+    const bufB = Buffer.alloc(64 * 1024);
+    for (let at = 0; at < sizeA;) {
+      const want = Math.min(bufA.length, sizeA - at);
+      const [readA, readB] = await Promise.all([a.read(bufA, 0, want, at), b.read(bufB, 0, want, at)]);
+      if (readA.bytesRead !== want || readB.bytesRead !== want || !bufA.subarray(0, want).equals(bufB.subarray(0, want))) return false;
+      at += want;
+    }
+    return true;
+  } finally {
+    await Promise.all([a.close(), b.close()]);
   }
 }
 
@@ -494,7 +725,7 @@ async function dropIncomingRef(deps: Pick<MoveAgentDeps, "run">, repoPath: strin
 
 /** This machine's dependencies for a move, loaded on use: retiring and rehiring pull in most of ib. */
 export async function localMoveAgentDeps(): Promise<MoveAgentDeps> {
-  const [{ localMoveCheckDeps }, ib, lifecycle, { readMachineName }, { getRepoId }, { userHome }, { sameRepoPath }] = await Promise.all([
+  const [{ localMoveCheckDeps, checkMoveSource }, ib, lifecycle, { readMachineName }, { getRepoId }, { userHome }, { sameRepoPath }] = await Promise.all([
     import("./move-check"), import("../ib-commands"), import("../agent-lifecycle"), import("../machine-name"), import("../repo-id"),
     import("../home"), import("../repo-identity"),
   ]);
@@ -503,6 +734,10 @@ export async function localMoveAgentDeps(): Promise<MoveAgentDeps> {
     listRepos: check.listRepos,
     resolveAgent: check.resolveAgent,
     run: check.run,
+    checkSource: (agent, signal) => checkMoveSource(agent, check, signal),
+    pause: agent => ib.pauseAgent(agent),
+    resume: agent => ib.resumeAgent(agent),
+    findTranscript: check.findTranscript,
     retire: agent => ib.retireAgent(agent),
     rehire: (id, opts) => ib.rehireAgent(id, opts),
     findArchives: lifecycle.findRetiredAgentArchives,

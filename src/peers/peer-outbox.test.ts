@@ -821,12 +821,20 @@ test("a move goes to ib watch's mover, with its progress, and what it reports co
   await waitFor(async () => (await fs.readdir(base).catch(() => [])).some(name => !name.startsWith(".")));
   const seen: unknown[] = [];
   const report = JSON.stringify({ message: "Rehired agent: worker-1", resumed: true, warnings: [] });
+  const claimedDir = async () => join(base, ".claimed", (await fs.readdir(join(base, ".claimed"))).find(name => !name.startsWith("."))!);
+  const sequence = async () => (await Bun.file(join(await claimedDir(), "progress")).json().catch(() => null))?.sequence ?? 0;
   await createPeerOutboxPoll()(async () => "", () => {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
     async (peer, moving, transfer) => {
-      seen.push([peer, moving, typeof transfer.onProgress, typeof transfer.verifyClient]);
+      seen.push([peer, moving]);
+      transfer.verifyClient!();
+      // A heartbeat reports no new bytes, yet each renews the CLI's wait.
+      transfer.onProgress!(0);
+      await waitFor(async () => await sequence() === 1);
+      transfer.onProgress!(0);
+      await waitFor(async () => await sequence() === 2);
       return report;
     });
-  expect(seen).toEqual([["peer", request, "function", "function"]]);
+  expect(seen).toEqual([["peer", request]]);
   expect(await client).toEqual({ ok: true, exitCode: 0, stderr: "", stdout: report });
 });
 

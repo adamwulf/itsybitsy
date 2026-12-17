@@ -197,7 +197,7 @@ type CarryState = { started?: { kind: "carry" | "move"; id: string; from: string
 const carryCancelled = ({ kind, id, from, to, notes }: NonNullable<CarryState["started"]>): IbCommandResult => ({
   ok: false, exitCode: 130, stdout: "",
   stderr: [kind === "move"
-    ? `Move cancelled: check ${from} and ${to} for ${id} (ib rehire ${id} restores it where it is retired)`
+    ? `Move cancelled: check ${to} first (its ib watch log says whether ${id} moved there); if it did not, ib rehire ${id} on ${from} restores it`
     : `Carry cancelled: ${to} may already have the commits of ${id} (check ${incomingCommitsRef(id)} there)`, ...notes].join("\n"),
 });
 
@@ -318,7 +318,7 @@ async function moveAgentNow(deps: MoveCliDeps, signal: AbortSignal, carrying: Ca
   if (!moved) return fail([`Moved ${id}, but its result was malformed: check ${to.name} for it`, ...warnings].join("\n"));
   const done = moved.resumed
     ? `Moved ${id} from ${from.name} to ${to.name}`
-    : `Moved ${id} from ${from.name} to ${to.name}, but its session did not resume: run ib resume ${id} on ${to.name}`;
+    : `Moved ${id} from ${from.name} to ${to.name}, but it is stopped on ${to.name}: ${moved.stopped ?? `ib resume ${id} there starts it`}`;
   return { ok: true, exitCode: 0, stdout: done, stderr: [...warnings, ...moved.warnings.map(line => `Warning: ${to.name}: ${line}`)].join("\n") };
 }
 

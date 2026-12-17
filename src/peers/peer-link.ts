@@ -69,9 +69,9 @@ import {
   type BuiltBundle, type CarriedCommits, type MoveBundleHeader, type MoveBundleRequest,
 } from "./move-bundle";
 import { incomingCommitsRef, MAX_MOVE_BUNDLE_BYTES, OBJECT_ID as COMMIT_ID } from "./move-commits";
-import {
+import { restoredText,
   MAX_MOVE_PACK_BYTES, MOVE_EXPORT_OP, MOVE_IMPORT_OP, parseImportedAgent, parseMoveExportRequest, parseMoveImportHeader,
-  type ExportedAgent, type ImportedAgent, type MoveExportRequest, type MoveImportHeader,
+  type ExportedAgent, type ExportOptions, type ImportedAgent, type MoveExportRequest, type MoveImportHeader,
 } from "./move-agent";
 import { MAX_USAGE_SNAPSHOT_BYTES, USAGE_SNAPSHOT_VERSION } from "../usage/snapshot";
 import { Pacer, type PaceOptions } from "../cooperative";
@@ -1540,7 +1540,11 @@ export function requestMoveImport(conn: PairConnection, header: MoveImportHeader
     success: reply => {
       if (!receiptAfterFin || payload[0] !== BODY_RECEIVED[0] || reply.op !== MOVE_IMPORT_OP || reply.ok !== true) return NOT_SUCCESS;
       const moved = parseImportedAgent(reply);
-      return moved ? { ...moved, message: cleanRemoteText(moved.message), warnings: moved.warnings.map(cleanRemoteText) } : NOT_SUCCESS;
+      // One line each, long enough for a reason and the command that fixes it.
+      return moved ? {
+        ...moved, message: sendDiagnostic(moved.message), ...moved.stopped !== undefined && { stopped: sendDiagnostic(moved.stopped) },
+        warnings: moved.warnings.map(sendDiagnostic),
+      } : NOT_SUCCESS;
     },
     refusal: reason => reason === "Malformed frame header" ? `${machine} runs an ib without moves; update ib there` : sendDiagnostic(reason),
     malformed: "Malformed move-import reply",
@@ -1549,11 +1553,15 @@ export function requestMoveImport(conn: PairConnection, header: MoveImportHeader
     onFinAttempt: () => { finAttempted = true; },
     onReplyStart: () => { receiptAfterFin = finAttempted; },
     setTimer, filesDir, files: [{ size: header.size } as AttachmentEntry],
-    replyProgress: { byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 4, idleTimeoutMs: IDLE_TIMEOUT_MS },
+    // The import's heartbeat adds a space every 10 s while it runs.
+    replyProgress: { byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 4 + MOVE_EXPORT_MAX_MARKS, idleTimeoutMs: IDLE_TIMEOUT_MS },
     unknownAfterFin: `outcome unknown — check ${machine}`,
     onAbortedStream: abandonBundleStream(conn),
   });
 }
+
+/** The most heartbeat spaces one side of a move sends while it works: one per 10 s for two hours. */
+const MOVE_EXPORT_MAX_MARKS = 720;
 
 /**
  * Ask `machine` to retire its agent and send its pack (SPEC §20.4 "Moving
@@ -1562,7 +1570,7 @@ export function requestMoveImport(conn: PairConnection, header: MoveImportHeader
  */
 export function requestMoveExport(conn: PairConnection, request: MoveExportRequest, sink: (chunk: Uint8Array) => Promise<void>,
   machine: string, setTimer: Timer,
-  transfer?: Pick<OutgoingTransfer, "signal" | "onProgress" | "verifyClient"> & { onHeader?: (bytes: number) => void }): Promise<{ archiveKey: string; size: number }> {
+  transfer?: Pick<OutgoingTransfer, "signal" | "onProgress" | "verifyClient"> & { onHeader?: (bytes: number) => void; onBeat?: () => void }): Promise<{ archiveKey: string; size: number }> {
   if (closingBundleStreams.has(conn)) return Promise.reject(new Error(`A cancelled move with ${machine} is still closing; try again`));
   const gone = new AbortController();
   const verifyClient = transfer?.verifyClient && (() => {
@@ -1570,7 +1578,15 @@ export function requestMoveExport(conn: PairConnection, request: MoveExportReque
   });
   return clientExchange(conn, encodeJson({ op: MOVE_EXPORT_OP, ...request }), {
     read: async (stream, options) => {
-      const prefix = await readHeaderBytes(stream, 4, options);
+      // Spaces, one at a time, while the paired machine stops, retires and
+      // packs the agent: each starts this wait again (an ib before them sends none).
+      let first = await readHeaderBytes(stream, 1, options);
+      for (let marks = 1; first[0] === MOVE_BUNDLE_PROGRESS_BYTE; marks++) {
+        if (marks > MOVE_EXPORT_MAX_MARKS) throw new PeerProtocolError("Too many progress markers in the reply");
+        transfer?.onBeat?.();
+        first = await readHeaderBytes(stream, 1, options);
+      }
+      const prefix = Buffer.concat([first, await readHeaderBytes(stream, 3, options)]);
       if (prefix[0] !== 0) {
         const reason = await readBulkRefusal(stream, prefix, options, MOVE_EXPORT_OP);
         throw new PeerErrorReply(reason === `unknown op "${MOVE_EXPORT_OP}"` ? `${machine} runs an ib without moves; update ib there` : reason);
@@ -2155,9 +2171,9 @@ export interface PeerResponderDeps {
    * the pairing holds. Without it the frame is refused.
    */
   receiveMoveImport?(header: MoveImportHeader, body: Pick<PairStream, "read">, options: FileBodyOptions,
-    stillPaired: () => Promise<boolean>, received: () => Promise<void>, phaseDone: () => Promise<void>): Promise<ImportedAgent>;
+    stillPaired: () => Promise<boolean>, received: () => Promise<void>, phaseDone: () => Promise<void>, beat: () => void): Promise<ImportedAgent>;
   /** Retire one of this machine's agents and pack it for a `move-export` (`exportForMove`). Without it the request is refused. */
-  exportForMove?(request: MoveExportRequest, signal: AbortSignal): Promise<ExportedAgent>;
+  exportForMove?(request: MoveExportRequest, options: ExportOptions & { signal: AbortSignal }): Promise<ExportedAgent>;
   /** The right-pane reads' slots, shared by all connections served by this ib watch. Without it each connection counts its own. */
   rightPaneReads?: RightPaneReadSlots;
   setTimer(ms: number, fn: () => void): () => void;
@@ -2923,6 +2939,16 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
             if (!markStalled && marking && !await settledWithinGrace(marking, deps, IDLE_TIMEOUT_MS)) await giveUp();
             if (markStalled) throw new Error("The reply stream stalled");
           };
+          // A space every 10 s while an import runs (a rehire can wait on a
+          // slow checkout or a setup hook), unless a write is under way.
+          let replying = false;
+          const beat = () => {
+            transfer?.progress(header.size);
+            if (marking || markFailed || markStalled || replying) return;
+            const write: Promise<void> = stream.writeAll(MOVE_BUNDLE_PROGRESS).then(() => {}, () => { markFailed = true; })
+              .finally(() => { if (marking === write) marking = undefined; });
+            marking = write;
+          };
           try {
             // The ref changes only while the pairing holds (receiveMoveBundle asks
             // right before). Once the body is in, a newline starts the sender's
@@ -2931,23 +2957,27 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
             const stillHeld = async () => await readPeerName() !== null;
             const bodyIn = async () => {
                 await afterMarker();
+                replying = true;
                 try { await writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal); }
                 catch (err) {
                   await giveUp();
                   throw err;
-                }
+                } finally { replying = false; }
               };
             // Between the store's phases, a space (JSON whitespace before the
             // reply) starts the sender's wait again: each phase has its own 45 s.
             const phaseDone = async () => {
+                await afterMarker();
+                replying = true;
                 try { await writeWithProgress(stream, MOVE_BUNDLE_PROGRESS, deps.setTimer, signal); }
                 catch (err) {
                   await giveUp();
                   throw err;
-                }
+                } finally { replying = false; }
               };
             if (importing) {
-              const moved = await deps.receiveMoveImport!(header as MoveImportHeader, reader, bodyOptions, stillHeld, bodyIn, phaseDone);
+              const moved = await deps.receiveMoveImport!(header as MoveImportHeader, reader, bodyOptions, stillHeld, bodyIn, phaseDone, beat);
+              await afterMarker();
               transfer?.ok();
               reply = encodeJson({ op: MOVE_IMPORT_OP, ok: true, ...moved });
               deps.log(`peer link: ${singleLine(acceptedPeerName)} moved ${header.id} here, into ${header.repo}`);
@@ -3231,6 +3261,12 @@ async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from,
   let transfer: ActiveTransfer | undefined;
   let writing = false;
   let held = false;
+  // A progress space under way: the frame or a refusal follows it, never inside it.
+  let beating: Promise<void> | undefined;
+  let beatFailed = false;
+  const settleBeat = async () => {
+    if (beating && !await settledWithinGrace(beating, deps, IDLE_TIMEOUT_MS)) throw new Error("The reply stream stalled");
+  };
   const slot = (deps as ServedDeps).moveBundleSlot;
   try {
     const parsed = parseMoveExportRequest(request);
@@ -3239,10 +3275,21 @@ async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from,
     slot.busy = held = true;
     // The retirement changes this machine: only for a machine still paired.
     if (await stillPaired() === null) return;
-    exported = await deps.exportForMove(parsed, signal);
+    exported = await deps.exportForMove(parsed, {
+      signal, setTimer: deps.setTimer,
+      allowed: async () => { if (await stillPaired() === null) throw new Error("Machine is no longer paired"); },
+      // A space every 10 s (before the reply's frame) while the agent is stopped, retired and packed.
+      onBeat: () => {
+        if (beating || beatFailed) return;
+        const write: Promise<void> = stream.writeAll(MOVE_BUNDLE_PROGRESS).then(() => {}, () => { beatFailed = true; })
+          .finally(() => { if (beating === write) beating = undefined; });
+        beating = write;
+      },
+    });
     const body = { handle: handle = await open(exported.file, "r"), size: exported.size };
     if (await stillPaired() === null) throw new Error("Machine is no longer paired");
     writing = true;
+    await settleBeat();
     const options = { signal, setTimer: deps.setTimer };
     await waitForIO(options, () => stream.setPriority(ATTACHMENT_BODY_PRIORITY));
     transfer = deps.transfers?.begin({
@@ -3256,8 +3303,12 @@ async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from,
     deps.log(`peer link: ${singleLine(peerName)} took ${parsed.id} from ${parsed.repo} (archive ${exported.archiveKey})`);
   } catch (err) {
     // Retired here, but the pack did not go out whole: the agent stays here.
-    const restored = exported && await exported.restore().then(result => result.ok, () => false);
-    if (exported) deps.log(`peer link: move-export of ${exported.archiveKey} to ${from} failed; ${restored ? "rehired it here" : "it stays retired here"}`);
+    if (exported) {
+      const id = (request as { id?: string }).id!;
+      deps.log(`peer link: move-export of ${exported.archiveKey} to ${from} failed; ${restoredText(await exported.restore(), id, "here", `ib rehire ${id} restores it`)}`);
+    }
+    // A refusal follows a space still under way; a stalled one ends the stream instead.
+    if (!writing && !await settleBeat().then(() => true, () => false)) writing = true;
     if (writing) {
       transfer?.failed(err);
       if (!await settledWithinGrace(stream.cancel(), deps)) closeQuietly(conn, PEER_CLOSE.error, "move export reply stalled");

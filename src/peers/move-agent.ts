@@ -5,19 +5,18 @@ import { dirname, join } from "path";
 import { metadataCli } from "../agent-cli";
 import { isSafeRetirementRelativePath, newArchiveKey, parseRetirementManifest, type RetiredAgentArchive, type RetirementManifestV1 } from "../agent-lifecycle";
 import { readAgentMeta, type Agent, type AgentMeta } from "../agents";
-import { isCoordinatorType } from "../coordinator-type-names";
 import { encodeClaudeProjectPath } from "../claude-project-name";
 import type { IbCommandResult } from "../ib-commands";
 import * as runtimeNames from "../runtime-names";
 import type { PathsConfig, SandboxConfig } from "../sandbox";
 import { isStoredRepoName } from "../registry";
-import { isValidAgentId, isValidSessionId } from "../validation";
+import { isValidAgentId, isValidSessionId, tmuxSessionTarget } from "../validation";
 import { hashFile } from "./attachment-manifest";
 import {
   bundleScratch, MOVE_BUNDLE_PROGRESS_INTERVAL_MS, prepareScratch, receiveBundleFile, registeredRepo, removeScratch, withinPhaseDeadline, writeWhole,
   type FileBodyStream, type MoveBundleDeps,
 } from "./move-bundle";
-import type { MoveCheckFindings } from "./move-check";
+import { isMovableTypeName, type MoveCheckFindings } from "./move-check";
 import type { FileBodyOptions } from "./send-frame";
 import {
   createAgentBundle, hasCommit, incomingCommitsRef, isAncestor, keepIncomingRef, OBJECT_ID, storeAgentBundle,
@@ -34,6 +33,7 @@ import {
 
 export const MOVE_IMPORT_OP = "move-import";
 export const MOVE_EXPORT_OP = "move-export";
+export const MOVE_RESTORE_OP = "move-restore";
 
 /** The largest pack a move carries: the archive's files and its bundle together. */
 export const MAX_MOVE_PACK_BYTES = 512 * 1024 * 1024;
@@ -59,12 +59,17 @@ export interface MovePackHeader {
 export interface MoveAgentDeps extends MoveBundleDeps {
   /** The source half of the move check (`checkMoveSource`), asked again right before the agent is stopped. */
   checkSource(agent: Agent, signal?: AbortSignal): Promise<MoveCheckFindings>;
+  /** Whether the agent's tmux session is there (a paused agent has none). */
+  isRunning(agent: Agent): Promise<boolean>;
+  /** Save its pane's scrollback where the retirement archives it (`output.log`). */
+  capturePane(agent: Agent): Promise<void>;
   /** Stop the agent's Claude and tmux, keeping its worktree (`ib pause`). */
   pause(agent: Agent): Promise<IbCommandResult>;
   resume(agent: Agent): Promise<IbCommandResult>;
   /** The transcript of the session a rehire resumes (`findClaudeTranscript`). */
   findTranscript(meta: AgentMeta, checkout: string): Promise<string | undefined>;
-  retire(agent: Agent): Promise<IbCommandResult>;
+  /** `ib retire`, and the key of the archive it chose (null when it stopped before choosing one). */
+  retire(agent: Agent): Promise<{ result: IbCommandResult; archiveKey: string | null }>;
   rehire(id: string, opts: { repoPath: string; archiveKey: string }): Promise<IbCommandResult>;
   findArchives(repoPath: string, id: string): Promise<RetiredAgentArchive[]>;
   machineName(): Promise<string>;
@@ -96,6 +101,12 @@ function heartbeat(setTimer: Timer | undefined, beat: (() => unknown) | undefine
   };
   arm();
   return () => { stopped = true; cancel?.(); };
+}
+
+/** `run`, with `beat` called every {@link MOVE_HEARTBEAT_MS} until it settles. */
+export async function withHeartbeat<T>(setTimer: Timer | undefined, beat: (() => unknown) | undefined, run: () => Promise<T>): Promise<T> {
+  const stop = heartbeat(setTimer, beat);
+  try { return await run(); } finally { stop(); }
 }
 
 /** A rehire that reconstructed the agent but could not start it: it is there, stopped. */
@@ -347,22 +358,35 @@ async function exportAgent(request: MoveExportRequest, deps: MoveAgentDeps, { si
   signal?.throwIfAborted();
 
   // Stopped before the snapshot: a commit or edit after it would not travel.
-  const wasRunning = agent.state !== "stopped";
-  if (wasRunning) {
-    const paused = await deps.pause(agent).catch(failed);
-    if (!paused.ok) {
-      throw new Error(`Could not stop ${agent.id} to move it: ${paused.stderr || paused.stdout}; ` +
-        `if it is stopped, ib resume ${agent.id} there restores it`);
-    }
-  }
-  const stopped = (await deps.resolveAgent(agent.id, repo)).agent ?? agent;
+  // Whether it runs is its tmux session's being there: a paused agent stays paused.
+  const wasRunning = await deps.isRunning(agent).catch(() => true);
   /** Undo the stop, when nothing was retired: the agent is still here, its worktree intact. */
   const resumeHere = async (): Promise<string> => {
     if (!wasRunning) return `${agent.id} is stopped where it was, as it was before`;
-    const resumed = await deps.resume(stopped).catch(failed);
+    const current = (await deps.resolveAgent(agent.id, repo).catch(() => ({ agent: null }))).agent ?? agent;
+    const resumed = await deps.resume(current).catch(failed);
     return resumed.ok ? `${agent.id} was resumed where it was`
       : `${agent.id} is stopped where it was (${resumed.stderr || resumed.stdout}): ib resume ${agent.id} there restores it`;
   };
+  if (wasRunning) {
+    // Its pane's scrollback, which the retirement archives when it finds the pane.
+    await deps.capturePane(agent).catch(() => {});
+    const paused = await deps.pause(agent).catch(failed);
+    if (!paused.ok) {
+      // The stop can fail part way, with Claude and tmux already gone.
+      const running = await deps.isRunning(agent).catch(() => true);
+      throw new Error(`Could not stop ${agent.id} to move it: ${paused.stderr || paused.stdout}; ` +
+        (running ? `${agent.id} is still running where it was` : await resumeHere()));
+    }
+  }
+  // A cancel while it stopped: the checkout is intact.
+  try {
+    await allowed?.();
+    signal?.throwIfAborted();
+  } catch (err) {
+    throw new Error(`${err instanceof Error ? err.message : String(err)}; ${await resumeHere()}`, { cause: err });
+  }
+  const stopped = (await deps.resolveAgent(agent.id, repo)).agent ?? agent;
   const sourceWorktree = join(runtimeNames.agentDir(repo.path, agent.id), "repo");
   let transcript: string | undefined;
   try {
@@ -371,20 +395,24 @@ async function exportAgent(request: MoveExportRequest, deps: MoveAgentDeps, { si
   } catch { /* reported below */ }
   if (!transcript) throw new Error(`The Claude session of ${agent.id} was not found on this machine; ${await resumeHere()}`);
 
-  const before = new Set((await deps.findArchives(repo.path, agent.id)).map(archive => archive.archiveKey));
-  const retired = await deps.retire(stopped).catch(failed);
-  const made = (await deps.findArchives(repo.path, agent.id)).filter(archive => !before.has(archive.archiveKey) && archive.manifest);
+  const { result: retired, archiveKey } = await deps.retire(stopped).catch(err => ({ result: failed(err), archiveKey: null }));
+  // This retirement's own archive, by the key it chose: never another's.
+  const archive = archiveKey === null ? undefined
+    : (await deps.findArchives(repo.path, agent.id)).find(found => found.archiveKey === archiveKey && found.manifest);
   if (!retired.ok) {
     const why = retired.stderr || retired.stdout || `Could not retire ${agent.id}`;
-    // Its archive was published before the retirement failed: the agent's worktree may be gone, so rehire it from that.
-    if (made.length === 1) {
-      const rehired = await deps.rehire(agent.id, { repoPath: repo.path, archiveKey: made[0]!.archiveKey }).catch(failed);
-      throw new Error(`${why}; ${restoredText(rehired, agent.id, "where it was", `ib rehire ${agent.id} there restores it`)}`);
+    if (!archive) throw new Error(`${why}; ${await resumeHere()}`);
+    // Its archive was published before the retirement failed. A folder left
+    // behind stops a rehire (and the worktree in it may be gone).
+    const folder = runtimeNames.agentDir(repo.path, agent.id);
+    if (await lstat(join(folder, "meta.json")).then(() => true, () => false)) {
+      throw new Error(`${why}; ${agent.id} is stopped where it was: its work is in archive ${archive.archiveKey} there, ` +
+        `but its folder ${folder} is still there, and ib rehire ${agent.id} restores it only once that folder is gone`);
     }
-    throw new Error(`${why}; ${await resumeHere()}`);
+    const rehired = await deps.rehire(agent.id, { repoPath: repo.path, archiveKey: archive.archiveKey }).catch(failed);
+    throw new Error(`${why}; ${restoredText(rehired, agent.id, "where it was", `ib rehire ${agent.id} there restores it`)}`);
   }
-  if (made.length !== 1) throw new Error(`Retired ${agent.id}, but could not find its archive: ib rehire ${agent.id} there restores it`);
-  const archive = made[0]!;
+  if (!archive) throw new Error(`Retired ${agent.id}, but could not find its archive: ib rehire ${agent.id} there restores it`);
   const manifest = archive.manifest!;
   const restore = () => deps.rehire(agent.id, { repoPath: repo.path, archiveKey: archive.archiveKey }).catch(failed);
   let dir: string | undefined;
@@ -480,7 +508,7 @@ export async function receiveMoveImport(header: MoveImportHeader, body: FileBody
   return receiveBundleFile(scratch, header.size, header.sha256, body, options, async file => {
     await received?.();
     return importMovedAgent(file, header, deps, {
-      signal: options.signal, setTimer: options.setTimer, onPhase: phaseDone, onBeat: beat,
+      signal: options.signal, setTimer: options.setTimer, onPhase: phaseDone, onBeat: beat, scratchDir: scratch.dir,
       allowed: async () => { if (!await stillPaired()) throw new Error("Machine is no longer paired"); },
     });
   });
@@ -506,9 +534,7 @@ async function rewriteRecord(dir: string, name: string, value: unknown): Promise
   await writeFile(join(dir, name), JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o644 });
 }
 
-/** A type name that loads a type file here: not a layer (`_all`), not a coordinator. */
-const isMovableTypeName = (value: unknown): value is string =>
-  typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(value) && !isCoordinatorType(value);
+
 
 /**
  * Place the moved agent's archive (pack `packFile`) in registered repo
@@ -523,13 +549,19 @@ export async function importMovedAgent(packFile: string, request: MoveImportRequ
     onPhase?: () => unknown;
     /** Called every {@link MOVE_HEARTBEAT_MS} until the import is done. */
     onBeat?: () => unknown;
+    /**
+     * The scratch folder the pack was received into, which the import works
+     * in and its caller removes: a new one would sweep old scratch folders,
+     * and a pack that took long to arrive can look old.
+     */
+    scratchDir?: string;
   } = {}): Promise<ImportedAgent> {
   const stopBeat = heartbeat(options.setTimer, options.onBeat);
   try { return await importAgent(packFile, request, deps, options); } finally { stopBeat(); }
 }
 
 async function importAgent(packFile: string, request: MoveImportRequest, deps: MoveAgentDeps,
-  options: { signal?: AbortSignal; setTimer?: Timer; allowed?: () => Promise<void>; onPhase?: () => unknown }): Promise<ImportedAgent> {
+  options: { signal?: AbortSignal; setTimer?: Timer; allowed?: () => Promise<void>; onPhase?: () => unknown; scratchDir?: string }): Promise<ImportedAgent> {
   const { signal } = options;
   const allowed = options.allowed ?? (async () => {});
   const repo = await registeredRepo(deps, request.repo, signal);
@@ -538,7 +570,8 @@ async function importAgent(packFile: string, request: MoveImportRequest, deps: M
   const archiveKey = newArchiveKey(request.id);
   const dest = join(archiveRoot, archiveKey);
   if (await lstat(dest).then(() => true, () => false)) throw new Error(`An archive ${archiveKey} is already here; try again`);
-  const scratch = await bundleScratch(repo.path);
+  const ownScratch = options.scratchDir === undefined;
+  const scratch = options.scratchDir ?? await bundleScratch(repo.path);
   const placed: { transcript?: PlacedTranscript; ref?: string; archive?: string } = {};
   const undo = async () => {
     if (placed.archive) await rm(placed.archive, { recursive: true, force: true }).catch(() => {});
@@ -552,8 +585,9 @@ async function importAgent(packFile: string, request: MoveImportRequest, deps: M
   const worktree = join(runtimeNames.agentDir(repo.path, request.id), "repo");
   const machine = await deps.machineName();
   try {
-    const unpacked = join(scratch, "archive");
-    const bundleFile = join(scratch, "bundle");
+    // Beside the pack in its scratch folder, where `bundle` is the pack itself.
+    const unpacked = join(scratch, "import");
+    const bundleFile = join(scratch, "import.bundle");
     header = await unpackArchive(packFile, unpacked, bundleFile);
     if (header.agentId !== request.id || header.archiveKey !== request.archiveKey) throw new Error("The pack is not the archive asked for");
     const parsed = parseRetirementManifest(await readRecord(unpacked, "retirement.json").then(text => text === null ? null : JSON.parse(text), () => null), request.id);
@@ -563,6 +597,10 @@ async function importAgent(packFile: string, request: MoveImportRequest, deps: M
     // files where it expects them, and nothing reached through a link.
     const packed = new Set(header.files.map(file => file.path));
     const linked = new Set(header.symlinks.map(link => link.path));
+    // A retirement keeps symlinks only among the untracked files: one anywhere
+    // else would be a folder rehire looks into (`.claude`, say).
+    const strayLink = header.symlinks.find(link => !link.path.startsWith("untracked/"));
+    if (strayLink) throw new Error(`Malformed move pack: ${strayLink.path}`);
     if (!manifest.worktree || !packed.has("worktree.patch")) throw new Error(`Only agents with their own worktree can move; the archive of ${request.id} has none`);
     for (const path of manifest.untrackedFiles) {
       if (!packed.has(`untracked/${path}`) && !linked.has(`untracked/${path}`)) throw new Error(`Malformed move pack: untracked/${path}`);
@@ -636,7 +674,8 @@ async function importAgent(packFile: string, request: MoveImportRequest, deps: M
     await undo();
     throw err;
   } finally {
-    void removeScratch(scratch);
+    if (ownScratch) void removeScratch(scratch);
+    else for (const name of ["import", "import.bundle"]) void rm(join(scratch, name), { recursive: true, force: true }).catch(() => {});
   }
 
   // The agent exists here now: nothing after this may undo the move.
@@ -713,6 +752,40 @@ async function continues(shorter: string, longer: string): Promise<boolean> {
   }
 }
 
+/** What rehiring a moved-away agent from its archive left: running, there but stopped, already active, or still retired. */
+export interface RestoreOutcome { state: "resumed" | "stopped" | "active" | "retired"; detail: string }
+
+/** The request to rehire an agent from exactly the archive its move made (a pull that did not land). */
+export interface MoveRestoreRequest { repo: string; id: string; archiveKey: string }
+
+export function parseMoveRestoreRequest(raw: Record<string, unknown>): MoveRestoreRequest {
+  const { repo, id, archiveKey } = raw;
+  if (!isRepoName(repo)) throw new Error("Invalid repo registry name");
+  if (!isAgentId(id)) throw new Error("Invalid agent id");
+  if (!isArchiveKey(archiveKey, id)) throw new Error("Invalid archive key");
+  return { repo, id, archiveKey };
+}
+
+/** Rehire agent `id` of registered repo `repo` from exactly archive `archiveKey`. */
+export async function restoreMoved(request: MoveRestoreRequest, deps: MoveAgentDeps): Promise<RestoreOutcome> {
+  const repo = await registeredRepo(deps, request.repo);
+  const result = await deps.rehire(request.id, { repoPath: repo.path, archiveKey: request.archiveKey }).catch(failed);
+  if (result.ok) return { state: "resumed", detail: result.stdout };
+  if (isReconstructed(result, request.id)) return { state: "stopped", detail: stoppedReason(result, request.id) };
+  const why = result.stderr || result.stdout;
+  return { state: why.includes("is already active") ? "active" : "retired", detail: why };
+}
+
+/** What a restore's outcome means, said of the agent on `machine`. */
+export function restoreOutcomeText(outcome: RestoreOutcome, id: string, machine: string): string {
+  switch (outcome.state) {
+    case "resumed": return `${id} was rehired on ${machine}`;
+    case "stopped": return `${id} was rehired on ${machine} but is stopped: ${outcome.detail}`;
+    case "active": return `${id} is active on ${machine} again`;
+    case "retired": return `${id} is retired on ${machine} (${outcome.detail}): ib rehire ${machine}/${id} restores it`;
+  }
+}
+
 /** Delete `refs/itsybitsy/incoming/<id>` when the head it keeps is `head` or in its history. Best effort. */
 async function dropIncomingRef(deps: Pick<MoveAgentDeps, "run">, repoPath: string, id: string, head: string): Promise<void> {
   const ref = incomingCommitsRef(id);
@@ -735,10 +808,18 @@ export async function localMoveAgentDeps(): Promise<MoveAgentDeps> {
     resolveAgent: check.resolveAgent,
     run: check.run,
     checkSource: (agent, signal) => checkMoveSource(agent, check, signal),
+    isRunning: async agent => (await check.run(["tmux", "has-session", "-t", tmuxSessionTarget(agent.meta.tmux_session)])).exitCode === 0,
+    capturePane: async agent => {
+      await lifecycle.captureTmuxOutputToFile(agent.meta.tmux_session, join(runtimeNames.agentDir(agent.repoPath, agent.id), "output.log"));
+    },
     pause: agent => ib.pauseAgent(agent),
     resume: agent => ib.resumeAgent(agent),
     findTranscript: check.findTranscript,
-    retire: agent => ib.retireAgent(agent),
+    retire: async agent => {
+      let archiveKey: string | null = null;
+      const result = await ib.retireAgent(agent, { onArchiveKey: key => { archiveKey = key; } });
+      return { result, archiveKey };
+    },
     rehire: (id, opts) => ib.rehireAgent(id, opts),
     findArchives: lifecycle.findRetiredAgentArchives,
     machineName: readMachineName,

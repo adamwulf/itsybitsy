@@ -14340,6 +14340,26 @@ describe("Unified peer repos in the Agents tree", () => {
     } finally { stagingRoot.mockRestore(); processStartEpochSecondsCtx.reset(); resetUserHome(); await rm(home, { recursive: true, force: true }); }
   });
 
+  test("quitting waits for a move of an agent under way before the peer step's 2 s bound starts", async () => {
+    const { dashboard } = setup();
+    const moving = Promise.withResolvers<void>();
+    const steps: string[] = [];
+    const bounds: number[] = [];
+    const said: string[] = [];
+    let returned = false;
+    const quitting = dashboard.shutdownPeerTransfers({
+      drainMoves: async say => { steps.push("drain"); say?.("Waiting up to 120 s for a move of an agent to finish…"); await moving.promise; },
+      shutdown: async () => { steps.push("shutdown"); },
+    }, ms => { bounds.push(ms); return () => {}; }, line => said.push(line)).then(() => { returned = true; });
+    await Bun.sleep(10);
+    // The move holds the quit: no shutdown, and no bound armed, until it ends.
+    expect({ steps, bounds, returned }).toEqual({ steps: ["drain"], bounds: [], returned: false });
+    expect(said).toEqual(["Waiting up to 120 s for a move of an agent to finish…"]);
+    moving.resolve();
+    await quitting;
+    expect({ steps, bounds }).toEqual({ steps: ["drain", "shutdown"], bounds: [2000] });
+  });
+
   test("a mixed-case local registry root resolves a relative reference for the peer", async () => {
     const project = await mkdtemp(join(tmpdir(), "ib-project-case-"));
     try {

@@ -522,7 +522,11 @@ async function emitCoalescedLeaveNotice(
  *    remove worktree, delete branch, archive, remove dir
  * 5. scanAndKillOrphans()
  */
-export async function retireAgent(agent: Agent): Promise<IbCommandResult> {
+export async function retireAgent(
+  agent: Agent,
+  /** `onArchiveKey` hears the key of the archive this retirement makes, once it is chosen (a move restores from exactly it). */
+  opts: { onArchiveKey?: (archiveKey: string) => void } = {},
+): Promise<IbCommandResult> {
   const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
   const tmuxSession = agent.meta.tmux_session;
 
@@ -571,6 +575,7 @@ export async function retireAgent(agent: Agent): Promise<IbCommandResult> {
         stderr: `Could not prepare retirement: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
+    opts.onArchiveKey?.(preparedRetirement.archiveKey);
   }
 
   // Remove questions

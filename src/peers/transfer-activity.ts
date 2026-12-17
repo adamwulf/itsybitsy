@@ -19,7 +19,8 @@
  * - {@link TransferActivity.recentProgress} is true while a transfer with the
  *   peer runs and has moved bytes within {@link TRANSFER_PROGRESS_WINDOW_MS},
  *   and for that long after the watch-log responder's write ends ok, since
- *   its last bytes can still be in flight ({@link TransferStart.endsAtLastWrite}).
+ *   its last bytes can still be in flight ({@link TransferStart.endsAtLastWrite}),
+ *   or after a {@link TransferActivity.heartbeat} from the peer.
  *   The poller then keeps a link whose agents poll or pane read timed out
  *   (poller.ts). A stalled transfer is still ended by its own idle timeout.
  */
@@ -106,6 +107,18 @@ export class TransferActivity {
     if (now - ended <= TRANSFER_PROGRESS_WINDOW_MS) return true;
     this.lastWriteEnds.delete(peerId);
     return false;
+  }
+
+  /**
+   * A sign of life from a peer before any bytes move (a move's heartbeat while
+   * the paired machine packs the agent): it counts as progress with that peer
+   * for {@link TRANSFER_PROGRESS_WINDOW_MS}, as a transfer's bytes do.
+   */
+  heartbeat(peerId: string): void {
+    const now = this.deps.now();
+    const peer = this.peers.get(peerId);
+    if (peer) peer.lastProgressAt = now;
+    else this.peers.set(peerId, { running: 0, lastProgressAt: now, extended: undefined });
   }
 
   /** Start one transfer and log its start line. The start counts as progress. */

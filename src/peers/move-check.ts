@@ -35,7 +35,7 @@ export const MOVE_CHECK_NOT_RUNNING = "Moving agents needs ib watch running on t
 /** A move check whose ib watch here stopped after taking it (recovery, or a shutdown). */
 export const MOVE_CHECK_INTERRUPTED = "ib watch stopped during the move check";
 /** This machine's ib watch stopped while it moved an agent: check both machines for it. */
-export const MOVE_AGENT_INTERRUPTED = "ib watch stopped while moving the agent; check both machines for it before you rehire it where it is retired";
+export const MOVE_AGENT_INTERRUPTED = "ib watch stopped while moving the agent; check both machines for it (ib list shows both; a stopped agent counts) before you rehire it where it is retired";
 /** This machine's ib watch stopped while it carried commits: the receiving machine may have them already. */
 export const MOVE_COMMITS_INTERRUPTED = "ib watch stopped while carrying commits; the receiving machine may already have them";
 /** Ids, nicknames and type names are file and directory names here: at most 255 characters. */
@@ -172,6 +172,14 @@ export interface MoveCheckDeps {
   sandboxUnavailable(): string | null;
 }
 
+/**
+ * An agent type a move can carry: a type file's name (letters, digits, `.`,
+ * `_`, `-`; not a `_` layer), not a coordinator's. The check on both
+ * machines and the import use this one rule.
+ */
+export const isMovableTypeName = (value: unknown): value is string =>
+  typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value) && !value.includes("..") && !isCoordinatorType(value);
+
 const repoInput = (repo: RepoEntry): RepoReadInput => ({ path: repo.path, name: repoDisplayName(repo), registryName: repo.name });
 
 /** One registered repo by registry name, ignoring case, as remote starts and lifecycle commands match it. */
@@ -233,6 +241,8 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   const agentType = typeof meta.agentType === "string" && meta.agentType ? meta.agentType : null;
   if (agentType === null && !isCoordinatorType(meta.agentType)) {
     problems.push(`${agent.id} has no agent type: a move derives its sandbox policy from its type`);
+  } else if (agentType !== null && !isCoordinatorType(agentType) && !isMovableTypeName(agentType)) {
+    problems.push(`${agent.id}'s agent type ${agentType} is not a type name a move can carry`);
   }
   const agentDir = agent.storageDir ?? join(runtimeNames.agentsDir(agent.repoPath), agent.id);
   const worktree = join(agentDir, "repo");
@@ -266,6 +276,13 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   // A carry sends every object in the commits after the shared one, which a partial clone may never have fetched.
   if (base !== null && await isPartialClone(deps.run, agent.repoPath, signal)) {
     warnings.push(`${agent.repoRegistryName} here is a partial clone: a carry needs every object in the commits it sends (fetch them, then carry)`);
+  }
+  // The bundle carries LFS pointers, not their content: the receiving
+  // machine's checkout fetches that from the LFS server.
+  if (meta.worktree !== false && (await deps.run(["git", "-C", agent.repoPath, "grep", "-q", "-I", "-e", "filter=lfs",
+    `refs/heads/agent/${agent.id}`, "--", ":(glob)**/.gitattributes"], signal)).exitCode === 0) {
+    warnings.push(`${agent.repoRegistryName} uses Git LFS: a move carries LFS files as pointers, so commit them and push their content ` +
+      `first (git lfs push --all <remote> agent/${agent.id})`);
   }
   if (meta.manager) warnings.push(`${agent.id} would no longer be managed by ${meta.manager}`);
   return {
@@ -319,7 +336,9 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
   const repo = matching[0]!;
   // The type gives the agent its sandbox policy here (a move derives it again),
   // and an enabled sandbox needs Seatbelt on this machine.
-  if (facts.agentType !== null) {
+  if (facts.agentType !== null && !isMovableTypeName(facts.agentType)) {
+    problems.push(`Agent type ${facts.agentType} is not a type name a move can carry`);
+  } else if (facts.agentType !== null) {
     let sandboxed = false;
     try { sandboxed = await deps.typeSandbox(facts.agentType); }
     catch { problems.push(`Agent type ${facts.agentType} could not be loaded here, with its inherits chain`); }

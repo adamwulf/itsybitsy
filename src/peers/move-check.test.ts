@@ -124,7 +124,8 @@ describe("checkMoveSource", () => {
     expect((await checkMoveSource(worker, d)).agent?.base).toBe(BASE);
     expect(ran).toEqual([branches("worker-1"), mergeBase("worker-1", "master"),
       `git -C ${REPO.path} rev-list --first-parent --max-count=1025 ${BASE}`,
-      `git -C ${REPO.path} config --type=bool --get-regexp ${PROMISOR_KEYS}`, `git -C ${REPO.path} config --get extensions.partialClone`]);
+      `git -C ${REPO.path} config --type=bool --get-regexp ${PROMISOR_KEYS}`, `git -C ${REPO.path} config --get extensions.partialClone`,
+      `git -C ${REPO.path} grep -q -I -e filter=lfs refs/heads/agent/worker-1 -- :(glob)**/.gitattributes`]);
 
     // A main that shares no history with the agent is not replaced by master,
     // and branches git cannot list are not taken as no main.
@@ -193,6 +194,21 @@ describe("checkMoveSource", () => {
     const untypedFound = await checkMoveSource(untyped, deps({ agents: [untyped], commands: movable("worker-1") }).deps);
     expect(untypedFound.problems).toEqual(["worker-1 has no agent type: a move derives its sandbox policy from its type"]);
     expect(untypedFound.agent?.agentType).toBeNull();
+    // A type name the import would not take is refused here, before anything moves; one with a dot is fine.
+    const odd = agent("worker-1", { agentType: "../x" });
+    expect((await checkMoveSource(odd, deps({ agents: [odd], commands: movable("worker-1") }).deps)).problems)
+      .toEqual(["worker-1's agent type ../x is not a type name a move can carry"]);
+    const dotted = agent("worker-1", { agentType: "qa.v2" });
+    expect((await checkMoveSource(dotted, deps({ agents: [dotted], commands: movable("worker-1") }).deps)).problems).toEqual([]);
+  });
+
+  test("a repo that uses Git LFS is a warning: a move carries its files as pointers", async () => {
+    const worker = agent("worker-1");
+    const lfs = `git -C ${REPO.path} grep -q -I -e filter=lfs refs/heads/agent/worker-1 -- :(glob)**/.gitattributes`;
+    const { deps: d } = deps({ agents: [worker], commands: { ...movable("worker-1"), [lfs]: { stdout: "", exitCode: 0 } } });
+    expect((await checkMoveSource(worker, d)).warnings).toEqual([
+      "app uses Git LFS: a move carries LFS files as pointers, so commit them and push their content first (git lfs push --all <remote> agent/worker-1)",
+    ]);
   });
 
   test("an agent whose metadata could not be read is not described at all", async () => {
@@ -235,6 +251,14 @@ describe("checkMoveTarget", () => {
     expect(ran).toEqual([]);
     const twice = deps({ repos: [REPO, { path: "/other/app", name: "app" } as RepoEntry] });
     expect((await checkMoveTarget(facts, twice.deps)).problems).toEqual(["Repo APP is registered more than once"]);
+  });
+
+  test("a type name the import would not take is a problem, before the type is loaded", async () => {
+    const { deps: d } = deps({});
+    let loaded = 0;
+    d.typeSandbox = async () => { loaded++; return false; };
+    expect((await checkMoveTarget({ ...facts, agentType: "../x" }, d)).problems).toContain("Agent type ../x is not a type name a move can carry");
+    expect(loaded).toBe(0);
   });
 
   test("reports the type, every use of the id, a missing merge base and a taken nickname", async () => {

@@ -174,7 +174,8 @@ describe("runMove", () => {
     cancelled.deps.move = async () => { stopping.abort(); return { ok: false, exitCode: 130, stdout: "", stderr: "outcome unknown — check laptop-b and this machine" }; };
     expect(await runMove(["worker-1", "laptop-b"], cancelled.deps, stopping.signal)).toEqual({
       ok: false, exitCode: 130, stdout: "",
-      stderr: "Move cancelled: check laptop-b first (its ib watch log says whether worker-1 moved there); if it did not, ib rehire worker-1 on laptop-a restores it",
+      stderr: "Move cancelled: worker-1 may be on laptop-b (or still landing there), or on laptop-a, running or retired. Check both machines " +
+        "(ib list shows both; a stopped agent counts), and let the move finish, before you rehire it on laptop-a",
     });
   });
 

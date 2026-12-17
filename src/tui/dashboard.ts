@@ -2290,15 +2290,20 @@ export class DashboardComponent implements Component {
   }
 
   /**
-   * The quit path's peer step: `stopRemoteSends()` and the service's shutdown,
-   * waited for up to {@link PEER_QUIT_BOUND_MS}, after which `quitDashboard`
+   * The quit path's peer step. First a move of an agent under way finishes or
+   * undoes itself, with the link up (`drainMoves`, up to 120 s; `say` tells
+   * the terminal it waits): cut off half way, a move can leave its agent
+   * retired on both machines. Then `stopRemoteSends()` and the service's
+   * shutdown, waited for up to {@link PEER_QUIT_BOUND_MS}, after which `quitDashboard`
    * exits. A send or fan-out still delivering or cleaning up then is cut off:
    * the remote staging it leaves (owned by this process) is removed by the
    * next startup's transfer recovery (`sweepOutgoingDirectories`), and a
    * fan-out's unaccepted local copy under /tmp is left to OS cleanup, as a
    * published snapshot is (SPEC §4.1.2). `setTimer` is a test seam.
    */
-  async shutdownPeerTransfers(service: Pick<PeerService, "shutdown">, setTimer = quitBoundTimer) {
+  async shutdownPeerTransfers(service: Pick<PeerService, "shutdown"> & Partial<Pick<PeerService, "drainMoves">>, setTimer = quitBoundTimer,
+    say?: (line: string) => void) {
+    await service.drainMoves?.(say).catch(() => {});
     let clear: (() => void) | undefined;
     try {
       await Promise.race([
@@ -5513,7 +5518,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     // close() can take about a second, and a stuck one must not hold up the
     // exit. What a send or fan-out cut off at the bound leaves behind is
     // described at shutdownPeerTransfers.
-    const stopPeers = dashboard.shutdownPeerTransfers(peerService);
+    const stopPeers = dashboard.shutdownPeerTransfers(peerService, undefined, line => terminalOutput.writeControl(`${line}\n`));
     // Flush layout save to disk before exiting, then release coordinator
     Promise.all([
       finishBounce,

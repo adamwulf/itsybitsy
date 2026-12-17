@@ -4126,7 +4126,7 @@ describe("PeerService moving agents", () => {
         const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
         return { stdout, stderr, exitCode };
       },
-      checkSource: unused, pause: unused, resume: unused, findTranscript: unused, retire: unused,
+      checkSource: unused, isRunning: unused, capturePane: unused, pause: unused, resume: unused, findTranscript: unused, retire: unused,
       rehire: async id => ({ ok: true, exitCode: 0, stdout: `Rehired agent: ${id}`, stderr: "" }),
       findArchives: findRetiredAgentArchives,
       machineName: async () => "laptop",
@@ -4194,7 +4194,7 @@ describe("PeerService moving agents", () => {
     } finally { await service.shutdown(); }
   });
 
-  test("a pull whose import fails asks the paired machine to rehire the agent from what it just retired", async () => {
+  test("a pull whose import fails asks the paired machine to rehire the agent from exactly the archive it just made", async () => {
     const pack = await packed();
     const deps = moveDeps(pack.repo, { rehire: async () => ({ ok: false, exitCode: 1, stdout: "", stderr: "tmux is gone" }) });
     const { service, far, sendPack } = await connected(deps);
@@ -4202,15 +4202,39 @@ describe("PeerService moving agents", () => {
       const moving = service.moveAgent(ID_REMOTE, { direction: "pull", repo: "app", id: "worker-1", shared: pack.head }).catch((err: Error) => err);
       await sendPack(pack);
       const restore = await far.acceptBi();
-      expect(JSON.parse(new TextDecoder().decode(await restore.readToEnd(4096)))).toMatchObject({ op: "lifecycle", action: "rehire", id: "worker-1", repo: "app" });
-      await restore.writeAll(new TextEncoder().encode(JSON.stringify({ ok: true, output: "Rehired agent: worker-1" })));
+      expect(JSON.parse(new TextDecoder().decode(await restore.readToEnd(4096)))).toEqual({ op: "move-restore", repo: "app", id: "worker-1", archiveKey: KEY });
+      // A space while it works, then its outcome: reconstructed, but stopped.
+      await restore.writeAll(new TextEncoder().encode(" " + JSON.stringify({ op: "move-restore", ok: true, state: "stopped", detail: "Resume failed: tmux (ib resume worker-1 starts it)" })));
       await restore.finish();
       const failed = await moving;
       expect(failed).toBeInstanceOf(Error);
-      expect((failed as Error).message).toBe("Could not rehire worker-1 here: tmux is gone; worker-1 was rehired on laptop-c");
+      expect((failed as Error).message)
+        .toBe("Could not rehire worker-1 here: tmux is gone; worker-1 was rehired on laptop-c but is stopped: Resume failed: tmux (ib resume worker-1 starts it)");
       // Nothing of it stays here.
       expect(await readdir(join(pack.repo, ".itsybitsy", "archive")).catch(() => [])).toEqual([]);
     } finally { await service.shutdown(); }
+  });
+
+  test("a pull that fails before the pack's frame asks for nothing: the paired machine rehires its agent itself", async () => {
+    const pack = await packed();
+    const { service, far } = await connected(moveDeps(pack.repo, {}));
+    try {
+      const moving = service.moveAgent(ID_REMOTE, { direction: "pull", repo: "app", id: "worker-1", shared: pack.head }).catch((err: Error) => err);
+      const stream = await far.acceptBi();
+      await stream.readToEnd(4096);
+      far.close(PEER_CLOSE.done, "gone");
+      const failed = await moving;
+      expect((failed as Error).message).toEndWith("; laptop-c rehires worker-1 there itself if it could not send it: check ib list");
+    } finally { await service.shutdown(); }
+  });
+
+  test("once quitting starts, no move starts, in or out", async () => {
+    const pack = await packed();
+    const { service } = await connected(moveDeps(pack.repo, {}));
+    await service.drainMoves();
+    await expect(service.moveAgent(ID_REMOTE, { direction: "pull", repo: "app", id: "worker-1", shared: pack.head }))
+      .rejects.toThrow("ib watch is quitting; the move did not start");
+    await service.shutdown();
   });
 
   test("quitting ib watch waits for a move under way to finish", async () => {

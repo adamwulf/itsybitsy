@@ -120,9 +120,12 @@ export async function createAgentBundle(run: RunCommand, repoPath: string, id: s
   }, BUNDLE_SIZE_POLL_MS);
   let made: Awaited<ReturnType<RunCommand>>;
   try {
-    // No deltas (`pack.window=0`): a delta's base can be an older blob that
-    // a partial (blobless) clone on the receiving machine never downloaded.
-    made = await run(["git", "-c", "pack.window=0", "-C", repoPath, "bundle", "create", "-q", file, ref, `^${shared}`],
+    // No deltas: a delta's base can be an older blob that a partial
+    // (blobless) clone on the receiving machine never downloaded. No new
+    // ones (`pack.window=0`), and none reused from this repo's packs, which
+    // bitmaps would otherwise copy as they are.
+    made = await run(["git", "-c", "pack.window=0", "-c", "pack.useBitmaps=false", "-c", "pack.allowPackReuse=false",
+      "-C", repoPath, "bundle", "create", "-q", file, ref, `^${shared}`],
       signal ? AbortSignal.any([signal, tooLarge.signal]) : tooLarge.signal);
   } finally { clearInterval(measure); }
   if (tooLarge.signal.aborted) throw tooLarge.signal.reason;
@@ -207,8 +210,10 @@ export async function storeAgentBundle(run: RunCommand, repoPath: string, id: st
 
 /**
  * Point {@link incomingCommitsRef} at `head`, replacing an earlier one: the
- * carry's one write. No reference-transaction hook runs (a carry writes this
- * one ref and nothing else). Not stopped once begun (it takes milliseconds):
+ * carry's one write. No hook from the hooks directory runs
+ * (`core.hooksPath=/dev/null`); a hook defined in the repo's config (Git
+ * 2.54's `hook.<name>.*`) still does, as for any ref update there: it is the
+ * receiving user's own configuration, and can refuse the update. Not stopped once begun (it takes milliseconds):
  * a kill mid-update would leave the ref's lock file behind and refuse the
  * next carry. The caller runs it outside any phase deadline, so a carry
  * never reports a failure while it may still land.

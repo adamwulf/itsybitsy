@@ -54,9 +54,11 @@ export const MOVE_CHECK_GIT_ENV = {
   GIT_CONFIG_KEY_0: "core.fsmonitor",
   GIT_CONFIG_VALUE_0: "false",
   // No transport at all: some git versions fetch missing objects (index-pack
-  // prefetching delta bases) by a path GIT_NO_LAZY_FETCH does not cover.
+  // prefetching delta bases) by a path GIT_NO_LAZY_FETCH does not cover. An
+  // empty allowlist also overrides any `protocol.<name>.allow` setting.
   GIT_CONFIG_KEY_1: "protocol.allow",
   GIT_CONFIG_VALUE_1: "never",
+  GIT_ALLOW_PROTOCOL: "",
 } as const;
 
 /**

@@ -5,6 +5,7 @@ import { join } from "path";
 import {
   createAgentBundle, importAgentBundle, incomingCommitsRef, newestSharedCommit, sampleBaseHistory, type RunCommand,
 } from "./move-commits";
+import { moveGitEnv } from "./move-check";
 
 const run: RunCommand = async cmd => {
   const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } });
@@ -182,17 +183,18 @@ describe("the commits a move carries", () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
-  test("a blobless clone takes a bundle of a file whose older version it never downloaded", async () => {
+  test("a blobless clone takes a bundle of a file whose older version it never downloaded, from a repacked source", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-")));
     try {
       const { repo } = await repoWithCommits(dir, 1);
       const commit = (cwd: string, message: string) =>
         git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", message);
       const text = (seed: string) => Array.from({ length: 400 }, (_, n) => `${seed} line ${n}: ${"x".repeat(n % 50)}`).join("\n");
-      // Version 1, then an unrelated version 2 on main; the agent brings back version 1 with one line changed.
+      // Version 1, then an unrelated version 2 on main; the agent brings back a shorter version 1.
       await Bun.write(join(repo, "file.txt"), text("first"));
       await git(repo, "add", "file.txt");
       await commit(repo, "v1");
+      const v1 = await git(repo, "rev-parse", "HEAD:file.txt");
       await Bun.write(join(repo, "file.txt"), text("second"));
       await git(repo, "add", "file.txt");
       await commit(repo, "v2");
@@ -202,10 +204,15 @@ describe("the commits a move carries", () => {
       const clone = join(dir, "blobless");
       await git(dir, "clone", "-q", "--no-checkout", "--filter=blob:none", `file://${repo}`, clone);
       await git(repo, "checkout", "-q", "-b", "agent/worker-1");
-      await Bun.write(join(repo, "file.txt"), text("first").replace("first line 7:", "first line 7 (changed):"));
+      await Bun.write(join(repo, "file.txt"), text("first").split("\n").slice(0, 350).join("\n"));
       await git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-a", "-m", "agent");
       const head = await git(repo, "rev-parse", "HEAD");
+      const v3 = await git(repo, "rev-parse", "HEAD:file.txt");
       await git(repo, "checkout", "-q", "main");
+      // Repacked with bitmaps: the agent's version is stored as a delta against version 1, which the clone lacks.
+      await git(repo, "repack", "-q", "-adb");
+      const stored = (await git(repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(deltabase)")).split("\n");
+      expect(stored).toContain(`${v3} ${v1}`);
       const file = join(dir, "worker-1.bundle");
       expect(await createAgentBundle(run, repo, "worker-1", shared, file)).toEqual({ head, empty: false });
       // With no fetching (no transport, no lazy fetch), the bundle alone must do.
@@ -217,6 +224,18 @@ describe("the commits a move carries", () => {
         return { stdout, stderr, exitCode };
       };
       expect(await importAgentBundle(isolated, clone, "worker-1", file)).toBe(head);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("the move's git can use no transport, whatever the repo's own protocol settings allow", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-")));
+    try {
+      const { repo } = await repoWithCommits(dir, 1);
+      const proc = Bun.spawn(["git", "-c", "protocol.file.allow=always", "-C", repo, "ls-remote", `file://${repo}`],
+        { stdout: "pipe", stderr: "pipe", env: moveGitEnv() });
+      const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+      expect(exitCode).not.toBe(0);
+      expect(stderr).toContain("transport 'file' not allowed");
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 

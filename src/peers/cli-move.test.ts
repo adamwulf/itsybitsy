@@ -394,20 +394,32 @@ describe("runMove", () => {
 
   test("Ctrl-C once the carry is handed to ib watch says the commits may have landed", async () => {
     const controller = new AbortController();
-    const { deps } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: BASE }) } });
+    // The check's findings follow a cancelled carry too.
+    const shallowWarning = "app here is a shallow clone: a move can need commits older than its history (deepen it with git fetch --unshallow)";
+    const { deps } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [shallowWarning], shared: BASE }) } });
     deps.carry = async () => {
       controller.abort();
       return { ok: false, exitCode: 130, stdout: "", stderr: "outcome unknown — check refs/itsybitsy/incoming/worker-1 on laptop-b" };
     };
     expect(await runMove(["worker-1", "laptop-b", "--commits"], deps, controller.signal)).toEqual({
       ok: false, exitCode: 130, stdout: "",
-      stderr: "Carry cancelled: laptop-b may already have the commits of worker-1 (check refs/itsybitsy/incoming/worker-1 there)",
+      stderr: [
+        "Carry cancelled: laptop-b may already have the commits of worker-1 (check refs/itsybitsy/incoming/worker-1 there)",
+        `Warning: laptop-b: ${shallowWarning}`].join("\n"),
     });
     // Ctrl-C before ib watch took the request: the carry never started.
     const early = new AbortController();
-    const unsent = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: BASE }) } });
+    const unsent = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [shallowWarning], shared: BASE }) } });
     unsent.deps.carry = async () => { early.abort(); return { ok: false, exitCode: 130, stdout: "", stderr: "cancelled before sending" }; };
-    expect((await runMove(["worker-1", "laptop-b", "--commits"], unsent.deps, early.signal)).stderr).toBe("Carry cancelled before it started");
+    expect((await runMove(["worker-1", "laptop-b", "--commits"], unsent.deps, early.signal)).stderr)
+      .toBe(["Carry cancelled before it started", `Warning: laptop-b: ${shallowWarning}`].join("\n"));
+    // A carry that does not settle within the cancel grace still keeps them.
+    const stuck = new AbortController();
+    const hung = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [shallowWarning], shared: BASE }) } });
+    hung.deps.carry = () => { stuck.abort(); return new Promise(() => {}); };
+    expect((await runMove(["worker-1", "laptop-b", "--commits"], hung.deps, stuck.signal, 10)).stderr).toBe([
+      "Carry cancelled: laptop-b may already have the commits of worker-1 (check refs/itsybitsy/incoming/worker-1 there)",
+      `Warning: laptop-b: ${shallowWarning}`].join("\n"));
     // A failure that came back is the outcome, Ctrl-C or not.
     const refused = new AbortController();
     const busy = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: BASE }) } });

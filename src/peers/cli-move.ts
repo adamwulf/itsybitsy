@@ -186,12 +186,16 @@ export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSi
   }
 }
 
-/** The carry this run handed to ib watch, if any: the agent and the machine that would receive its commits. */
-type CarryState = { started?: { id: string; to: string } };
+/**
+ * The carry this run handed to ib watch, if any: the agent, the machine that
+ * would receive its commits, and the check's findings, which follow any
+ * outcome, a cancelled one included.
+ */
+type CarryState = { started?: { id: string; to: string; notes: string[] } };
 
-const carryCancelled = ({ id, to }: { id: string; to: string }): IbCommandResult => ({
+const carryCancelled = ({ id, to, notes }: { id: string; to: string; notes: string[] }): IbCommandResult => ({
   ok: false, exitCode: 130, stdout: "",
-  stderr: `Carry cancelled: ${to} may already have the commits of ${id} (check ${incomingCommitsRef(id)} there)`,
+  stderr: [`Carry cancelled: ${to} may already have the commits of ${id} (check ${incomingCommitsRef(id)} there)`, ...notes].join("\n"),
 });
 
 /**
@@ -238,7 +242,7 @@ async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, carrying: Ca
   // Only a commit the agent's machine offered: the merge base or its sample.
   if (shared !== facts.base && !facts.history.includes(shared)) return cannot(`${to.name} named a commit the agent's history was not sampled at`);
   const other = (from.peer ? from : to) as Required<Machine>;
-  carrying.started = { id, to: to.name };
+  carrying.started = { id, to: to.name, notes: refused };
   const result = await deps.carry(other.peer, other.name, { direction: from.peer ? "pull" : "push", repo: facts.repo, id, shared }, signal);
   if (!result.ok) {
     // Ctrl-C before the request was taken is a carry that never started;
@@ -246,7 +250,7 @@ async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, carrying: Ca
     // that came back is the outcome.
     if (signal.aborted && result.exitCode === 130) {
       return result.stderr === "cancelled before sending"
-        ? { ok: false, exitCode: 130, stdout: "", stderr: "Carry cancelled before it started" }
+        ? { ok: false, exitCode: 130, stdout: "", stderr: ["Carry cancelled before it started", ...refused].join("\n") }
         : carryCancelled(carrying.started);
     }
     const own = carryWatchFailure(result.stderr);

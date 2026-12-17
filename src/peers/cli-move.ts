@@ -6,7 +6,7 @@ import * as runtimeNames from "../runtime-names";
 import type { ResolvedSendTarget } from "../resolve-target";
 import {
   checkMoveSource, checkMoveTarget, MOVE_CHECK_HOST_DEADLINE_MS, MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, MOVE_COMMITS_INTERRUPTED, parseMoveCheckReply,
-  type MoveAgentFacts, type MoveCheckDeps, type MoveCheckFindings, type MoveCheckReply, type MoveCheckRequest,
+  isMergeBaseCarriedWarning, type MoveAgentFacts, type MoveCheckDeps, type MoveCheckFindings, type MoveCheckReply, type MoveCheckRequest,
 } from "./move-check";
 import { parseCarriedCommits, type MoveCommitsRequest } from "./move-bundle";
 import { incomingCommitsRef } from "./move-commits";
@@ -263,10 +263,18 @@ async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, carrying: Ca
   try { raw = JSON.parse(result.stdout); } catch { raw = null; }
   const carried = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? parseCarriedCommits(raw as Record<string, unknown>, id) : null;
   if (!carried) return fail([`Could not carry the commits of ${id}: malformed result`, ...refused].join("\n"));
+  // The receiving machine lacked the merge base: the carry brought it, so the
+  // check's warning about it no longer applies, and the result says so instead.
+  const broughtBase = carried.ref !== null && facts.base !== null && shared !== facts.base;
   const done = carried.ref === null
     ? `${to.name} already has every commit of ${id} (${carried.head.slice(0, 10)})`
-    : `Carried the commits of ${id} from ${from.name} to ${to.name} (${carried.head.slice(0, 10)}); ${to.name} keeps them as ${carried.ref}`;
-  return { ok: true, exitCode: 0, stdout: done, stderr: refused.join("\n") };
+    : `Carried the commits of ${id} from ${from.name} to ${to.name} (${carried.head.slice(0, 10)}${broughtBase ? `, with its merge base ${facts.base!.slice(0, 10)}` : ""}); ${to.name} keeps them as ${carried.ref}`;
+  const stillTrue = halves.map(({ machine, findings }) => ({
+    machine, findings: { ...findings, warnings: findings.warnings.filter(text => !(broughtBase && isMergeBaseCarriedWarning(text, facts.base!))) },
+  }));
+  const notes = [...problems.length ? ["The move itself would still be refused:", ...problems] : [],
+    ...stillTrue.flatMap(({ machine, findings }) => findings.warnings.map(text => `Warning: ${machine}: ${text}`))];
+  return { ok: true, exitCode: 0, stdout: done, stderr: notes.join("\n") };
 }
 
 /** {@link ownWatchFailure} for a carry, whose stopped or too-old ib watch reads as the carry's. */

@@ -8,6 +8,7 @@ import type { RepoEntry } from "./registry";
 import { autopromptConfigResolverCtx } from "./autoprompt-core";
 import { coordinatorAutopromptSendCtx, coordinatorOutboxDrainCtx } from "./coordinator";
 import { setUserHome, resetUserHome } from "./home";
+import * as runtimeNames from "./runtime-names";
 
 beforeEach(() => {
   autopromptConfigResolverCtx.set(async () => null);
@@ -78,7 +79,7 @@ mock.module("fs", () => ({
 
 // Import after mocking the fs module. agentsCtx is the watcher's injection seam
 // for the ./agents functions — fakes are wired in via agentsCtx.set() below.
-const { AgentWatcher, agentsCtx, mapInChunks } = await import("./watcher");
+const { AgentWatcher, agentsCtx, mapInChunks, repoSyncReaderCtx } = await import("./watcher");
 // Import coordinatorSpawnCtx to inject noop (prevents real tmux calls in getCoordinatorInfo)
 const { coordinatorSpawnCtx } = await import("./coordinator");
 // Import tmux-poller spawnCtx for tests that exercise captureTmuxOutput / display-message
@@ -125,6 +126,9 @@ describe("AgentWatcher", () => {
       flattenAgentTree: mockFlattenAgentTree,
       readPendingQuestions: mockReadPendingQuestions,
     });
+    // No repo is pushing or pulling. A real sync-marker read is file I/O that
+    // the fake-timer tests' microtask flushes do not wait for.
+    repoSyncReaderCtx.set(async () => null);
     // Prevent real tmux calls from coordinatorSpawnCtx (exit code 1 → "stopped")
     coordinatorSpawnCtx.set(() => ({
       stdout: new Response("").body!,
@@ -146,6 +150,7 @@ describe("AgentWatcher", () => {
 
   afterEach(async () => {
     agentsCtx.reset();
+    repoSyncReaderCtx.reset();
     coordinatorSpawnCtx.reset();
     tmuxPollerSpawnCtx.reset();
     resetUserHome();
@@ -775,6 +780,32 @@ describe("AgentWatcher", () => {
       await watcher.start();
       expect(watcher.lastQuestions).toEqual([question]);
       expect(updates.at(-1)).toBe(watcher.lastQuestions);
+      watcher.stop();
+    });
+
+    // SPEC.md §3.7: each refresh reads the repos' push/pull markers, before onUpdate.
+    test("repoSync holds each repo's running push or pull at onUpdate, and drops it once the marker is gone", async () => {
+      mockReadAllAgents.mockResolvedValue(readResult({ agents: [] }));
+      mockDetectAgentStates.mockImplementation(async () => {});
+      mockBuildAgentTree.mockImplementation((agents) => agents);
+      mockFlattenAgentTree.mockImplementation(() => []);
+      mockReadPendingQuestions.mockResolvedValue([]);
+      repoSyncReaderCtx.reset(); // the real marker reader
+      const syncDir = runtimeNames.repoSyncDir(tempDir);
+      await mkdir(syncDir, { recursive: true });
+      const marker = join(syncDir, `push-${process.pid}-0-1`);
+      await writeFile(marker, "");
+      const seen: Map<string, unknown>[] = [];
+      const watcher: InstanceType<typeof AgentWatcher> = new AgentWatcher([{ path: tempDir, name: "test" }], {
+        onUpdate: () => { seen.push(watcher.repoSync); },
+      });
+
+      await watcher.start();
+      expect(seen.at(-1)).toEqual(new Map([[tempDir, { push: true, pull: false }]]));
+
+      await rm(marker);
+      await watcher.refresh();
+      expect(watcher.repoSync).toEqual(new Map());
       watcher.stop();
     });
 

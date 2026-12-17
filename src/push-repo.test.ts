@@ -1,5 +1,10 @@
 import { test, expect, describe, afterEach } from "bun:test";
+import { readdirSync } from "fs";
+import { mkdir, mkdtemp, rm } from "fs/promises";
+import { tmpdir } from "os";
+import { join } from "path";
 import { pushRepo, setPushSpawnRunner, resetPushSpawnRunner } from "./ib-commands";
+import * as runtimeNames from "./runtime-names";
 import { makeSpawnResult } from "./test-utils";
 import type { SpawnResult } from "./types";
 
@@ -82,5 +87,30 @@ describe("pushRepo", () => {
     expect(result.ok).toBe(false);
     expect(result.stdout).toBe(`✗ origin: ${failure}`);
     expect(calls.filter(cmd => cmd[3] === "push")).toHaveLength(1);
+  });
+
+  // SPEC.md §3.7: ib watch shows ↑ on the repo while `ib push` runs.
+  test("holds a push marker in the repo while each git push runs, and removes it after", async () => {
+    const repo = await mkdtemp(join(tmpdir(), "ib-push-sync-"));
+    try {
+      await mkdir(runtimeNames.runtimeDir(repo));
+      const syncDir = runtimeNames.repoSyncDir(repo);
+      const atPush: string[][] = [];
+      setPushSpawnRunner((cmd: string[]): SpawnResult => {
+        if (cmd.includes("show-ref")) return makeSpawnResult(0);
+        if (cmd.includes("remote")) return makeSpawnResult(0, "origin\t/remotes/origin.git (fetch)\norigin\t/remotes/origin.git (push)");
+        if (cmd[3] === "push") atPush.push(readdirSync(syncDir));
+        return makeSpawnResult(0);
+      });
+
+      expect((await pushRepo(repo)).ok).toBe(true);
+
+      expect(atPush).toHaveLength(1);
+      expect(atPush[0]).toHaveLength(1);
+      expect(atPush[0]![0]).toMatch(new RegExp(`^push-${process.pid}-`));
+      expect(readdirSync(syncDir)).toEqual([]);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
   });
 });

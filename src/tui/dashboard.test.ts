@@ -1233,7 +1233,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     ));
 
     dashboard.setRepos([repo]);
-    dashboard.setWatcher({ lastAgents: [agent], refresh: () => {}, setGroupByParent: () => {}, healthReports: new Map() } as any);
+    dashboard.setWatcher({ lastAgents: [agent], refresh: () => {}, setGroupByParent: () => {}, healthReports: new Map(), repoSync: new Map() } as any);
     dashboard.onUpdate([agent], [
       makeFlatRepoHeader(repo.name, repo.path, false, false, false),
       makeFlatAgent(agent),
@@ -1292,7 +1292,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     const repos = [first, linkedSecond];
     await Bun.write(join(configTempDir, ".itsybitsy", "repos.json"), JSON.stringify({ repos }));
     dashboard.setRepos(repos);
-    dashboard.setWatcher({ lastAgents: agents, refresh: () => {}, setGroupByParent: () => {}, healthReports: new Map() } as any);
+    dashboard.setWatcher({ lastAgents: agents, refresh: () => {}, setGroupByParent: () => {}, healthReports: new Map(), repoSync: new Map() } as any);
     dashboard.onUpdate(agents, [
       makeFlatRepoHeader(a.agent.repoName, first.path, false, false, false, first.name),
       makeFlatAgent(a.agent),
@@ -3673,6 +3673,7 @@ describe("DashboardComponent right pane and navigation features", () => {
         lastLiveTmuxSessions: new Set<string>(),
         lastTmuxPanePids: new Map(),
         healthReports: new Map(),
+        repoSync: new Map(),
         refresh: () => {},
         updateRepos: () => {},
         recheckHealth: () => {},
@@ -3717,6 +3718,7 @@ describe("DashboardComponent right pane and navigation features", () => {
         lastLiveTmuxSessions: new Set<string>(),
         lastTmuxPanePids: new Map(),
         healthReports: new Map(),
+        repoSync: new Map(),
         refresh: () => {},
         updateRepos: () => {},
         recheckHealth: () => {},
@@ -8955,7 +8957,7 @@ describe("capture edge jumps", () => {
     try {
       dashboard.watcher = {
         lastAgents: [agent, repoCoordinator], lastDetectedAgents: [agent, repoCoordinator],
-        lastLiveTmuxSessions: new Set(), lastTmuxPanePids: new Map(), healthReports: new Map(),
+        lastLiveTmuxSessions: new Set(), lastTmuxPanePids: new Map(), healthReports: new Map(), repoSync: new Map(),
       } as unknown as DashboardComponent["watcher"];
       dashboard.startPolling();
       const row = target === "system coordinator" ? makeFlatSystemCoordinator()

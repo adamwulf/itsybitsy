@@ -108,6 +108,7 @@ import {
 import { recordResumedTranscript } from "./agent-transcript";
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
+import { withRepoSync } from "./repo-sync";
 import { captureTmuxOutputResult, listTmuxSessions, probeTmuxPane, probeTmuxSession, tmuxRawPasteFlags } from "./tmux-poller";
 import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection } from "./parse-state";
 import { logToWatchLog, logWarning } from "./watch-log";
@@ -4054,7 +4055,8 @@ async function rebaseInProgress(worktreePath: string): Promise<boolean> {
  * nothing to pull; a failed pull is an error. `repoName` (the registry name)
  * goes into that note's `ib pull <repo>` hint. `remotes` are the remotes it
  * pulled from (or, sandboxed, would have), empty for any other target, and
- * are the ones {@link pushAfterMerge} pushes to.
+ * are the ones {@link pushAfterMerge} pushes to. `repoPath` (the registered
+ * repo) holds the pull's sync marker (src/repo-sync.ts) while it fetches.
  */
 async function pullBeforeMerge(
   agentDir: string,
@@ -4062,6 +4064,7 @@ async function pullBeforeMerge(
   targetBranch: string,
   targetCheckedOut: boolean,
   repoName: string,
+  repoPath: string,
 ): Promise<{ ok: true; report: string | null; remotes: string[] } | { ok: false; stderr: string }> {
   if (!targetCheckedOut || (targetBranch !== "main" && targetBranch !== "master")) {
     return { ok: true, report: null, remotes: [] };
@@ -4083,7 +4086,8 @@ async function pullBeforeMerge(
   }
 
   await logAgent(agentDir, `Pulling ${targetBranch} from ${remotes.join(", ")} before merging...`);
-  const pull = await pullBranchFromRemotes(mergeSpawnCtx, targetDir, targetBranch, remotes, false);
+  const pull = await withRepoSync(repoPath, "pull", () =>
+    pullBranchFromRemotes(mergeSpawnCtx, targetDir, targetBranch, remotes, false));
   const report = [pull.stdout, pull.stderr].filter(Boolean).join("\n");
   await logAgent(agentDir, `Pull ${pull.ok ? "completed" : "failed"}:\n${report}`);
   if (!pull.ok) {
@@ -4099,6 +4103,8 @@ interface PendingMergePush {
   remotes: string[];
   sandboxed: boolean;
   log: FileHandle | null;
+  /** The registered repo, which holds the push's sync marker (src/repo-sync.ts). */
+  repoPath: string;
 }
 
 /** Pin the log before releasing the operation. A late push result must not
@@ -4113,7 +4119,7 @@ function openMergePushLog(dir: string): Promise<FileHandle | null> {
 /** Push to the remotes listed by the pre-merge pull, after local lifecycle work
  * and marker release. A failed push reports how to retry on the merge host. */
 async function pushAfterMerge(
-  { targetBranch, remotes, sandboxed, log }: PendingMergePush,
+  { targetBranch, remotes, sandboxed, log, repoPath }: PendingMergePush,
   targetDir: string,
   repoName: string,
   peerMachine: string | undefined,
@@ -4129,9 +4135,9 @@ async function pushAfterMerge(
     await writeLog(`Pushing ${targetBranch} to ${remotes.join(", ")} after merging...`);
     // Fail HTTPS credential prompts in unattended callers. SSH still relies on
     // the same credentials as the pre-merge fetch.
-    const push = await pushBranchToRemotes(mergeSpawnCtx, targetDir, targetBranch, remotes, {
+    const push = await withRepoSync(repoPath, "push", () => pushBranchToRemotes(mergeSpawnCtx, targetDir, targetBranch, remotes, {
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, retryStaleRef: true,
-    }).catch(error => {
+    })).catch(error => {
       const failure = pushFailureEntry("git push", String(error));
       return { stdout: `✗ ${failure}`, failures: [failure] };
     });
@@ -4305,7 +4311,7 @@ export async function mergeAgent(
     // newest main. A failed pull stops the merge before the agent's branch
     // is touched.
     const pull = await timed("merge", "git-pull", () =>
-      pullBeforeMerge(agentDir, targetDir, targetBranch, preflight.targetCheckedOut, agent.repoRegistryName)
+      pullBeforeMerge(agentDir, targetDir, targetBranch, preflight.targetCheckedOut, agent.repoRegistryName, agent.repoPath)
     );
     if (!pull.ok) {
       return { ok: false, exitCode: 1, stdout: "", stderr: pull.stderr };
@@ -4405,7 +4411,7 @@ export async function mergeAgent(
       if (pull.remotes.length > 0 && (await readConfig())["merge.pushAfterMerge"]?.value === true) {
         pendingPush = {
           targetBranch, remotes: pull.remotes, sandboxed: isSandboxedProcess(),
-          log: await openMergePushLog(agentDir),
+          log: await openMergePushLog(agentDir), repoPath: agent.repoPath,
         };
       }
 
@@ -10649,7 +10655,8 @@ async function listRemotes(
 export async function pushRepo(repoPath: string): Promise<IbCommandResult> {
   const target = await mainBranchAndRemotes(pushSpawnCtx, repoPath);
   if (!target.ok) return target.result;
-  const { failures: _failures, ...result } = await pushBranchToRemotes(pushSpawnCtx, repoPath, target.branch, target.remotes);
+  const { failures: _failures, ...result } = await withRepoSync(repoPath, "push", () =>
+    pushBranchToRemotes(pushSpawnCtx, repoPath, target.branch, target.remotes));
   return result;
 }
 
@@ -10750,7 +10757,8 @@ export async function pullRepo(
     fetchTimeoutMs,
     fetchStopGraceMs,
   } : undefined;
-  const run = pullBranchFromRemotes(pullSpawnCtx, repoPath, target.branch, target.remotes, interactive, quiet);
+  const run = withRepoSync(repoPath, "pull", () =>
+    pullBranchFromRemotes(pullSpawnCtx, repoPath, target.branch, target.remotes, interactive, quiet));
   if (!quiet) return run;
   runningPulls.add(run);
   try {

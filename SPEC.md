@@ -608,7 +608,7 @@ The TS `mergeAgent` always uses auto-detection (no `--into` equivalent) since it
    - **User caller (top-level merge)**: `git merge --no-ff <agent-branch> -m "Merge agent <id> work"` — always creates a merge commit
 4. **Automatic push.** When `merge.pushAfterMerge` (§7.2) is on and the merge landed at least one commit on a checked-out `main` or `master`, push the target to each remote listed in step 0. Complete the local merge and closing cleanup (§3.5) or keep operation (§3.6) and release the agent’s `merging` marker before starting the push. Each remote gets the same non-forced `git push <remote> <target>` as `ib push`, with `GIT_TERMINAL_PROMPT=0` so git cannot prompt for HTTPS credentials. If another push updates the same target ref during that push and git reports the expected and actual object IDs differ, retry that remote once using the current branch tip. SSH remotes use the machine’s SSH credentials. A sandboxed caller skips the push and reports how to run `ib push <repo>` outside the sandbox. A merge with the option off, no eligible target, no new commits or no remotes makes no push.
 
-   The dashboard reports the local merge result as soon as the lifecycle work finishes. A push failure raises a separate red notice and leaves the merge in place. The CLI waits for the push report after releasing the agent and prints each remote’s result and a retry hint on failure. The receiving machine uses its own push setting for a paired dashboard merge (§20.4).
+   The dashboard reports the local merge result as soon as the lifecycle work finishes. While the push runs, the repo's header shows `↑` (§3.7). A push failure raises a separate red notice and leaves the merge in place. The CLI waits for the push report after releasing the agent and prints each remote’s result and a retry hint on failure. The receiving machine uses its own push setting for a paired dashboard merge (§20.4).
 
 ### 3.5 Post-Merge Cleanup
 
@@ -651,6 +651,27 @@ After merging, including when there are zero commits to merge:
 **Dashboard**: `ib watch`'s `m` key opens the merge confirmation with an unchecked “Keep agent after merge” checkbox. Focus starts on Cancel. Tab or Right cycles Cancel → Merge → checkbox → Cancel; Shift-Tab or Left reverses that order. Space toggles the focused checkbox, as indicated by its hint. Enter activates Cancel or Merge; it does nothing on the checkbox. Confirming Merge passes the checkbox value to `mergeAgent`'s `keep` option; leaving it unchecked performs the closing merge.
 
 **Not affected**: hooks (`agent-path` already treats `ib merge` as manager-only and skips flags when locating the target id; the Stop hook still counts a `--keep`-merged agent as an unfinished sub-agent, which is correct — it must still be merged or retired) and the watchdog (`merging` is a render label only; the same transient marker is already used by merge-check on live agents).
+
+### 3.7 Repo Push/Pull Indicator (TypeScript only)
+
+While a repo's main branch is being pushed or pulled, `ib watch` shows an arrow after the repo's name on its header in the agent tree: `↑` for a push, `↓` for a pull, `↕` when both run at once (for example the next merge's §3.4 step 0 pull while the previous merge's step 4 push is still running). The arrow sits before any health indicator (§14.5.1): `▾ my-app ↑ ⚠️`. Nothing queues pushes or pulls, so `↕` means both are in flight, not that one waits for the other.
+
+**What shows an arrow.** Every push or pull that reaches a remote, whichever process runs it:
+
+| Operation | Arrow | While |
+|---|---|---|
+| §3.4 step 0, the pull before a merge | `↓` | its fetches and fast-forward or rebase run; the agent row says `merging` at the same time |
+| §3.4 step 4, the push after a merge | `↑` | its `git push` calls run. The agent is already gone from the tree: the push starts after the closing cleanup (§3.5) |
+| `ib push <repo>` | `↑` | its `git push` calls run |
+| `ib pull <repo>`, and `ib watch`'s automatic pulls for peers (§20.4) | `↓` | its fetches and fast-forward or rebase run |
+
+A sandboxed caller's skipped pull or push (§3.4) shows nothing, since it reaches no remote.
+
+**How.** Each of these runs inside `withRepoSync(repoPath, kind, run)` (`src/repo-sync.ts`). It creates an empty marker file `<repo>/.itsybitsy/sync/<kind>-<pid>-<pidEpoch>-<seq>` before the run and removes it when the run settles, success or failure. `repoPath` is the registered repo whose header shows the arrow (`agent.repoPath` for a merge, even when the CLI merges from a subdirectory). `pidEpoch` is the writer's own process start (0 when it cannot be read). The marker is best-effort: when it cannot be written (no `.itsybitsy/` in the repo, a write the sandbox denies), the push or pull still runs, without an arrow. The sync directory is created on demand, but `.itsybitsy/` itself is not. `.itsybitsy/` must already be git-ignored for agents to work, so the markers never make a repo dirty, and the pull's own clean check ignores untracked files anyway.
+
+`ib watch` reads every registered repo's sync directory (one listing per repo, no file reads) on each 2 s watcher refresh, so an arrow appears and clears within one refresh. A push shorter than that may never show. A marker whose writer is gone (killed or crashed mid-push) does not count: its PID must be alive and have started at `pidEpoch`, the same rule as `isPidAliveSince`. The reader deletes such a marker once a fresh process-start read confirms it.
+
+**Not covered.** Remote-repo headers (a paired machine's repos, §20.5) show no arrow; the peer link does not carry sync state. The REPO pane and the info panel do not show the arrow.
 
 ---
 
@@ -798,6 +819,7 @@ After installing the updated `ib`, relaunch `ib watch` with that binary. With th
   .itsybitsy/
     repo-id                          # 8-char hex, unique per repo
     user-questions.json              # Pending agent questions
+    sync/                            # One empty marker per running push/pull of main (§3.7)
     agents/
       <agent-id>/
         meta.json                    # Agent metadata
@@ -2700,7 +2722,7 @@ When a repo has health warnings, the repo header in the agent tree shows a warni
 ▸ clean-repo          ← no warnings (no indicator)
 ```
 
-The indicator shows the highest severity across all warnings for that repo: `🔴` if any errors exist, `⚠️` if only warnings/info, nothing if clean.
+The indicator shows the highest severity across all warnings for that repo: `🔴` if any errors exist, `⚠️` if only warnings/info, nothing if clean. A running push or pull's arrow (§3.7) comes before it: `▾ my-app ↑ 🔴`.
 
 #### 14.5.2 REPO Pane Mode Details
 

@@ -21,7 +21,7 @@ import {
 } from "fs/promises";
 import { tmpdir } from "os";
 import { pathToFileURL } from "url";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, realpathSync, symlinkSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, realpathSync, symlinkSync } from "fs";
 import type { Agent, AgentMeta } from "./agents";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
 import {
@@ -154,6 +154,8 @@ import { setUserHome, resetUserHome, userHome } from "./home";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
 import type { AgentState } from "./parse-state";
 import type { SpawnFn, SpawnResult } from "./types";
+import { readRepoSync, type RepoSyncState } from "./repo-sync";
+import * as runtimeNames from "./runtime-names";
 import { canonicalizeSandboxPath, sandboxProfileTag, SEAL_HELPER_RESULT_PREFIX } from "./sandbox";
 import { sandboxProfilePath } from "./sandbox-log-paths";
 import { repoCodexStartupPrompt } from "./repo-codex-startup";
@@ -7250,6 +7252,42 @@ describe("mergeAgent (native)", () => {
         `Closed agent: agent-abc (merged to main at ${MERGE_HEAD_SHA})\n✓ origin: pulled main\n✓ origin: pushed main\n  ${PUSHED.replace(/\n/g, "\n  ")}`,
       );
       expect(existsSync(agentDir)).toBe(false);
+    });
+
+    // SPEC.md §3.7: the repo row shows ↓ while the pre-merge pull runs (the
+    // agent says merging) and ↑ while the push runs (the agent is gone).
+    test("the repo holds a pull marker during the pre-merge fetch and a push marker during the push, and none after", async () => {
+      await setPushAfterMerge(true);
+      const agentDir = await makePushAgentDir();
+      const atFetch: (RepoSyncState | null)[] = [];
+      const run = makePushMock();
+      const release = Promise.withResolvers<void>();
+      useRunner((cmd, opts) => {
+        const result = run(cmd, opts);
+        if (cmd[0] !== "git") return result;
+        if (cmd[3] === "fetch") {
+          // Both readers run in this process, so a live marker reads as live.
+          const names = readdirSync(runtimeNames.repoSyncDir(tempDir));
+          atFetch.push({ push: names.some((n) => n.startsWith("push-")), pull: names.some((n) => n.startsWith("pull-")) });
+        }
+        if (cmd[3] !== "push") return result;
+        return { ...result, exited: release.promise.then(() => result.exited) };
+      });
+
+      const completion = mergeAgent(makeAgent("agent-abc", tempDir), tempDir);
+      try {
+        await waitFor(() => pushCalls().length === 1, { message: "held push to start" });
+        expect(existsSync(agentDir)).toBe(false);
+        expect(await readRepoSync(tempDir)).toEqual({ push: true, pull: false });
+      } finally {
+        release.resolve();
+        await completion;
+      }
+
+      expect((await completion).ok).toBe(true);
+      expect(atFetch).toEqual([{ push: false, pull: true }]);
+      expect(await readRepoSync(tempDir)).toBeNull();
+      expect(readdirSync(runtimeNames.repoSyncDir(tempDir))).toEqual([]);
     });
 
     test("--keep returns locally and releases its marker while the push is held", async () => {

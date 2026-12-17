@@ -27,6 +27,7 @@ import { readTmuxInfoInventory, spawnCtx as tmuxSpawnCtx, type TmuxInfoInventory
 import { InjectionContext } from "./types";
 import { tmuxSessionTarget } from "./validation";
 import { logToWatchLog } from "./watch-log";
+import { readRepoSync, type RepoSyncState } from "./repo-sync";
 
 /**
  * Map `items` through `fn` with at most `chunkSize` calls in flight at once,
@@ -83,6 +84,14 @@ export const agentsCtx = new InjectionContext<WatcherAgentsApi>({
   readPendingQuestions,
 });
 
+/**
+ * The sync-marker reader refresh() runs once per repo (src/repo-sync.ts).
+ * Injectable like {@link agentsCtx}: a test that drives refresh() with fake
+ * timers stubs it, since a real directory read does not settle inside a
+ * microtask flush.
+ */
+export const repoSyncReaderCtx = new InjectionContext<(repoPath: string) => Promise<RepoSyncState | null>>(readRepoSync);
+
 export interface WatcherEvents {
   onUpdate: (agents: Agent[], flatList: FlatEntry[], questions: PendingQuestion[], orphanedTmuxSessions: string[]) => void;
   onError?: (error: Error) => void;
@@ -123,6 +132,8 @@ export class AgentWatcher {
   globalHealthWarnings: RepoHealthWarning[] = [];
   /** Timestamp of last health check run (for cooldown) */
   private lastHealthCheckAt = 0;
+  /** The pushes and pulls running in each repo (by path) at the last refresh; a repo with none is absent. */
+  repoSync: Map<string, RepoSyncState> = new Map();
 
   /** Public read-only access to the most recently loaded agents list */
   get lastAgents(): Agent[] {
@@ -489,12 +500,18 @@ export class AgentWatcher {
       const flatList = agentsApi.flattenAgentTree(roots, repoInfos, coordinatorInfo, this.groupByParent);
 
       // State detection may have reaped a session. Sample both Info fields
-      // after it finishes, while the pending questions are read.
+      // after it finishes, while the pending questions and the repos' sync
+      // markers (one directory listing per repo) are read. A directory watch
+      // does not fire on macOS (see setupWatchersAsync), so the sync directory
+      // has none: this 2s pass is what shows a push or pull, and clears it.
       const tQuestionsStart = isInitial ? Date.now() : 0;
-      const [questionResults, tmuxInfo] = await Promise.all([
+      const [questionResults, tmuxInfo, syncResults] = await Promise.all([
         Promise.all(this.repos.map((r) => agentsApi.readPendingQuestions(r.path))),
         this.readTmuxInfo(agents, liveTmuxSessions),
+        Promise.all(this.repos.map(async (r) => [r.path, await repoSyncReaderCtx.fn(r.path)] as const)),
       ]);
+      const repoSync = new Map<string, RepoSyncState>();
+      for (const [path, state] of syncResults) if (state) repoSync.set(path, state);
       const questions = questionResults.flat();
       const tQuestionsMs = isInitial ? Date.now() - tQuestionsStart : 0;
 
@@ -513,6 +530,7 @@ export class AgentWatcher {
       this._lastDetectedAgents = agents;
       this.tmuxInfo = tmuxInfo;
       this._lastQuestions = questions;
+      this.repoSync = repoSync;
       this.events.onUpdate(agents, flatList, questions, orphanedTmuxSessions);
     } catch (err) {
       this.events.onError?.(err instanceof Error ? err : new Error(String(err)));

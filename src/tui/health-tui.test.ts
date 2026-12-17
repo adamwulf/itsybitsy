@@ -111,6 +111,49 @@ describe("Agent tree health indicators", () => {
   });
 });
 
+// SPEC.md §3.7: a repo's running pushes and pulls show after its name.
+describe("Agent tree push/pull indicators", () => {
+  function twoRepoTree(): AgentTreeComponent {
+    const tree = new AgentTreeComponent();
+    tree.setFlatList([
+      makeFlatRepoHeader("my-repo", "/test/repo", true),
+      makeFlatAgent(makeAgent({ id: "agent-a", repoName: "my-repo", repoPath: "/test/repo" })),
+      makeFlatRepoHeader("other-repo", "/test/other", false),
+    ]);
+    return tree;
+  }
+
+  test.each([
+    ["a push", { push: true, pull: false }, "↑"],
+    ["a pull", { push: false, pull: true }, "↓"],
+    ["a push and a pull", { push: true, pull: true }, "↕"],
+  ] as const)("%s shows its arrow after the repo name, and only on that repo", (_label, state, arrow) => {
+    const tree = twoRepoTree();
+    tree.repoSync = new Map([["/test/repo", state]]);
+
+    const lines = tree.render(80).map(stripAnsi);
+    expect(lines[0]).toContain(`my-repo ${arrow}`);
+    const other = lines.find((line) => line.includes("other-repo"))!;
+    expect(other).not.toMatch(/[↑↓↕]/);
+  });
+
+  test("no push or pull shows no arrow", () => {
+    const tree = twoRepoTree();
+    const lines = tree.render(80).map(stripAnsi);
+    expect(lines.join("\n")).not.toMatch(/[↑↓↕]/);
+  });
+
+  test("the arrow comes before the health indicator", () => {
+    const tree = twoRepoTree();
+    tree.repoSync = new Map([["/test/repo", { push: true, pull: false }]]);
+    tree.healthReports.set("/test/repo", makeReport("/test/repo", [
+      makeWarning({ repoPath: "/test/repo", severity: "error", message: "Broken config" }),
+    ]));
+
+    expect(stripAnsi(tree.render(80)[0]!)).toContain("my-repo ↑ 🔴");
+  });
+});
+
 describe("Info panel health summary", () => {
   test("shows Health: ✅ OK when no warnings", () => {
     const panel = new InfoPanelComponent();

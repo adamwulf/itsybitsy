@@ -1,6 +1,6 @@
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
-import { existsSync } from "fs";
-import { chmod, mkdtemp, rm } from "fs/promises";
+import { existsSync, readdirSync } from "fs";
+import { chmod, mkdir, mkdtemp, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -10,6 +10,7 @@ import { createCliFixture, runIsolatedCli } from "./test-cli-runner";
 import { makeGitIdentity, type GitIdentity } from "./test-git-identity";
 import { waitFor } from "./test-utils";
 import { isSandboxedProcess } from "./sandbox-detect";
+import * as runtimeNames from "./runtime-names";
 import type { SpawnFn, SpawnResult } from "./types";
 
 const canSignalDescendants = !isSandboxedProcess();
@@ -70,6 +71,28 @@ describe("pullRepo", () => {
     expect(result.stdout).toContain("Fast-forward");
     expect(await git(local, "rev-parse", "main")).toBe(upstream);
     expect(await Bun.file(join(local, "a.txt")).text()).toBe("two\n");
+  });
+
+  // SPEC.md §3.7: ib watch shows ↓ on the repo while a pull runs.
+  test("holds a pull marker in the repo while it fetches, and removes it after", async () => {
+    await commitFile(other, "a.txt", "two\n", "second");
+    await git(other, "push", "-q", "origin", "main");
+    await mkdir(runtimeNames.runtimeDir(local));
+    const syncDir = runtimeNames.repoSyncDir(local);
+    const atFetch: string[][] = [];
+    const spawn = identity.spawn;
+    pullSpawnCtx.set((cmd, opts) => {
+      if (cmd[3] === "fetch") atFetch.push(readdirSync(syncDir));
+      return spawn(cmd, opts);
+    });
+
+    const result = await pullRepo(local, false, { background: true });
+
+    expect(result.ok).toBe(true);
+    expect(atFetch).toHaveLength(1);
+    expect(atFetch[0]).toHaveLength(1);
+    expect(atFetch[0]![0]).toMatch(new RegExp(`^pull-${process.pid}-`));
+    expect(readdirSync(syncDir)).toEqual([]);
   });
 
   test("the Codex system coordinator can pull a registered repo from its own home", async () => {

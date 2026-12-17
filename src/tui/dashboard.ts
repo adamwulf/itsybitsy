@@ -3010,9 +3010,10 @@ export class DashboardComponent implements Component {
       if (this.usageTimer) this.refreshGeminiUsage();
     }
 
-    // Wire health reports to agent tree
+    // Wire health reports and running pushes/pulls to agent tree
     if (this.watcher) {
       this.agentTree.healthReports = this.watcher.healthReports;
+      this.agentTree.repoSync = this.watcher.repoSync;
     }
 
     // The red name: the full ids of the agents with a pending question. A

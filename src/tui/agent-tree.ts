@@ -6,6 +6,7 @@ import type { Component } from "@mariozechner/pi-tui";
 import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import { computeAge, resolveAgentIcon, isRunningState, isVisibleUnderRunningFilter, nonStoppedSubtrees, type Agent, type FlatEntry, type RemoteEntry } from "../agents";
 import type { RepoHealthReport } from "../health-check";
+import { repoSyncArrow, type RepoSyncState } from "../repo-sync";
 import type { Selection } from "./selection";
 import { getStateColors } from "./color-scheme";
 import { RESET, BOLD, DIM, ITALIC, REVERSE, RED, UNDERLINE, YELLOW } from "./colors";
@@ -431,6 +432,8 @@ export class AgentTreeComponent implements Component {
    */
   questionAgentKeys: Set<string> = new Set();
   healthReports: Map<string, RepoHealthReport> = new Map();
+  /** Pushes and pulls running per local repo path: the repo header shows `↑`, `↓` or `↕` after its name (SPEC.md §3.7). */
+  repoSync: ReadonlyMap<string, RepoSyncState> = new Map();
   suppressSelection = false;
   /**
    * Tri-state view filter cycled by the dashboard's V key:
@@ -1523,7 +1526,9 @@ export class AgentTreeComponent implements Component {
           const hasError = report.warnings.some((w) => w.severity === "error");
           healthIndicator = hasError ? " 🔴" : " ⚠️";
         }
-        const truncated = truncateToWidth(`${repoIndent}${BOLD}${triangle} ${item.repoName}${healthIndicator}${RESET}`, width, "");
+        const sync = this.repoSync.get(item.repoPath);
+        const syncIndicator = sync ? ` ${repoSyncArrow(sync)}` : "";
+        const truncated = truncateToWidth(`${repoIndent}${BOLD}${triangle} ${item.repoName}${syncIndicator}${healthIndicator}${RESET}`, width, "");
         lines.push(highlightRow(truncated, selected, width));
       } else {
         const hasQ = this.questionAgentKeys.has(this.agentKey(item.agent));

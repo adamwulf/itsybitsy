@@ -911,8 +911,23 @@ function buildAgentTypeFromFrontmatter(
  * Throws if the file does not exist, if the chain contains a cycle, or if
  * any parent in the chain is missing.
  */
-export async function loadAgentType(name: string, home = userHome()): Promise<AgentType> {
+export async function loadAgentType(name: string, home = userHome(), { strictPermissions = false } = {}): Promise<AgentType> {
   const chain = await resolveChain(name, [], home);
+  if (strictPermissions) {
+    for (const layer of chain) {
+      const permissions = layer.frontmatter.permissions;
+      if (permissions === undefined) continue;
+      if (permissions === null || typeof permissions !== "object" || Array.isArray(permissions)) {
+        throw new Error(`Type '${layer.name}': permissions must be an object with allow and deny lists`);
+      }
+      for (const [key, entries] of Object.entries(permissions)) {
+        if ((key === "allow" || key === "deny") &&
+            (!Array.isArray(entries) || entries.some(entry => typeof entry !== "string"))) {
+          throw new Error(`Type '${layer.name}': permissions.${key} must be a list of strings`);
+        }
+      }
+    }
+  }
   const leaf = chain[chain.length - 1]!;
   // `spawnable` is read from the leaf file only — see PLAN-INHERITS.md
   // §"Why `spawnable` is not inherited".

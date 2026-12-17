@@ -29,8 +29,9 @@ export const PEER_USAGE =
 export async function assertPeerCommandAccess(args: readonly string[]): Promise<void> {
   const { localCliCaller } = await import("./send-caller");
   if (!await localCliCaller.isSystem()) {
-    if (await localCliCaller.peerOperatorDenial() !== null) {
-      throw new Error("Only the user can run ib peer from this caller.");
+    const denial = await localCliCaller.peerOperatorDenial();
+    if (denial !== null) {
+      throw new Error(`Only the user can run ib peer from this caller. ${denial}`);
     }
     return;
   }
@@ -38,7 +39,7 @@ export async function assertPeerCommandAccess(args: readonly string[]): Promise<
     throw new Error("Only the user can run this form of ib peer. The system coordinator may run exactly ib peer list.");
   }
   const { buildSystemCoordinatorSettings } = await import("../coordinator");
-  const { permissions } = await buildSystemCoordinatorSettings({ initialize: false });
+  const { permissions } = await buildSystemCoordinatorSettings({ initialize: false, strictPermissions: true });
   if (deniesLiteralIbCommand(["ib", "peer", ...args], permissions.deny)) {
     throw new Error("Tool denied by system coordinator permissions");
   }
@@ -53,7 +54,7 @@ function printPeers(peers: Peer[]): void {
     console.log("No paired peers.");
     return;
   }
-  const rows = peers.map(peer => ({ ...peer, machine: cleanPeerName(peer) }));
+  const rows = peers.map(peer => ({ ...peer, machine: peer.name.startsWith("@") ? "—" : cleanPeerName(peer) }));
   const nameWidth = Math.max("NAME".length, ...rows.map(peer => Bun.stringWidth(peer.name)));
   const machineWidth = Math.max("MACHINE".length, ...rows.map(peer => peer.machine.length));
   const idWidth = 64;

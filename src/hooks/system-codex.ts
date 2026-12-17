@@ -5,7 +5,7 @@ import { userHome } from "../home";
 import { isValidSessionId } from "../validation";
 import { writeSystemTurnState } from "../system-coordinator-state";
 import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
-import { checkIbCommandAccess, checkPathAccess, checkSystemFileOperand, checkSystemTelegramFilePath, deniesLiteralIbCommand, literalIbWords, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
+import { checkIbCommandAccess, checkPathAccess, checkSystemFileOperand, checkSystemTelegramFilePath, deniesLiteralIbCommand, isReadOnlyPeerShellCommand, literalIbWords, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
 import type { CodexDispatcherEvent } from "./codex-dispatcher";
 import { buildSystemHookPolicy } from "./paths-table";
 import { buildSystemSessionStartContext } from "./session-start";
@@ -31,8 +31,8 @@ async function systemContext(source: unknown, home: string): Promise<string> {
   return await buildSystemSessionStartContext(source, home) + "\n\n" + CHECK_IN;
 }
 
-async function loadSystemPolicy(home: string): Promise<PathCheckContext> {
-  const { permissions } = await buildSystemCoordinatorSettings({ initialize: false });
+async function loadSystemPolicy(home: string, strictPermissions = false): Promise<PathCheckContext> {
+  const { permissions } = await buildSystemCoordinatorSettings({ initialize: false, strictPermissions });
   const { access, toolsIgnoringPaths } = await buildSystemHookPolicy(userHome());
   return {
     agentId: SYSTEM_AGENT_ID,
@@ -227,7 +227,9 @@ async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, o
     if (typeof data.tool_name !== "string" || !toolInput) {
       return deny("Invalid system Codex tool input");
     }
-    const decision = await checkSystemCodexTool(data.tool_name, toolInput, await loadSystemPolicy(home));
+    const strictPermissions = SYSTEM_SHELL_TOOLS.has(data.tool_name) &&
+      typeof toolInput.command === "string" && isReadOnlyPeerShellCommand(toolInput.command);
+    const decision = await checkSystemCodexTool(data.tool_name, toolInput, await loadSystemPolicy(home, strictPermissions));
     if (decision.decision === "deny") return deny(decision.reason);
     return buildCodexAllowOutput(toolInput);
   } catch (error) {

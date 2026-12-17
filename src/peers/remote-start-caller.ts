@@ -73,7 +73,10 @@ async function hasControllingTerminal(): Promise<boolean> {
 type CallerMode = "start" | "remote-send" | "local-send" | "local-peer";
 
 async function classifyCaller(signal: AbortSignal, input: DashboardCaller | undefined, mode: CallerMode): Promise<string | null> {
-  const unverified = "Cannot verify the dashboard caller’s agent metadata for remote starts";
+  const forPeer = mode === "local-peer";
+  const unverified = forPeer
+    ? "Cannot verify operator ancestry for ib peer"
+    : "Cannot verify the dashboard caller’s agent metadata for remote starts";
   try {
     const { stdinTTY, stdoutTTY, stderrTTY, hasControllingTerminal: controllingTTY, env, cwd, resolveCaller, pid, processes: readers = processAncestry } = input ?? {
       stdinTTY: process.stdin.isTTY, stdoutTTY: process.stdout.isTTY, stderrTTY: process.stderr.isTTY,
@@ -81,24 +84,24 @@ async function classifyCaller(signal: AbortSignal, input: DashboardCaller | unde
       cwd: process.cwd(), pid: process.pid, resolveCaller: resolveDashboardCaller,
     };
     const humanSend = mode !== "start";
-    const local = mode === "local-send" || mode === "local-peer";
-    if (mode !== "local-peer") {
+    const local = mode === "local-send" || forPeer;
+    if (!forPeer) {
       const interactive = humanSend ? stdoutTTY === true || stderrTTY === true || await controllingTTY?.() : stdinTTY === true && stdoutTTY === true;
       if (!interactive) return "Remote starts require an interactive terminal";
     }
     if (!local && env.TMUX !== undefined) return mode === "start" ? TMUX_START_DENIAL : TMUX_SEND_DENIAL;
     const ancestors = await readAncestors(pid, readers, signal);
-    if (!ancestors) return "Cannot verify dashboard process ancestry for remote starts";
+    if (!ancestors) return forPeer ? unverified : "Cannot verify dashboard process ancestry for remote starts";
     for (const { names } of ancestors.values()) {
       const agent = names.find(name => ["claude", "codex", "agy"].includes(name.toLowerCase()));
-      if (agent) return `Remote starts are disabled under ${agent}`;
+      if (agent) return forPeer ? `Caller is running under ${agent}.` : `Remote starts are disabled under ${agent}`;
     }
     // Verify shared-repo PID epochs against this same snapshot, without
     // running the ordinary caller resolver's synchronous process probes.
     const caller = await resolveCaller(cwd, new Set(ancestors.keys()), {
       ...(humanSend && { humanSend }),
       ...(local && { localCheckout: true }),
-      ...(mode === "local-peer" && {
+      ...(forPeer && {
         requireCompleteLookup: true,
         includeWorktreePids: true,
         reportSkip: (path: string, reason: unknown) => console.error(`Warning: caller lookup skipped ${path}: ${reason}`),
@@ -110,7 +113,7 @@ async function classifyCaller(signal: AbortSignal, input: DashboardCaller | unde
       },
     });
     if (caller === "no-agent") return null;
-    if (caller === "agent") return "Only a human can start an agent on another machine";
+    if (caller === "agent") return forPeer ? "Caller belongs to a registered agent." : "Only a human can start an agent on another machine";
     return unverified;
   } catch {
     return unverified;
@@ -127,7 +130,9 @@ const startupClock = {
 
 /** One startup decision, including process and filesystem reads, under one deadline. */
 async function terminalCallerDenial(input: DashboardCaller | undefined, clock: typeof startupClock, mode: CallerMode): Promise<string | null> {
-  const timeout = "Remote starts are disabled because checking the dashboard caller timed out";
+  const timeout = mode === "local-peer"
+    ? "Checking operator ancestry for ib peer timed out"
+    : "Remote starts are disabled because checking the dashboard caller timed out";
   const timeoutMs = 2_000;
   const deadline = clock.now() + timeoutMs;
   const controller = new AbortController();

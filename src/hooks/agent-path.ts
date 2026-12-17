@@ -1559,7 +1559,7 @@ export function isReadOnlyPeerCommand(args: readonly (string | undefined)[]): bo
   return args.length === 1 && args[0] === "list";
 }
 
-function isReadOnlyPeerShellCommand(command: string): boolean {
+export function isReadOnlyPeerShellCommand(command: string): boolean {
   const [executable, verb, ...args] = literalIbWords(command);
   return basename(executable ?? "") === "ib" && verb === "peer" && isReadOnlyPeerCommand(args);
 }

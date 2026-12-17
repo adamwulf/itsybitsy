@@ -314,7 +314,7 @@ const SYSTEM_COORDINATOR_DENY = [
  * Per-repo coordinator permissions live in
  * ~/.itsybitsy/agent-types/repo-coordinator.md and are not read here.
  */
-export async function buildSystemCoordinatorSettings({ initialize = true } = {}): Promise<{
+export async function buildSystemCoordinatorSettings({ initialize = true, strictPermissions = false } = {}): Promise<{
   permissions: { allow: string[]; deny: string[] };
 }> {
   const permissions = await buildLayeredPermissions({
@@ -322,6 +322,7 @@ export async function buildSystemCoordinatorSettings({ initialize = true } = {})
     hardcodedDeny: SYSTEM_COORDINATOR_DENY,
     layerNames: ["_all", SYSTEM_COORDINATOR_TYPE],
     initialize,
+    strictPermissions,
   });
   return { permissions };
 }

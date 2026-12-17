@@ -37,8 +37,8 @@ export const REGULAR_AGENT_DEFAULT_DENY = ["EnterPlanMode", "ExitPlanMode"];
 /**
  * Load a single agent-type layer file's permissions block. Missing layers
  * are reported (logWarning: watch.log while ib watch runs, stderr otherwise)
- * and treated as empty during setup. Runtime authorization accepts an
- * absent layer and refuses a configured layer it cannot load.
+ * and treated as empty during setup. Strict permission checks accept an
+ * absent layer and refuse a configured layer they cannot load.
  */
 export async function loadLayerPermissions(layerName: string, strict = false): Promise<PermissionLayer> {
   const empty = { allow: [], deny: [] };
@@ -51,7 +51,7 @@ export async function loadLayerPermissions(layerName: string, strict = false): P
         throw error;
       }
     }
-    const layer = await loadAgentType(layerName);
+    const layer = await loadAgentType(layerName, userHome(), { strictPermissions: strict });
     return {
       allow: layer.permissions?.allow ?? [],
       deny: layer.permissions?.deny ?? [],
@@ -77,6 +77,7 @@ export async function buildLayeredPermissions(opts: {
   hardcodedDeny: string[];
   layerNames: string[];
   initialize?: boolean;
+  strictPermissions?: boolean;
 }): Promise<{ allow: string[]; deny: string[] }> {
   if (opts.initialize !== false) {
     try {
@@ -91,7 +92,7 @@ export async function buildLayeredPermissions(opts: {
     }
   }
 
-  const layerPerms = await Promise.all(opts.layerNames.map(name => loadLayerPermissions(name, opts.initialize === false)));
+  const layerPerms = await Promise.all(opts.layerNames.map(name => loadLayerPermissions(name, opts.strictPermissions)));
   const hardcodedDenySet = new Set(opts.hardcodedDeny);
 
   const filteredLayerAllow = layerPerms.flatMap((p) =>

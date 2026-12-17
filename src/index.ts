@@ -830,7 +830,7 @@ const COMMAND_HELP: Record<string, string> = {
   "peer list":
     "Usage: ib peer list\n" +
     "  List paired peers with their display name, machine name, public id and\n" +
-    "  pairing time. Use the MACHINE column in ib send <machine>/@system.\n" +
+    "  pairing time. Use a name from MACHINE in ib send <machine>/@system.\n" +
     "  Run ib list to see agents on connected peers.",
   "peer remove":
     "Usage: ib peer remove <name|id>\n" +

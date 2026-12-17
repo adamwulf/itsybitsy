@@ -1410,16 +1410,31 @@ export async function requestMoveCheck<R extends MoveCheckRequest>(conn: PairCon
  * machine may have stored it. A machine whose ib has no move bundles refuses
  * the frame.
  */
-export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader, filesDir: string, machine: string, setTimer: Timer,
+export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader, head: string, filesDir: string, machine: string, setTimer: Timer,
   transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<CarriedCommits> {
   if (closingBundleStreams.has(conn)) return Promise.reject(new Error(`A cancelled carry of commits with ${machine} is still closing; try again`));
+  // A requester that is gone (a cancel seen at a client check) ends the
+  // exchange through its signal, as Ctrl-C does, so the stream is left to
+  // settle and the connection's other streams keep going.
+  const gone = new AbortController();
+  const verifyClient = transfer?.verifyClient && (() => {
+    try { transfer.verifyClient!(); } catch (err) { gone.abort(err); throw err; }
+  });
   return clientExchange(conn, encodeFrameHeader(header), payload => decodeReply(payload, {
     successFirst: true,
-    success: reply => (reply.op === MOVE_BUNDLE_OP && reply.ok === true && parseCarriedCommits(reply, header.id)) || NOT_SUCCESS,
+    // Success only after the receipt newline (the body and FIN were in), for
+    // the head sent, kept under the hidden ref. Anything else after FIN is
+    // malformed, so its outcome is unknown.
+    success: reply => {
+      if (payload[0] !== BODY_RECEIVED[0] || reply.op !== MOVE_BUNDLE_OP || reply.ok !== true) return NOT_SUCCESS;
+      const carried = parseCarriedCommits(reply, header.id);
+      return carried && carried.ref !== null && carried.head === head ? carried : NOT_SUCCESS;
+    },
     refusal: reason => reason === "Malformed frame header" ? `${machine} runs an ib without move bundles; update ib there` : sendDiagnostic(reason),
     malformed: "Malformed move-bundle reply",
   }), {
-    ...transfer, setTimer, filesDir, files: [{ size: header.size } as AttachmentEntry],
+    ...transfer, verifyClient, signal: AbortSignal.any([...transfer?.signal ? [transfer.signal] : [], gone.signal]),
+    setTimer, filesDir, files: [{ size: header.size } as AttachmentEntry],
     // The receiver's markers while the body arrives: at most one per received chunk.
     replyProgress: { byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 1, idleTimeoutMs: IDLE_TIMEOUT_MS },
     unknownAfterFin: `outcome unknown — check ${machine}`,
@@ -2750,13 +2765,26 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           const now = deps.now ?? Date.now;
           let nextMarkAt = -Infinity;
           let markedAt = 0;
+          // The native write itself, until it settles: no other write starts behind it.
           let marking: Promise<void> | undefined;
+          let markFailed = false;
           const mark = (bytes: number) => {
             const at = now();
-            if (marking || at < nextMarkAt || bytes - markedAt < 1024) return;
+            if (marking || markFailed || at < nextMarkAt || bytes - markedAt < 1024) return;
             nextMarkAt = at + MOVE_BUNDLE_PROGRESS_INTERVAL_MS;
             markedAt = bytes;
-            marking = writeWithProgress(stream, MOVE_BUNDLE_PROGRESS, deps.setTimer, signal).catch(() => {}).finally(() => { marking = undefined; });
+            const write: Promise<void> = stream.writeAll(MOVE_BUNDLE_PROGRESS).then(() => {}, () => { markFailed = true; })
+              .finally(() => { if (marking === write) marking = undefined; });
+            marking = write;
+          };
+          // A marker write under way settles before the receipt or a refusal
+          // starts; one that does not within the idle timeout is a reply path
+          // that stalled, and the stream is given up rather than written into.
+          const afterMarker = async () => {
+            if (marking && !await settledWithinGrace(marking, deps, IDLE_TIMEOUT_MS)) {
+              void stream.cancel().catch(() => {});
+              throw new Error("The reply stream stalled");
+            }
           };
           try {
             // The ref changes only while the pairing holds (receiveMoveBundle asks
@@ -2765,14 +2793,14 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
             const carried = await deps.receiveMoveBundle(header, reader,
               { ...options, signal, onProgress: bytes => { transfer?.progress(bytes); mark(bytes); } },
               async () => await readPeerName() !== null,
-              async () => { await marking; await writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal); });
+              async () => { await afterMarker(); await writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal); });
             transfer?.ok();
             reply = encodeJson({ op: MOVE_BUNDLE_OP, ok: true, ...carried });
             deps.log(`peer link: ${singleLine(acceptedPeerName)} carried the commits of ${header.id} into ${header.repo} (${carried.head.slice(0, 10)})`);
           } catch (err) {
             transfer?.failed(err);
             // The refusal follows a marker write still under way, never inside it.
-            await marking;
+            await afterMarker().catch(() => {});
             throw err;
           } finally { slot.busy = false; }
         } else if (op === AGENT_TYPE_PUBLISH_OP) {

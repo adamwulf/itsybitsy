@@ -423,6 +423,18 @@ export function describePaths(paths: readonly IrohPath[]): { key: string; text: 
 }
 
 /** `transfer` with `progress` also told of each of its progress reports. */
+/**
+ * Whether `err`, or an error it was raised for (an unknown outcome after FIN
+ * keeps the failure as its cause), is this watch's own endpoint or shutdown
+ * stopping the work.
+ */
+function stoppedHere(err: unknown): boolean {
+  for (let at = err, depth = 0; at instanceof Error && depth < 4; at = at.cause, depth++) {
+    if (at.message === "Endpoint stopped" || at.message === "Watcher shutting down") return true;
+  }
+  return false;
+}
+
 function reportingTo(progress: (bytes: number) => void, transfer: OutgoingTransfer = {}): OutgoingTransfer {
   return {
     ...transfer,
@@ -1240,26 +1252,28 @@ export class PeerService {
     const slot = this.moveBundleSlot;
     if (slot.busy) throw new Error("Another carry of commits is running in this ib watch; try again");
     slot.busy = true;
+    // The work before the transfer (packing here, preparing here) ends with
+    // the connection it is for, so a dropped link frees the slot at once.
+    const dropped = new AbortController();
+    void conn.closed().then(() => dropped.abort(new Error(`${machine} is disconnected`)), () => {});
+    const carrying = { ...transfer, signal: transfer?.signal ? AbortSignal.any([transfer.signal, dropped.signal]) : dropped.signal };
     try {
       const deps = await this.deps.moveBundles();
       const { direction, ...wanted } = request;
-      if (direction === "pull") return await this.pullMoveCommits(peerId, name, machine, conn, wanted, deps, transfer);
-      const bundle = await bundleAgentCommits(wanted, deps, transfer?.signal, this.deps.setTimer);
+      if (direction === "pull") return await this.pullMoveCommits(peerId, name, machine, conn, wanted, deps, carrying);
+      const bundle = await bundleAgentCommits(wanted, deps, carrying.signal, this.deps.setTimer);
       try {
         if (bundle.file === null || bundle.sha256 === null) return { head: bundle.head, ref: null };
         const header = { op: MOVE_BUNDLE_OP, repo: wanted.repo, id: wanted.id, shared: wanted.shared, size: bundle.size, sha256: bundle.sha256 } as const;
-        return await this.transfers.track({ peerId, peerName: name, op: MOVE_BUNDLE_OP, direction: "to", files: 1, bytes: bundle.size }, async progress => {
-          const carried = await requestMoveBundle(conn, header, bundle.dir, machine, this.deps.setTimer, reportingTo(progress, transfer));
-          if (carried.ref === null || carried.head !== bundle.head) throw new Error(`${machine} did not keep the commits of ${wanted.id} it was sent`);
-          return carried;
-        });
+        return await this.transfers.track({ peerId, peerName: name, op: MOVE_BUNDLE_OP, direction: "to", files: 1, bytes: bundle.size },
+          progress => requestMoveBundle(conn, header, bundle.head, bundle.dir, machine, this.deps.setTimer, reportingTo(progress, carrying)));
       } finally {
         // Not awaited: removing it must not hold the bundle slot.
         void bundle.cleanup();
       }
     } catch (err) {
-      // This ib watch stopping is its own failure, not the paired machine's.
-      if (this.shuttingDown) throw new Error(MOVE_COMMITS_INTERRUPTED, { cause: err });
+      // This ib watch stopping, or its endpoint, is its own failure, not the paired machine's.
+      if (this.shuttingDown || stoppedHere(err)) throw new Error(MOVE_COMMITS_INTERRUPTED, { cause: err });
       throw err;
     } finally { slot.busy = false; }
   }

@@ -269,7 +269,8 @@ async function storeAndKeep(deps: MoveBundleDeps, repo: RepoEntry, id: string, f
   allowed: () => Promise<void>, signal?: AbortSignal, setTimer?: Timer): Promise<string> {
   const head = await withinPhaseDeadline(`Storing the commits of ${id}`,
     stopping => storeAgentBundle(deps.run, repo.path, id, file, { ...options, allowed }, stopping), signal, setTimer);
-  await allowed();
+  // The last check has its own deadline: a stalled pairing read must not hold the slot.
+  await withinPhaseDeadline(`Checking before keeping the commits of ${id}`, () => allowed(), signal, setTimer);
   signal?.throwIfAborted();
   await keepIncomingRef(deps.run, repo.path, id, head);
   return head;
@@ -321,8 +322,8 @@ export async function pullAgentBundle(repoName: string, id: string, shared: stri
     finally { await handle.close(); }
     options.onPhase?.();
     if (announced.size === 0) {
-      const here = await hasCommit(deps.run, repo.path, announced.head, signal)
-        && (await deps.run(["git", "-C", repo.path, "merge-base", "--is-ancestor", announced.head, shared], signal)).exitCode === 0;
+      const here = await withinPhaseDeadline(`Checking the commits of ${id}`, async stopping => await hasCommit(deps.run, repo.path, announced.head, stopping)
+        && (await deps.run(["git", "-C", repo.path, "merge-base", "--is-ancestor", announced.head, shared], stopping)).exitCode === 0, signal, options.setTimer);
       if (!here) throw new Error(`The commits of ${id} are not all here (head ${announced.head.slice(0, 10)})`);
       return { head: announced.head, ref: null };
     }

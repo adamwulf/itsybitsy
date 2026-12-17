@@ -238,8 +238,14 @@ async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, carrying: Ca
   carrying.started = { id, to: to.name };
   const result = await deps.carry(other.peer, other.name, { direction: from.peer ? "pull" : "push", repo: facts.repo, id, shared }, signal);
   if (!result.ok) {
-    // Ctrl-C with no result (exit 130) leaves the outcome open; a failure that came back is the outcome.
-    if (signal.aborted && result.exitCode === 130) return carryCancelled(carrying.started);
+    // Ctrl-C before the request was taken is a carry that never started;
+    // after it, with no result (exit 130), the outcome is open; a failure
+    // that came back is the outcome.
+    if (signal.aborted && result.exitCode === 130) {
+      return result.stderr === "cancelled before sending"
+        ? { ok: false, exitCode: 130, stdout: "", stderr: "Carry cancelled before it started" }
+        : carryCancelled(carrying.started);
+    }
     const own = carryWatchFailure(result.stderr);
     return fail([own ?? `Could not carry the commits of ${id} from ${from.name} to ${to.name}: ${result.stderr || result.stdout || "no result"}`, ...refused].join("\n"));
   }

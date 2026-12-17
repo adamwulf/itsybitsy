@@ -74,11 +74,10 @@ function depsFor(repoPath: string): MoveBundleDeps {
 }
 
 /** B serves the trusted ALPN with bundle deps over `repoPath`. */
-function serve(repoPath: string) {
+function serve(repoPath: string, deps = depsFor(repoPath)) {
   const link = createMemoryLink(ID_A, ID_B);
   const clock = createFakeClock();
   const logs: string[] = [];
-  const deps = depsFor(repoPath);
   const done = serveTrustedConnection(link.b, {
     setTimer: clock.setTimer,
     now: clock.now,
@@ -100,7 +99,7 @@ describe("carrying commits over the trusted link", () => {
       const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
       try {
         const carried = await requestMoveBundle(side.link.a, { op: MOVE_BUNDLE_OP, repo: "APP", id: "worker-1", shared: main[1]!, size: bundle.size, sha256: bundle.sha256! },
-          bundle.dir, "laptop-b", side.clock.setTimer);
+          bundle.head, bundle.dir, "laptop-b", side.clock.setTimer);
         expect(carried).toEqual({ head, ref: incomingCommitsRef("worker-1") });
       } finally { await bundle.cleanup(); }
       expect(await git(target, "rev-parse", incomingCommitsRef("worker-1"))).toBe(head);
@@ -115,7 +114,13 @@ describe("carrying commits over the trusted link", () => {
   test("the receiver says the body is in before it stores it, so the sender's wait starts again for the store", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
     const { source, target, main, head } = await machines(dir);
-    const side = serve(target);
+    // The store waits at `git bundle unbundle` until the receipt has been read.
+    const release = Promise.withResolvers<void>();
+    const held: RunCommand = async (cmd, signal) => {
+      if (cmd.includes("unbundle")) await release.promise;
+      return run(cmd, signal);
+    };
+    const side = serve(target, { ...depsFor(target), run: held });
     try {
       const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
       try {
@@ -123,10 +128,13 @@ describe("carrying commits over the trusted link", () => {
         await stream.writeAll(encodeFrameHeader({ op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: main[1]!, size: bundle.size, sha256: bundle.sha256 }));
         await stream.writeAll(new Uint8Array(await Bun.file(bundle.file!).arrayBuffer()));
         await stream.finish();
-        const reply = await stream.readToEnd(4096);
-        // Progress spaces while the body arrived, then a newline (all JSON whitespace), then the reply.
-        expect(reply[reply.findIndex(byte => byte !== 0x20)]).toBe(0x0a);
-        expect(JSON.parse(new TextDecoder().decode(reply))).toEqual({ op: MOVE_BUNDLE_OP, ok: true, head, ref: incomingCommitsRef("worker-1") });
+        // Progress spaces while the body arrived, then the newline, while the store has not yet run.
+        let first: number[] = [];
+        while (!first.includes(0x0a)) first = [...first, ...await stream.read(16)];
+        expect(first.filter(byte => byte !== 0x20)).toEqual([0x0a]);
+        release.resolve();
+        const rest = await stream.readToEnd(4096);
+        expect(JSON.parse(new TextDecoder().decode(rest))).toEqual({ op: MOVE_BUNDLE_OP, ok: true, head, ref: incomingCommitsRef("worker-1") });
       } finally { await bundle.cleanup(); }
     } finally {
       side.link.a.close(PEER_CLOSE.done, "done");
@@ -145,7 +153,7 @@ describe("carrying commits over the trusted link", () => {
       const head = "d".repeat(40);
       let progress = 0;
       const pushed = requestMoveBundle(link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: "c".repeat(40), size: 4096, sha256: "0".repeat(64) },
-        dir, "laptop-b", clock.setTimer, { onProgress: () => { progress++; } }).catch((err: Error) => err);
+        head, dir, "laptop-b", clock.setTimer, { onProgress: () => { progress++; } }).catch((err: Error) => err);
       // The far end has the request; its last window is still arriving: a marker every 30 s, 90 s in all.
       const far = await link.b.acceptBi();
       await far.readToEnd(8192);
@@ -159,6 +167,17 @@ describe("carrying commits over the trusted link", () => {
       await far.writeAll(new TextEncoder().encode(`\n${JSON.stringify({ op: MOVE_BUNDLE_OP, ok: true, head, ref: incomingCommitsRef("worker-1") })}`));
       await far.finish();
       expect(await pushed).toEqual({ head, ref: incomingCommitsRef("worker-1") });
+      // A success without the receipt newline, or for another head, is not one: after FIN its outcome is unknown.
+      for (const reply of [{ op: MOVE_BUNDLE_OP, ok: true, head, ref: incomingCommitsRef("worker-1") },
+        { op: MOVE_BUNDLE_OP, ok: true, head: "f".repeat(40), ref: incomingCommitsRef("worker-1") }]) {
+        const again = requestMoveBundle(link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: "c".repeat(40), size: 4096, sha256: "0".repeat(64) },
+          head, dir, "laptop-b", clock.setTimer).catch((err: Error) => err);
+        const next = await link.b.acceptBi();
+        await next.readToEnd(8192);
+        await next.writeAll(new TextEncoder().encode(`${reply.head === head ? "" : "\n"}${JSON.stringify(reply)}`));
+        await next.finish();
+        expect(((await again) as Error).message).toBe("outcome unknown — check laptop-b");
+      }
     } finally {
       link.a.close(PEER_CLOSE.done, "done");
       await rm(dir, { recursive: true, force: true });
@@ -171,17 +190,20 @@ describe("carrying commits over the trusted link", () => {
     const side = serve(target);
     try {
       const stream = await side.link.a.openBi();
-      await stream.writeAll(encodeFrameHeader({ op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: main[1]!, size: 4096, sha256: "0".repeat(64) }));
+      await stream.writeAll(encodeFrameHeader({ op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: main[1]!, size: 6144, sha256: "0".repeat(64) }));
       await stream.writeAll(new Uint8Array(2048));
       expect([...await stream.read(1)]).toEqual([0x20]);
       // Within 10 s of the first, more bytes bring no marker; after it, they do.
+      await stream.writeAll(new Uint8Array(2048));
+      await Bun.sleep(20);
       side.clock.advance(10_000);
       await stream.writeAll(new Uint8Array(2048));
       expect([...await stream.read(1)]).toEqual([0x20]);
       await stream.finish();
-      // The body was not a bundle: the refusal follows the markers whole.
-      expect(JSON.parse(new TextDecoder().decode(await stream.readToEnd(4096))))
-        .toEqual({ op: "error", reason: "The bundle arrived damaged (SHA-256 mismatch)" });
+      // Two markers in all, then the refusal whole: the body was not a bundle.
+      const rest = new TextDecoder().decode(await stream.readToEnd(4096));
+      expect(rest.startsWith("{")).toBe(true);
+      expect(JSON.parse(rest)).toEqual({ op: "error", reason: "The bundle arrived damaged (SHA-256 mismatch)" });
     } finally {
       side.link.a.close(PEER_CLOSE.done, "done");
       await side.done;
@@ -198,7 +220,7 @@ describe("carrying commits over the trusted link", () => {
       const elsewhere = "e".repeat(40);
       try {
         await expect(requestMoveBundle(side.link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: elsewhere, size: bundle.size, sha256: bundle.sha256! },
-          bundle.dir, "laptop-b", side.clock.setTimer)).rejects.toThrow(new PeerErrorReply(`The commits of worker-1 do not follow from ${elsewhere.slice(0, 10)}`));
+          bundle.head, bundle.dir, "laptop-b", side.clock.setTimer)).rejects.toThrow(new PeerErrorReply(`The commits of worker-1 do not follow from ${elsewhere.slice(0, 10)}`));
       } finally { await bundle.cleanup(); }
       expect((await run(["git", "-C", target, "rev-parse", "--verify", "--quiet", incomingCommitsRef("worker-1")])).exitCode).not.toBe(0);
       // An agent whose record cannot be read is not bundled: nothing says which CLI it runs.
@@ -219,7 +241,7 @@ describe("carrying commits over the trusted link", () => {
       const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
       try {
         await expect(requestMoveBundle(side.link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: main[1]!, size: bundle.size, sha256: "0".repeat(64) },
-          bundle.dir, "laptop-b", side.clock.setTimer)).rejects.toThrow(new PeerErrorReply("The bundle arrived damaged (SHA-256 mismatch)"));
+          bundle.head, bundle.dir, "laptop-b", side.clock.setTimer)).rejects.toThrow(new PeerErrorReply("The bundle arrived damaged (SHA-256 mismatch)"));
       } finally { await bundle.cleanup(); }
       expect((await run(["git", "-C", target, "rev-parse", "--verify", "--quiet", incomingCommitsRef("worker-1")])).exitCode).not.toBe(0);
       expect(side.logs.some(line => line.startsWith("peer link: move-bundle from"))).toBe(true);
@@ -268,7 +290,7 @@ describe("carrying commits over the trusted link", () => {
       const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
       try {
         const pushed = requestMoveBundle(link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: main[1]!, size: bundle.size, sha256: "0".repeat(64) },
-          bundle.dir, "laptop-b", clock.setTimer).catch((err: Error) => err);
+          bundle.head, bundle.dir, "laptop-b", clock.setTimer).catch((err: Error) => err);
         const far = await link.b.acceptBi();
         await far.writeAll(new TextEncoder().encode(JSON.stringify({ op: "error", reason: "Malformed frame header" })));
         await far.finish();

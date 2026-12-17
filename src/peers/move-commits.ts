@@ -185,6 +185,11 @@ export async function storeAgentBundle(run: RunCommand, repoPath: string, id: st
   const head = await bundleHead(run, repoPath, id, file, signal);
   const whole = `The commits of ${id} did not arrive whole`;
   if (options.expectedHead !== undefined && head !== options.expectedHead) throw new Error(whole);
+  // `shared` must be a commit already here, that very object: not a tag naming
+  // one, nor one the bundle itself would bring.
+  if (options.shared !== undefined && !await hasCommit(run, repoPath, options.shared, signal)) {
+    throw new Error(`The commits of ${id} do not follow from ${options.shared.slice(0, 10)}`);
+  }
   await options.allowed?.();
   signal?.throwIfAborted();
   if ((await run(["git", "-C", repoPath, "bundle", "unbundle", file], signal)).exitCode !== 0) {

@@ -4477,8 +4477,12 @@ export class DashboardComponent implements Component {
     if (!dashboardFits(width, termRows)) {
       // No sidebar is drawn, so no info panel shows: a remote agent's probe waits.
       this.sidebar.infoPanelDrawn = false;
-      const warning = `${BOLD}${YELLOW}[Terminal too small — resize to at least ${MIN_TERMINAL_WIDTH}×${MIN_TERMINAL_HEIGHT}]${RESET}`;
-      return [truncateToWidth(warning, width, "…")];
+      const minimum = `${MIN_TERMINAL_WIDTH}×${MIN_TERMINAL_HEIGHT}`;
+      let warning = `[Terminal too small — resize to at least ${minimum}]`;
+      if (visibleWidth(warning) > width) warning = `[Too small — min ${minimum}]`;
+      if (visibleWidth(warning) > width) warning = `Resize to ${minimum}`;
+      if (visibleWidth(warning) > width) warning = minimum;
+      return [`${BOLD}${YELLOW}${truncateToWidth(warning, width, "…")}${RESET}`];
     }
 
     const lines: string[] = [];
@@ -5033,6 +5037,23 @@ export function installDashboardInput(tui: TUI, handlers: {
   });
 }
 
+export function resizeDashboard(tui: TUI, dashboard: DashboardComponent): void {
+  // displayHeight is recomputed inside render(). Invalidate the tail log's
+  // cached window now and reload it after the render updates displayHeight.
+  const logMode = dashboard.rightPane.mode;
+  if (isTailLogMode(logMode)) {
+    dashboard.rightPane.invalidateTailLogWindow(logMode);
+    setImmediate(() => {
+      if (dashboard.rightPane.mode === logMode) {
+        dashboard.loadTailLogIfNeeded(logMode);
+      }
+    });
+  }
+  // Clear pi-tui's previous viewport height so a hidden dialog cannot pad
+  // the warning off-screen after a height-only shrink.
+  tui.requestRender(!dashboardFits(tui.terminal.columns, tui.terminal.rows));
+}
+
 export async function launchDashboard(): Promise<void> {
   const bootStart = Date.now();
   logToWatchLog("[startup] launchDashboard initiated");
@@ -5537,26 +5558,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   // window is pinned to PINNED_TMUX_WIDTH and never follows the terminal. The
   // display panes reflow to the new terminal/pane width at render time via
   // WordWrapCache, so a SIGWINCH only needs a re-render (+ a log-cache refresh).
-  process.stdout.on("resize", () => {
-    // displayHeight is recomputed inside render() — at the moment the resize
-    // event fires it still holds the pre-resize value, so a cache check now
-    // would falsely hit. Drop the active tail-log mode's cached window so
-    // loadTailLogIfNeeded is forced to re-read once render has updated
-    // displayHeight; defer the call via setImmediate so it runs after the next
-    // render tick.
-    const logMode = dashboard.rightPane.mode;
-    if (isTailLogMode(logMode)) {
-      dashboard.rightPane.invalidateTailLogWindow(logMode);
-      setImmediate(() => {
-        if (dashboard.rightPane.mode === logMode) {
-          dashboard.loadTailLogIfNeeded(logMode);
-        }
-      });
-    }
-    // Clear pi-tui's previous viewport height so a hidden dialog cannot pad
-    // the warning off-screen after a height-only shrink.
-    tui.requestRender(!dashboardFits(terminal.columns, terminal.rows));
-  });
+  process.stdout.on("resize", () => resizeDashboard(tui, dashboard));
 
   // Disable terminal mouse reporting so the emulator handles clicks natively
   // (drag-select, double-click word, ⌘C) and we never see mouse bytes on stdin.

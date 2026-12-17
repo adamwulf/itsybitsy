@@ -49,7 +49,7 @@ import type { PeerLogFile } from "../peers/agent-reads";
 import { remoteTerminalSession, remoteTerminalSessionFor, terminalWindowCtx } from "../peers/terminal-window";
 import { peerEntryKey } from "./peer-repos";
 import { keyOf as treeKeyOf, selectById } from "./test-tree-keys";
-import { installDashboardInput, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, REMOTE_READ_ONLY_NOTICE, REMOTE_RIGHT_PANE_TEXT } from "./dashboard";
+import { installDashboardInput, resizeDashboard, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, REMOTE_READ_ONLY_NOTICE, REMOTE_RIGHT_PANE_TEXT } from "./dashboard";
 import { footerHints, footerShows, rowAllowsKey } from "./action-table";
 import { remoteAgentHandle } from "./agent-handle";
 import { remoteRowAccess } from "./row-access";
@@ -4950,10 +4950,10 @@ describe("Minimum terminal size (G-11)", () => {
     expect(stripAnsi(lines[0]!)).toContain("Terminal too small");
   });
 
-  test("fits the warning in a very narrow terminal", () => {
-    const [warning] = dashboard.render(30);
-    expect(stripAnsi(warning!)).toContain("Terminal too small");
-    expect(visibleWidth(warning!)).toBeLessThanOrEqual(30);
+  test.each([40, 18, 8])("shows the minimum dimensions in a %i-column terminal", (width) => {
+    const [warning] = dashboard.render(width);
+    expect(stripAnsi(warning!)).toContain("140×24");
+    expect(visibleWidth(warning!)).toBeLessThanOrEqual(width);
   });
 
   test("renders normally at exactly 140x24 (boundary)", () => {
@@ -4970,8 +4970,8 @@ describe("Minimum terminal size (G-11)", () => {
     expect(stripAnsi(lines[0]!)).toContain("ib");
   });
 
-  function setupInput() {
-    const terminal = overlayTui(MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT);
+  function setupInput(write?: (data: string) => void) {
+    const terminal = overlayTui(MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT, write);
     const onQuit = mock(() => {});
     const onSchemeChange = mock(() => {});
     const colorDetection = setupColorSchemeDetection(onSchemeChange, () => {});
@@ -5000,30 +5000,48 @@ describe("Minimum terminal size (G-11)", () => {
     expect(dashboard.dialog?.type).toBe("help");
   });
 
-  test("shows the resize warning over an open dialog and resumes input after resizing", () => {
-    const { resize, sendInput, composite } = setupInput();
+  test("paints the warning over an open dialog after a height-only shrink and restores the draft", async () => {
+    const writes: string[] = [];
+    const { tui, resize, sendInput } = setupInput((data) => writes.push(data));
+    async function paintedRows(height: number): Promise<string[]> {
+      await new Promise<void>((resolve) => process.nextTick(resolve));
+      const frame = writes.findLast((data) => data.startsWith("\x1b[?2026h"));
+      writes.length = 0;
+      expect(frame).toBeDefined();
+      return stripAnsi(frame!.replace(/\x1b\[\?2026[hl]/g, "")).split("\r\n").slice(-height);
+    }
+    function resizeTo(rows: number): void {
+      Object.defineProperty(process.stdout, "rows", { value: rows, writable: true, configurable: true });
+      resize(MIN_TERMINAL_WIDTH, rows);
+      resizeDashboard(tui, dashboard);
+    }
     const onSubmit = mock(() => {});
     const prompt = "Name this agent";
+    tui.addChild(dashboard);
     dashboard.showDialog({ type: "input", prompt, value: "draft", onSubmit });
+    resizeTo(MIN_TERMINAL_HEIGHT);
+    tui.start();
+    try {
+      expect((await paintedRows(MIN_TERMINAL_HEIGHT)).join("\n")).toContain(prompt);
 
-    const render = () => stripAnsi(composite(dashboard.render(MIN_TERMINAL_WIDTH)).join("\n"));
-    Object.defineProperty(process.stdout, "rows", { value: 12, writable: true, configurable: true });
-    resize(MIN_TERMINAL_WIDTH, 12);
-    expect(render()).toBe("[Terminal too small — resize to at least 140×24]");
-    sendInput("x");
-    sendInput("\x1b[120;1;120u");
-    sendInput("\x1b[200~pasted text\x1b[201~");
-    sendInput("\r");
-    sendInput("\x1b");
-    expect(dashboard.dialog).toMatchObject({ type: "input", value: "draft" });
-    expect(onSubmit).not.toHaveBeenCalled();
+      resizeTo(12);
+      expect(await paintedRows(12)).toEqual(["[Terminal too small — resize to at least 140×24]"]);
+      sendInput("x");
+      sendInput("\x1b[120;1;120u");
+      sendInput("\x1b[200~pasted text\x1b[201~");
+      sendInput("\r");
+      sendInput("\x1b");
+      expect(dashboard.dialog).toMatchObject({ type: "input", value: "draft" });
+      expect(onSubmit).not.toHaveBeenCalled();
 
-    Object.defineProperty(process.stdout, "rows", { value: MIN_TERMINAL_HEIGHT, writable: true, configurable: true });
-    resize(MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT);
-    expect(render()).toContain(prompt);
-    sendInput("\x1b[33;1;33u");
-    sendInput("\r");
-    expect(onSubmit).toHaveBeenCalledWith("draft!");
+      resizeTo(MIN_TERMINAL_HEIGHT);
+      expect((await paintedRows(MIN_TERMINAL_HEIGHT)).join("\n")).toContain(prompt);
+      sendInput("\x1b[33;1;33u");
+      sendInput("\r");
+      expect(onSubmit).toHaveBeenCalledWith("draft!");
+    } finally {
+      tui.stop();
+    }
   });
 
   test("keeps quit and Ghostty terminal replies available below the minimum", () => {
@@ -10084,20 +10102,18 @@ describe("idle render checks", () => {
 });
 
 /**
- * A real pi-tui TUI over an inert terminal. It is stopped, so the render
- * that showOverlay() schedules never reaches doRender() (which writes a
- * crash log under the real home on an over-width row); the test runs
- * compositeOverlays() itself — the exact step doRender takes between
- * render() and its width check. compositeOverlays is private in the typings.
+ * A real pi-tui TUI over an inert terminal, initially stopped. Layout tests
+ * call compositeOverlays() directly to inspect the rows without running
+ * doRender(), which writes a crash log under the real home on an over-width row.
  */
-function overlayTui(width: number, height: number): {
+function overlayTui(width: number, height: number, write: (data: string) => void = () => {}): {
   tui: TUI;
   composite: (lines: string[]) => string[];
   resize: (columns: number, rows: number) => void;
   sendInput: (data: string) => void;
 } {
   const terminal = {
-    start() {}, stop() {}, async drainInput() {}, write() {},
+    start() {}, stop() {}, async drainInput() {}, write,
     get columns() { return width; }, get rows() { return height; },
     get kittyProtocolActive() { return false; },
     moveBy() {}, hideCursor() {}, showCursor() {},

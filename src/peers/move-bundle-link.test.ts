@@ -78,16 +78,19 @@ function serve(repoPath: string, deps = depsFor(repoPath)) {
   const link = createMemoryLink(ID_A, ID_B);
   const clock = createFakeClock();
   const logs: string[] = [];
+  // The body bytes the push receiver has taken in, as its progress reports them.
+  const received = { bytes: 0 };
   const done = serveTrustedConnection(link.b, {
     setTimer: clock.setTimer,
     now: clock.now,
     peerName: async () => "Alice",
     snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
-    receiveMoveBundle: (header, body, options, stillPaired, received) => receiveMoveBundle(header, body, options, stillPaired, deps, received),
+    receiveMoveBundle: (header, body, options, stillPaired, bodyIn) => receiveMoveBundle(header, body,
+      { ...options, onProgress: bytes => { received.bytes = bytes; options.onProgress?.(bytes); } }, stillPaired, deps, bodyIn),
     bundleAgentCommits: (request, signal) => bundleAgentCommits(request, deps, signal),
     log: line => logs.push(line),
   });
-  return { link, clock, logs, done };
+  return { link, clock, logs, done, received };
 }
 
 describe("carrying commits over the trusted link", () => {
@@ -130,13 +133,18 @@ describe("carrying commits over the trusted link", () => {
         await stream.finish();
         // Progress spaces while the body arrived, then the newline, while the store has not yet run.
         let first: number[] = [];
-        while (!first.includes(0x0a)) first = [...first, ...await stream.read(16)];
+        while (!first.includes(0x0a)) {
+          const chunk = await stream.read(16);
+          if (!chunk.length) throw new Error(`The reply ended before the receipt: ${new TextDecoder().decode(Uint8Array.from(first))}`);
+          first = [...first, ...chunk];
+        }
         expect(first.filter(byte => byte !== 0x20)).toEqual([0x0a]);
         release.resolve();
         const rest = await stream.readToEnd(4096);
         expect(JSON.parse(new TextDecoder().decode(rest))).toEqual({ op: MOVE_BUNDLE_OP, ok: true, head, ref: incomingCommitsRef("worker-1") });
       } finally { await bundle.cleanup(); }
     } finally {
+      release.resolve();
       side.link.a.close(PEER_CLOSE.done, "done");
       await side.done;
       await rm(dir, { recursive: true, force: true });
@@ -184,6 +192,94 @@ describe("carrying commits over the trusted link", () => {
     }
   });
 
+  test("a receipt that comes before this side sent its whole body and FIN is not a success", async () => {
+    const link = createMemoryLink(ID_A, ID_B);
+    const clock = createFakeClock();
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    // Every write after the frame header blocks until the exchange tears the stream down.
+    const unblock = Promise.withResolvers<never>();
+    unblock.promise.catch(() => {});
+    const open = link.a.openBi.bind(link.a);
+    link.a.openBi = async () => {
+      const stream = await open();
+      let writes = 0;
+      const write = stream.write.bind(stream);
+      stream.write = async bytes => (++writes === 1 ? write(bytes) : unblock.promise);
+      const cancel = stream.cancel.bind(stream);
+      stream.cancel = async () => { unblock.reject(new Error("cancelled")); return cancel(); };
+      return stream;
+    };
+    try {
+      await Bun.write(join(dir, "0"), "b".repeat(4096));
+      const head = "d".repeat(40);
+      const pushed = requestMoveBundle(link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: "c".repeat(40), size: 4096, sha256: "0".repeat(64) },
+        head, dir, "laptop-b", clock.setTimer).catch((err: Error) => err);
+      const far = await link.b.acceptBi();
+      await far.read(64);
+      await far.writeAll(new TextEncoder().encode(`\n${JSON.stringify({ op: MOVE_BUNDLE_OP, ok: true, head, ref: incomingCommitsRef("worker-1") })}`));
+      await far.finish();
+      expect(await pushed).toBeInstanceOf(Error);
+    } finally {
+      unblock.reject(new Error("done"));
+      link.a.close(PEER_CLOSE.done, "done");
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a marker write that stalls ends the push after one wait, with no refusal behind it, and frees the slot", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    const { target, main } = await machines(dir);
+    const link = createMemoryLink(ID_A, ID_B);
+    const clock = createFakeClock();
+    const logs: string[] = [];
+    const deps = depsFor(target);
+    // The receiver's first marker write never settles; any write after it is recorded.
+    const behind: Uint8Array[] = [];
+    let stalled = false;
+    const accept = link.b.acceptBi.bind(link.b);
+    let wrapped = 0;
+    link.b.acceptBi = async () => {
+      const stream = await accept();
+      if (++wrapped > 1) return stream;
+      const writeAll = stream.writeAll.bind(stream);
+      stream.writeAll = async bytes => {
+        if (stalled) { behind.push(bytes); return writeAll(bytes); }
+        if (bytes.length === 1 && bytes[0] === 0x20) { stalled = true; return new Promise<void>(() => {}); }
+        return writeAll(bytes);
+      };
+      return stream;
+    };
+    const done = serveTrustedConnection(link.b, {
+      setTimer: clock.setTimer, now: clock.now, peerName: async () => "Alice",
+      snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+      receiveMoveBundle: (header, body, options, stillPaired, bodyIn) => receiveMoveBundle(header, body, options, stillPaired, deps, bodyIn),
+      bundleAgentCommits: (request, signal) => bundleAgentCommits(request, deps, signal),
+      log: line => logs.push(line),
+    });
+    try {
+      const stream = await link.a.openBi();
+      await stream.writeAll(encodeFrameHeader({ op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: main[1]!, size: 2048, sha256: "0".repeat(64) }));
+      await stream.writeAll(new Uint8Array(2048));
+      await stream.finish();
+      // The body was not a bundle: the refusal would follow the marker, which waits out one idle window.
+      // Advance until that wait has been set and has run out, however late the receiver gets to it.
+      await waitFor(() => stalled);
+      await waitFor(async () => {
+        clock.advance(60_000);
+        await Bun.sleep(5);
+        return logs.some(line => line.endsWith("failed: The reply stream stalled"));
+      });
+      expect(behind).toEqual([]);
+      // The slot is free: a fetch is answered, not refused as busy.
+      await expect(requestMoveBundleFetch(link.a, { repo: "app", id: "worker-2", shared: main[1]! }, async () => {}, "laptop-b", clock.setTimer))
+        .rejects.toThrow(new PeerErrorReply("Agent not found: worker-2"));
+    } finally {
+      link.a.close(PEER_CLOSE.done, "done");
+      await done;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("a push receiver writes a progress marker per KiB at most every 10 s while a slow body arrives", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
     const { target, main } = await machines(dir);
@@ -195,7 +291,7 @@ describe("carrying commits over the trusted link", () => {
       expect([...await stream.read(1)]).toEqual([0x20]);
       // Within 10 s of the first, more bytes bring no marker; after it, they do.
       await stream.writeAll(new Uint8Array(2048));
-      await Bun.sleep(20);
+      await waitFor(() => side.received.bytes >= 4096);
       side.clock.advance(10_000);
       await stream.writeAll(new Uint8Array(2048));
       expect([...await stream.read(1)]).toEqual([0x20]);

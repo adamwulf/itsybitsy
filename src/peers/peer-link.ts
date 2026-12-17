@@ -1420,13 +1420,15 @@ export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader
   const verifyClient = transfer?.verifyClient && (() => {
     try { transfer.verifyClient!(); } catch (err) { gone.abort(err); throw err; }
   });
+  let finAttempted = false;
   return clientExchange(conn, encodeFrameHeader(header), payload => decodeReply(payload, {
     successFirst: true,
-    // Success only after the receipt newline (the body and FIN were in), for
-    // the head sent, kept under the hidden ref. Anything else after FIN is
+    // Success only once this side has sent the whole body and attempted FIN,
+    // after the receipt newline (the receiver had the body and FIN), for the
+    // head sent, kept under the hidden ref. Anything else after FIN is
     // malformed, so its outcome is unknown.
     success: reply => {
-      if (payload[0] !== BODY_RECEIVED[0] || reply.op !== MOVE_BUNDLE_OP || reply.ok !== true) return NOT_SUCCESS;
+      if (!finAttempted || payload[0] !== BODY_RECEIVED[0] || reply.op !== MOVE_BUNDLE_OP || reply.ok !== true) return NOT_SUCCESS;
       const carried = parseCarriedCommits(reply, header.id);
       return carried && carried.ref !== null && carried.head === head ? carried : NOT_SUCCESS;
     },
@@ -1434,6 +1436,7 @@ export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader
     malformed: "Malformed move-bundle reply",
   }), {
     ...transfer, verifyClient, signal: AbortSignal.any([...transfer?.signal ? [transfer.signal] : [], gone.signal]),
+    onFinAttempt: () => { finAttempted = true; },
     setTimer, filesDir, files: [{ size: header.size } as AttachmentEntry],
     // The receiver's markers while the body arrives: at most one per received chunk.
     replyProgress: { byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 1, idleTimeoutMs: IDLE_TIMEOUT_MS },
@@ -1698,6 +1701,8 @@ export interface OutgoingTransfer {
    * has them.
    */
   onSent?: () => void;
+  /** Called as the request's FIN is attempted, before the transport accepts it: every body byte has been written. */
+  onFinAttempt?: () => void;
 }
 
 interface ClientOptions extends OutgoingTransfer {
@@ -1859,6 +1864,7 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [head
     signal.throwIfAborted();
     options.verifyClient?.();
     attemptedFin = true;
+    options.onFinAttempt?.();
     await io(() => active.finish());
     sendDone = true;
     options.onSent?.();
@@ -2768,6 +2774,7 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           // The native write itself, until it settles: no other write starts behind it.
           let marking: Promise<void> | undefined;
           let markFailed = false;
+          let markStalled = false;
           const mark = (bytes: number) => {
             const at = now();
             if (marking || markFailed || at < nextMarkAt || bytes - markedAt < 1024) return;
@@ -2781,10 +2788,11 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           // starts; one that does not within the idle timeout is a reply path
           // that stalled, and the stream is given up rather than written into.
           const afterMarker = async () => {
-            if (marking && !await settledWithinGrace(marking, deps, IDLE_TIMEOUT_MS)) {
+            if (!markStalled && marking && !await settledWithinGrace(marking, deps, IDLE_TIMEOUT_MS)) {
+              markStalled = true;
               void stream.cancel().catch(() => {});
-              throw new Error("The reply stream stalled");
             }
+            if (markStalled) throw new Error("The reply stream stalled");
           };
           try {
             // The ref changes only while the pairing holds (receiveMoveBundle asks
@@ -2799,8 +2807,14 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
             deps.log(`peer link: ${singleLine(acceptedPeerName)} carried the commits of ${header.id} into ${header.repo} (${carried.head.slice(0, 10)})`);
           } catch (err) {
             transfer?.failed(err);
-            // The refusal follows a marker write still under way, never inside it.
+            // The refusal follows a marker write still under way, never inside
+            // it. A stream already given up for a stalled marker gets none: it
+            // ends here, and frees the slot.
             await afterMarker().catch(() => {});
+            if (markStalled) {
+              deps.log(`peer link: move-bundle from ${from} failed: The reply stream stalled`);
+              return;
+            }
             throw err;
           } finally { slot.busy = false; }
         } else if (op === AGENT_TYPE_PUBLISH_OP) {

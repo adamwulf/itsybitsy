@@ -9,10 +9,10 @@ import { directoryIdentity, hasGitWorktreeBacklink, matchesLiveLaunch, registere
 import { metadataRealpath, orderedEntryMatches, prepareAccessTable, resolvePathsConfig, type PathsConfig } from "../sandbox";
 import { isSandboxedProcess } from "../sandbox-detect";
 import { isAgentLaunchCommand, isAgentTmuxSession, matchWorktreeCaller, SHARED_CODEX_LAUNCH_ENV } from "../runtime-names";
-import { humanSendTerminalDenial, isLocalSystemPaneCaller, isSystemPaneCaller, TMUX_SEND_DENIAL } from "./remote-start-caller";
+import { humanSendTerminalDenial, isLocalSystemPaneCaller, isSystemPaneCaller, localPeerOperatorDenial, TMUX_SEND_DENIAL } from "./remote-start-caller";
 
 export const remoteCliCaller = { humanDenial: humanSendTerminalDenial, isSystem: isSystemPaneCaller };
-export const localCliCaller = { isSystem: isLocalSystemPaneCaller };
+export const localCliCaller = { isSystem: isLocalSystemPaneCaller, peerOperatorDenial: localPeerOperatorDenial };
 
 export type VerifiedSendCaller = { kind: "user" } | { kind: "system" } | { kind: "agent"; caller: ResolvedCallerContext };
 

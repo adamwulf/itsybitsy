@@ -59,29 +59,26 @@ export async function loadLayerPermissions(layerName: string): Promise<Permissio
  * are silently dropped (a layer can never override the floor). Result is
  * deduplicated.
  *
- * `ensureAgentTypesDir` is invoked first so embedded layer files are
- * present on disk before any layer load attempt.
+ * Launch setup populates missing defaults before loading layers. Runtime
+ * authorization can load the existing layers without installing files.
  */
 export async function buildLayeredPermissions(opts: {
   hardcodedAllow: string[];
   hardcodedDeny: string[];
   layerNames: string[];
+  initialize?: boolean;
 }): Promise<{ allow: string[]; deny: string[] }> {
-  try {
-    await ensureAgentTypesDir();
-  } catch {
-    // If this fails, fall through — loadLayerPermissions logs and returns empty
-  }
-
-  // Same first-run idempotent populate pattern as ensureAgentTypesDir, but
-  // for `/respawn` and `/restart` slash commands shipped with itsybitsy.
-  // Missing files are written; existing files are left alone so user edits
-  // survive upgrades. Failures are non-fatal — slash commands are a UX
-  // convenience, not a hard requirement.
-  try {
-    await ensureSlashCommands();
-  } catch (err) {
-    logWarning(`Warning: failed to ensure slash commands: ${err instanceof Error ? err.message : String(err)}`);
+  if (opts.initialize !== false) {
+    try {
+      await ensureAgentTypesDir();
+    } catch {
+      // If this fails, loadLayerPermissions logs and returns empty.
+    }
+    try {
+      await ensureSlashCommands();
+    } catch (err) {
+      logWarning(`Warning: failed to ensure slash commands: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   const layerPerms = await Promise.all(opts.layerNames.map(loadLayerPermissions));

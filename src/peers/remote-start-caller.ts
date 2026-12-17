@@ -70,7 +70,9 @@ async function hasControllingTerminal(): Promise<boolean> {
   } catch { return false; }
 }
 
-async function classifyCaller(signal: AbortSignal, input: DashboardCaller | undefined, mode: "start" | "remote-send" | "local-send"): Promise<string | null> {
+type CallerMode = "start" | "remote-send" | "local-send" | "local-peer";
+
+async function classifyCaller(signal: AbortSignal, input: DashboardCaller | undefined, mode: CallerMode): Promise<string | null> {
   const unverified = "Cannot verify the dashboard caller’s agent metadata for remote starts";
   try {
     const { stdinTTY, stdoutTTY, stderrTTY, hasControllingTerminal: controllingTTY, env, cwd, resolveCaller, pid, processes: readers = processAncestry } = input ?? {
@@ -79,9 +81,12 @@ async function classifyCaller(signal: AbortSignal, input: DashboardCaller | unde
       cwd: process.cwd(), pid: process.pid, resolveCaller: resolveDashboardCaller,
     };
     const humanSend = mode !== "start";
-    const interactive = humanSend ? stdoutTTY === true || stderrTTY === true || await controllingTTY?.() : stdinTTY === true && stdoutTTY === true;
-    if (!interactive) return "Remote starts require an interactive terminal";
-    if (mode !== "local-send" && env.TMUX !== undefined) return mode === "start" ? TMUX_START_DENIAL : TMUX_SEND_DENIAL;
+    const local = mode === "local-send" || mode === "local-peer";
+    if (mode !== "local-peer") {
+      const interactive = humanSend ? stdoutTTY === true || stderrTTY === true || await controllingTTY?.() : stdinTTY === true && stdoutTTY === true;
+      if (!interactive) return "Remote starts require an interactive terminal";
+    }
+    if (!local && env.TMUX !== undefined) return mode === "start" ? TMUX_START_DENIAL : TMUX_SEND_DENIAL;
     const ancestors = await readAncestors(pid, readers, signal);
     if (!ancestors) return "Cannot verify dashboard process ancestry for remote starts";
     for (const { names } of ancestors.values()) {
@@ -92,7 +97,7 @@ async function classifyCaller(signal: AbortSignal, input: DashboardCaller | unde
     // running the ordinary caller resolver's synchronous process probes.
     const caller = await resolveCaller(cwd, new Set(ancestors.keys()), {
       ...(humanSend && { humanSend }),
-      ...(mode === "local-send" && { localCheckout: true }),
+      ...(local && { localCheckout: true }),
       identityCurrent: (pid, epoch) => {
         const ancestor = ancestors.get(pid);
         return ancestor?.started != null && epoch !== undefined
@@ -116,7 +121,7 @@ const startupClock = {
 };
 
 /** One startup decision, including process and filesystem reads, under one deadline. */
-async function terminalCallerDenial(input: DashboardCaller | undefined, clock: typeof startupClock, mode: "start" | "remote-send" | "local-send"): Promise<string | null> {
+async function terminalCallerDenial(input: DashboardCaller | undefined, clock: typeof startupClock, mode: CallerMode): Promise<string | null> {
   const timeout = "Remote starts are disabled because checking the dashboard caller timed out";
   const timeoutMs = 2_000;
   const deadline = clock.now() + timeoutMs;
@@ -140,6 +145,11 @@ export function remoteStartDenialAtStartup(input?: DashboardCaller, clock = star
 
 export function humanSendTerminalDenial(input?: DashboardCaller, mode: "remote-send" | "local-send" = "remote-send"): Promise<string | null> {
   return terminalCallerDenial(input, startupClock, mode);
+}
+
+/** Peer administration can be scripted, and the dashboard starts attach in tmux. */
+export function localPeerOperatorDenial(input?: DashboardCaller): Promise<string | null> {
+  return terminalCallerDenial(input, startupClock, "local-peer");
 }
 
 /** A cwd under the coordinator home identifies @system only inside its live pane's process tree. */

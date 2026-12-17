@@ -171,7 +171,7 @@ async function installFixtureCallerEvidence(config: CliDriverConfig, block: (vio
   });
   const { remoteCliCaller } = await import("./peers/peer-outbox");
   const { localCliCaller } = await import("./peers/send-caller");
-  const { humanSendTerminalDenial, remoteStartDenialAtStartup, isLocalSystemPaneCaller, isSystemPaneCaller } = await import("./peers/remote-start-caller");
+  const { humanSendTerminalDenial, remoteStartDenialAtStartup, isLocalSystemPaneCaller, isSystemPaneCaller, localPeerOperatorDenial } = await import("./peers/remote-start-caller");
   const terminalInput = (): NonNullable<Parameters<typeof humanSendTerminalDenial>[0]> => {
     const terminal = config.ancestry?.terminal;
     return {
@@ -202,6 +202,7 @@ async function installFixtureCallerEvidence(config: CliDriverConfig, block: (vio
     isSystemPaneCaller(ancestry().pid, registeredSystemPane, systemAncestry);
   localCliCaller.isSystem = () => isLocalSystemPaneCaller(config.ancestry?.pid ?? 300, registeredSystemPane,
     async () => config.ancestry?.localSystemPanePid ?? null, systemAncestry);
+  localCliCaller.peerOperatorDenial = () => localPeerOperatorDenial(terminalInput());
   setNewAgentNoWorktreeCallerResolver(resolver);
   setBoundNoWorktreeCallerResolver(resolver);
   setNoWorktreeRepoRootsLoader(async () => {

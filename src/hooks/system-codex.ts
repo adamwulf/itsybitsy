@@ -32,7 +32,7 @@ async function systemContext(source: unknown, home: string): Promise<string> {
 }
 
 async function loadSystemPolicy(home: string): Promise<PathCheckContext> {
-  const { permissions } = await buildSystemCoordinatorSettings();
+  const { permissions } = await buildSystemCoordinatorSettings({ initialize: false });
   const { access, toolsIgnoringPaths } = await buildSystemHookPolicy(userHome());
   return {
     agentId: SYSTEM_AGENT_ID,
@@ -72,7 +72,7 @@ function systemCodexProtectedOperationDenial(verb: string): string | null {
 export async function assertSystemCodexCommand(verb: string, args: readonly string[]): Promise<void> {
   const protectedOperation = systemCodexProtectedOperationDenial(verb);
   if (protectedOperation) throw new Error(protectedOperation);
-  const { permissions } = await buildSystemCoordinatorSettings();
+  const { permissions } = await buildSystemCoordinatorSettings({ initialize: false });
   if (deniesLiteralIbCommand(["ib", ...args], permissions.deny)) {
     throw new Error("Tool denied by system coordinator permissions");
   }

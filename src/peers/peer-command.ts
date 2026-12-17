@@ -27,19 +27,18 @@ export const PEER_USAGE =
 
 /** Backstop shell hooks when a helper invokes ib with expanded arguments. */
 export async function assertPeerCommandAccess(args: readonly string[]): Promise<void> {
-  const { resolveCallerAgentContext } = await import("../ib-commands");
-  const { localCliCaller, localHumanInCheckout } = await import("./send-caller");
-  const cwd = process.cwd();
-  const caller = await resolveCallerAgentContext(cwd, { includeWorktreePids: true });
-  if (caller && !await localHumanInCheckout(cwd, caller)) {
-    throw new Error("Only the user can run ib peer from this agent.");
+  const { localCliCaller } = await import("./send-caller");
+  if (!await localCliCaller.isSystem()) {
+    if (await localCliCaller.peerOperatorDenial() !== null) {
+      throw new Error("Only the user can run ib peer from this caller.");
+    }
+    return;
   }
-  if (!await localCliCaller.isSystem()) return;
   if (!isReadOnlyPeerCommand(args)) {
     throw new Error("Only the user can run this form of ib peer. The system coordinator may run exactly ib peer list.");
   }
   const { buildSystemCoordinatorSettings } = await import("../coordinator");
-  const { permissions } = await buildSystemCoordinatorSettings();
+  const { permissions } = await buildSystemCoordinatorSettings({ initialize: false });
   if (deniesLiteralIbCommand(["ib", "peer", ...args], permissions.deny)) {
     throw new Error("Tool denied by system coordinator permissions");
   }

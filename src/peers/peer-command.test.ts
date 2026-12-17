@@ -92,7 +92,7 @@ describe("ib peer (CLI)", () => {
     const repo = await cli.addRepo("agent-peer-access");
     const { sessionCwd } = await cli.addAgent(repo, "peer-worker");
     for (const [args, options] of [
-      [["list"], { cwd: sessionCwd, ancestry: { ...ancestry, terminal: "agent" as const } }],
+      [["list"], { cwd: sessionCwd, ancestry: { ...ancestry, systemPanePid: undefined, terminal: "agent" as const } }],
       [["id"], { cwd, ancestry }],
       [["list", "--unknown"], { cwd, ancestry }],
     ] as const) {

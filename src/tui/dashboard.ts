@@ -3900,11 +3900,12 @@ export class DashboardComponent implements Component {
       }
     }
 
-    // A panel whose editor is off screen has only its pane stop (§13.4). Drop an
-    // input/send sub-focus left from before its view changed (`p` from [Send]
-    // to the coordinator's DASHBOARD, `d` to DIFF), so going back to that view
-    // never finds the hidden draft armed. The draft itself is kept.
-    if (this.focusManager.subFocus !== "pane" && !this.hasSubFocusEditor(this.focusManager.current())) {
+    // In a view that cannot show the focused panel's editor, the panel has only
+    // its pane stop (§13.4). Drop an input/send sub-focus left from before the
+    // view changed (`p` from [Send] to the coordinator's DASHBOARD, `d` to
+    // DIFF), so going back to that view never finds the hidden draft armed.
+    // The draft itself is kept.
+    if (this.focusManager.subFocus !== "pane" && !this.editorInView(this.focusManager.current())) {
       this.focusManager.setSubFocus("pane");
     }
 
@@ -4273,18 +4274,29 @@ export class DashboardComponent implements Component {
   }
 
   /**
-   * Whether the current view can show `target`'s pane → input → [Send]
-   * sub-focus editor (§13.4) and it accepts text. (The coordinators draw
-   * their field only past pane sub-focus; the view still counts as showing
-   * it.) handleInput routes keys to an editor only while this holds, and
-   * movePanelFocus enters a panel backward at [Send] only then, so a hidden
-   * draft can never be typed into or submitted. Mirrors render(): a local
-   * agent's input field is hidden in TREE, in the
-   * full-width modes and under a team channel; a peer agent's in TREE and its
-   * full-width modes; the system coordinator's outside its TMUX view; the
-   * repo coordinator's outside REPO.
+   * Whether `target`'s pane → input → [Send] sub-focus editor (§13.4) takes
+   * keys: the current view can show it (editorInView) and, for the system
+   * coordinator, its session has polled. handleInput routes keys to an editor
+   * only while this holds, and movePanelFocus enters a panel backward at
+   * [Send] only then.
    */
   private hasSubFocusEditor(target: FocusTarget): boolean {
+    return this.editorInView(target) && (target !== "coordinator" || this.coordinatorPane.hasPolled);
+  }
+
+  /**
+   * Whether the current view can show `target`'s input field and it accepts
+   * text. (The coordinators draw their field only past pane sub-focus; the
+   * view still counts as showing it.) Mirrors render(): a local agent's field
+   * is hidden in TREE, in the full-width modes and under a team channel; a
+   * peer agent's in TREE and its full-width modes; the system coordinator's
+   * outside its TMUX view; the repo coordinator's outside REPO. In such a view
+   * handleInput drops a leftover input/send sub-focus to pane, so returning
+   * finds no hidden draft armed. A not-yet-polled coordinator session is not
+   * a view change: `/restart` resets it while the field stays on screen, and
+   * the user stays in the input.
+   */
+  private editorInView(target: FocusTarget): boolean {
     switch (target) {
       case "active-agent":
         if (this.teamChannelVisible || this.expandedAgentsTreeVisible) return false;
@@ -4292,7 +4304,7 @@ export class DashboardComponent implements Component {
         return !!this.agentTree.selectedAgent && !FULL_WIDTH_MODES.has(this.rightPane.mode);
       case "coordinator":
         return this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected
-          && this.coordinatorPane.hasPolled && this.coordinatorViewMode === "TMUX";
+          && this.coordinatorViewMode === "TMUX";
       case "repo-coordinator":
         return this.rightPane.mode === "REPO" && !!this.rightPane.repoCoordinatorAgent;
       default:

@@ -3699,6 +3699,44 @@ describe("DashboardComponent right pane and navigation features", () => {
     }
   });
 
+  test("REPO draws the coordinator's [Send] from the current focus, on the same frame", () => {
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult(1));
+    const origRows = process.stdout.rows;
+    Object.defineProperty(process.stdout, "rows", { value: 30, writable: true, configurable: true });
+    try {
+      dashboard = makeDashboard();
+      const coord = _makeAgent({ id: "app", repoPath: "/x/app", repoName: "app" });
+      coord.meta.agentType = "repo-coordinator";
+      dashboard.watcher = {
+        lastDetectedAgents: [coord],
+        lastLiveTmuxSessions: new Set<string>(),
+        lastTmuxPanePids: new Map(),
+        healthReports: new Map(),
+        refresh: () => {},
+        updateRepos: () => {},
+        recheckHealth: () => {},
+      } as unknown as DashboardComponent["watcher"];
+      dashboard.onUpdate([coord], [makeFlatRepoHeader("app", "/x/app")], []);
+      dashboard.agentTree.selectByRepoPath("/x/app");
+      dashboard.syncSelectedAgent();
+      expect(dashboard.rightPane.mode).toBe("REPO");
+      expect(dashboard.focus).toBe("agent-tree");
+      const highlighted = `${BOLD}${GREEN}[Send]`;
+
+      dashboard.handleInput("\x1b[Z"); // agent-tree → repo-coordinator (wrap), at [Send]
+      expect(dashboard.focus).toBe("repo-coordinator");
+      expect(dashboard.subFocus).toBe("send");
+      expect(dashboard.render(160).join("\n")).toContain(highlighted);
+
+      dashboard.handleInput("\t"); // [Send] → agent-tree
+      expect(dashboard.focus).toBe("agent-tree");
+      expect(dashboard.render(160).join("\n")).not.toContain(highlighted);
+    } finally {
+      Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
+      tmuxPollerSpawnCtx.reset();
+    }
+  });
+
   test("the per-repo coordinator field sends to its coordinator and resolves whether the send was accepted", async () => {
     const sends: Array<[string, string]> = [];
     let accept = true;
@@ -6808,6 +6846,30 @@ describe("input field integration", () => {
     }
   });
 
+  for (const mode of ["TREE", "DENIALS"] as const) {
+    test(`Tab and Shift-Tab skip a local agent's editor that ${mode} hides`, () => {
+      const dashboard = makeDashboard();
+      const agent = makeAgent("agent-a", "/repos/test");
+      dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+      dashboard.handleInput("\t"); // info
+      dashboard.handleInput("\t"); // active-agent (pane)
+      dashboard.handleInput("\t"); // pane → input
+      dashboard.handleInput("h");
+      dashboard.handleInput("\t"); // input → send
+      dashboard.handleInput("\t"); // send → right-pane
+      dashboard.jumpToMode(mode);
+
+      // The draft is off screen: Shift-Tab must not arm its [Send].
+      dashboard.handleInput("\x1b[Z");
+      expect(dashboard.focus).toBe("active-agent");
+      expect(dashboard.subFocus).toBe("pane");
+      // Nor does Tab stop at the hidden input.
+      dashboard.handleInput("\t");
+      expect(dashboard.focus).toBe("right-pane");
+      expect(dashboard.inputField.getText()).toBe("h");
+    });
+  }
+
   test("Shift-Tab into active-agent with no agent selected stays at pane sub-focus", () => {
     const dashboard = makeDashboard();
     dashboard.handleInput("\x1b[Z"); // agent-tree → right-pane (wrap)
@@ -7214,6 +7276,18 @@ describe("coordinator input field (Phase 49)", () => {
     expect(dashboard.subFocus).toBe("send");
     dashboard.handleInput("\x1b[Z");
     expect(dashboard.subFocus).toBe("input");
+  });
+
+  test("Tab and Shift-Tab skip the coordinator's editor in its DASHBOARD view", () => {
+    const dashboard = setupCoordinatorDashboard();
+    dashboard.handleInput("p"); // TMUX → DASHBOARD: the input field is not drawn
+    expect(dashboard.coordinatorViewMode).toBe("DASHBOARD");
+
+    dashboard.handleInput("\x1b[Z"); // agent-tree → coordinator (wrap)
+    expect(dashboard.focus).toBe("coordinator");
+    expect(dashboard.subFocus).toBe("pane");
+    dashboard.handleInput("\t"); // no hidden input stop
+    expect(dashboard.focus).toBe("agent-tree");
   });
 
   test("coordinator input field renders in main area when in input sub-focus", () => {

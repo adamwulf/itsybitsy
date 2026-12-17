@@ -4256,20 +4256,26 @@ export class DashboardComponent implements Component {
   }
 
   /**
-   * Whether `target` currently routes Tab through its pane → input → [Send]
-   * sub-focus editor (§13.4). handleInput gates each editor on this, and
-   * movePanelFocus uses it to enter a panel backward at [Send].
+   * Whether `target`'s pane → input → [Send] sub-focus editor (§13.4) is on
+   * screen and accepts text. handleInput routes keys to an editor only while
+   * this holds, and movePanelFocus enters a panel backward at [Send] only
+   * then, so a hidden draft can never be typed into or submitted. Mirrors
+   * render(): a local agent's input field is hidden in TREE, in the
+   * full-width modes and under a team channel; a peer agent's in TREE and its
+   * full-width modes; the system coordinator's outside its TMUX view; the
+   * repo coordinator's outside REPO.
    */
   private hasSubFocusEditor(target: FocusTarget): boolean {
     switch (target) {
       case "active-agent":
-        return (this.rightPane.mode !== "TREE" && !!remoteMessageTarget(this.remoteSelection))
-          || (!this.remoteSelection && !!this.agentTree.selectedAgent);
+        if (this.teamChannelVisible || this.expandedAgentsTreeVisible) return false;
+        if (this.remoteSelection) return !!remoteMessageTarget(this.remoteSelection) && !this.remoteFullWidthVisible;
+        return !!this.agentTree.selectedAgent && !FULL_WIDTH_MODES.has(this.rightPane.mode);
       case "coordinator":
-        return this.activeSelectionSource === "agents"
-          && this.agentTree.isSystemCoordinatorSelected && this.coordinatorPane.hasPolled;
+        return this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected
+          && this.coordinatorPane.hasPolled && this.coordinatorViewMode === "TMUX";
       case "repo-coordinator":
-        return !!this.rightPane.repoCoordinatorAgent;
+        return this.rightPane.mode === "REPO" && !!this.rightPane.repoCoordinatorAgent;
       default:
         return false;
     }
@@ -4567,6 +4573,14 @@ export class DashboardComponent implements Component {
     let mainLines: string[];
     // Reset agentless before branching; only the TMUX branch sets it true
     this.coordinatorPane.agentless = false;
+    // The repo coordinator's input field draws inside the right pane (REPO
+    // mode), so its state must be set before any branch below renders it.
+    const isRepoCoordFocused = this.focusManager.current() === "repo-coordinator";
+    const repoCoordSf = this.focusManager.subFocus;
+    this.repoCoordinatorInputField.active = isRepoCoordFocused && repoCoordSf !== "pane";
+    this.repoCoordinatorInputField.setFocusState(isRepoCoordFocused && repoCoordSf === "send" ? "send" : "text");
+    this.rightPane.repoCoordinatorInputField = this.repoCoordinatorInputField;
+    this.rightPane.repoCoordinatorFocused = isRepoCoordFocused;
     // §17.3 / §17.4: when a team anchor is the EFFECTIVE selection (Teams panel
     // focused + a team header selected), the main area renders the team CHAT on
     // the left and the team LOG on the right — using the existing split-pane
@@ -4816,13 +4830,6 @@ export class DashboardComponent implements Component {
       this.coordinatorInputField.setFocusState(isCoordFocused && coordSf === "send" ? "send" : "text");
     }
 
-    // Set repo coordinator input field state
-    const isRepoCoordFocused = this.focusManager.current() === "repo-coordinator";
-    const repoCoordSf = this.focusManager.subFocus;
-    this.repoCoordinatorInputField.active = isRepoCoordFocused && repoCoordSf !== "pane";
-    this.repoCoordinatorInputField.setFocusState(isRepoCoordFocused && repoCoordSf === "send" ? "send" : "text");
-    this.rightPane.repoCoordinatorInputField = this.repoCoordinatorInputField;
-    this.rightPane.repoCoordinatorFocused = isRepoCoordFocused;
     const sidebarLines = this.sidebar.render(sidebarW);
     lines.push(...mergeSidebarAndMain(sidebarLines, mainLines, availableHeight + 1, mainWidth, sidebarW));
 

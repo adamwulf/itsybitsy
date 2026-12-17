@@ -2483,7 +2483,9 @@ When the `coordinator` or `active-agent` panel has focus, an input field appears
 
 #### Sub-Focus States
 
-Panels with input fields (`active-agent`, `coordinator`, `repo-coordinator`) use a three-level sub-focus system. When Tab moves focus to one of these panels, it enters **pane** sub-focus first — the input field is visible but inactive (no cursor), and all dashboard shortcuts work normally. When Shift-Tab moves focus to one of these panels from the next panel, it enters **send** sub-focus, so Shift-Tab retraces Tab's path exactly. A panel whose input field is not in use (no agent selected) is entered at **pane** either way.
+Panels with input fields (`active-agent`, `coordinator`, `repo-coordinator`) use a three-level sub-focus system. When Tab moves focus to one of these panels, it enters **pane** sub-focus first — the input field is visible but inactive (no cursor), and all dashboard shortcuts work normally. When Shift-Tab moves focus to one of these panels from the next panel, it enters **send** sub-focus, so Shift-Tab retraces Tab's path exactly.
+
+The input and send stops exist only while the input field is on screen and accepts text. Otherwise the panel has only its **pane** stop: Tab and Shift-Tab pass through it, and keys go to the dashboard, so a hidden draft is never typed into or submitted. The `active-agent` field is hidden when no agent or peer row that takes messages is selected (a peer repo header takes none), in TREE, in the full-width modes (DENIALS, ERRORS, DIFF, QUESTIONS, REPO) and while a team channel shows; a peer coordinator's field shows in every mode but TREE. The system coordinator's field is hidden outside its TMUX view, and a repo coordinator's outside REPO.
 
 | Sub-focus | Input field state | Keyboard routing | Tab action | Shift-Tab action |
 |-----------|-------------------|------------------|------------|------------------|

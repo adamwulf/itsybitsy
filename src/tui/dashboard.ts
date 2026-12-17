@@ -2704,10 +2704,15 @@ export class DashboardComponent implements Component {
     this.tui?.requestRender();
   }
 
+  /** Below the minimum terminal size render() draws only its resize warning. */
+  private get terminalTooSmall(): boolean {
+    return (process.stdout.rows || MIN_TERMINAL_HEIGHT) < MIN_TERMINAL_HEIGHT
+      || (process.stdout.columns || MIN_TERMINAL_WIDTH) < MIN_TERMINAL_WIDTH;
+  }
+
   private get visibleCapture(): "agent" | "system" | "repo" | "remote" | null {
     if (this._dialog || this.teamChannelVisible || this.expandedAgentsTreeVisible) return null;
-    if ((process.stdout.rows || MIN_TERMINAL_HEIGHT) < MIN_TERMINAL_HEIGHT
-      || (process.stdout.columns || MIN_TERMINAL_WIDTH) < MIN_TERMINAL_WIDTH) return null;
+    if (this.terminalTooSmall) return null;
     if (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected) {
       return this.coordinatorViewMode === "TMUX" && this.coordinatorPane.displayHeight > 0 ? "system" : null;
     }
@@ -3895,6 +3900,14 @@ export class DashboardComponent implements Component {
       }
     }
 
+    // A panel whose editor is off screen has only its pane stop (§13.4). Drop an
+    // input/send sub-focus left from before its view changed (`p` from [Send]
+    // to the coordinator's DASHBOARD, `d` to DIFF), so going back to that view
+    // never finds the hidden draft armed. The draft itself is kept.
+    if (this.focusManager.subFocus !== "pane" && !this.hasSubFocusEditor(this.focusManager.current())) {
+      this.focusManager.setSubFocus("pane");
+    }
+
     // When active-agent panel is focused, use three-level sub-focus: pane → input → send.
     // In 'pane' sub-focus, dashboard shortcuts work normally. In 'input', the input field
     // captures all input. In 'send', Enter submits and other keys fall through. (SPEC §13.4)
@@ -4247,20 +4260,26 @@ export class DashboardComponent implements Component {
    * Move focus to the next (+1) or previous (-1) panel. Tab walks a panel with
    * an editor pane → input → [Send] → next panel, so Shift-Tab into such a panel
    * lands on its last stop, [Send], and retraces that path exactly (§13.4).
+   * Never under the too-small warning, which hides every editor: Enter must
+   * not submit a draft the user cannot see. That check stays out of
+   * hasSubFocusEditor, so typing on through a resize still fills the draft
+   * instead of firing dashboard shortcuts.
    */
   private movePanelFocus(delta: 1 | -1): void {
     this.focusManager.cycle(delta);
-    if (delta === -1 && this.hasSubFocusEditor(this.focusManager.current())) {
+    if (delta === -1 && !this.terminalTooSmall && this.hasSubFocusEditor(this.focusManager.current())) {
       this.focusManager.setSubFocus("send");
     }
   }
 
   /**
-   * Whether `target`'s pane → input → [Send] sub-focus editor (§13.4) is on
-   * screen and accepts text. handleInput routes keys to an editor only while
-   * this holds, and movePanelFocus enters a panel backward at [Send] only
-   * then, so a hidden draft can never be typed into or submitted. Mirrors
-   * render(): a local agent's input field is hidden in TREE, in the
+   * Whether the current view can show `target`'s pane → input → [Send]
+   * sub-focus editor (§13.4) and it accepts text. (The coordinators draw
+   * their field only past pane sub-focus; the view still counts as showing
+   * it.) handleInput routes keys to an editor only while this holds, and
+   * movePanelFocus enters a panel backward at [Send] only then, so a hidden
+   * draft can never be typed into or submitted. Mirrors render(): a local
+   * agent's input field is hidden in TREE, in the
    * full-width modes and under a team channel; a peer agent's in TREE and its
    * full-width modes; the system coordinator's outside its TMUX view; the
    * repo coordinator's outside REPO.

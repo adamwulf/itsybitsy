@@ -2485,7 +2485,13 @@ When the `coordinator` or `active-agent` panel has focus, an input field appears
 
 Panels with input fields (`active-agent`, `coordinator`, `repo-coordinator`) use a three-level sub-focus system. When Tab moves focus to one of these panels, it enters **pane** sub-focus first — the input field is visible but inactive (no cursor), and all dashboard shortcuts work normally. When Shift-Tab moves focus to one of these panels from the next panel, it enters **send** sub-focus, so Shift-Tab retraces Tab's path exactly.
 
-The input and send stops exist only while the input field is on screen and accepts text. Otherwise the panel has only its **pane** stop: Tab and Shift-Tab pass through it, and keys go to the dashboard, so a hidden draft is never typed into or submitted. The `active-agent` field is hidden when no agent or peer row that takes messages is selected (a peer repo header takes none), in TREE, in the full-width modes (DENIALS, ERRORS, DIFF, QUESTIONS, REPO) and while a team channel shows; a peer coordinator's field shows in every mode but TREE. The system coordinator's field is hidden outside its TMUX view, and a repo coordinator's outside REPO.
+The input and send stops exist only while the current view can show the panel's input field and it accepts text. The agent panel draws its field at every sub-focus. The two coordinator panels draw theirs only at **input** and **send**, so at **pane** their field is not yet on screen, but its stops still exist. In a view that cannot show the field, the panel has only its **pane** stop: Tab and Shift-Tab pass through it and keys go to the dashboard, so a hidden draft is never typed into or submitted. A sub-focus of **input** or **send** left over when the view changes, such as `p` from **send** to the coordinator's DASHBOARD view or `d` from **send** to DIFF, drops to **pane** at the next key; the draft is kept. The views that cannot show the field are listed below.
+
+- `active-agent`: no agent or message-taking peer row is selected (a peer repo header takes no messages), TREE, the full-width modes (DENIALS, ERRORS, DIFF, QUESTIONS, REPO), and a team channel. A peer coordinator's field shows in every mode but TREE.
+- `coordinator` (system): any view but TMUX.
+- `repo-coordinator`: any mode but REPO.
+
+While the terminal is below its minimum size, the dashboard draws only its resize warning. Shift-Tab then enters these panels at **pane**, never at **send**. Key routing is unchanged, so typing on through a resize still goes to the draft.
 
 | Sub-focus | Input field state | Keyboard routing | Tab action | Shift-Tab action |
 |-----------|-------------------|------------------|------------|------------------|
@@ -2506,7 +2512,7 @@ The input field takes 3 lines of vertical space: top separator, input line, bott
 
 When a panel with an input field has focus, routing depends on the sub-focus state:
 
-**pane sub-focus** (default when Tab gives the panel focus; Shift-Tab gives it focus at **send**):
+**pane sub-focus** (default when Tab gives the panel focus; Shift-Tab gives it focus at **send** when the view can show the input field, §13.4):
 - All dashboard keybindings work normally (`[`/`]` resize, `j`/`k` navigate, `p`/`n` cycle pane modes, action keys)
 - Tab enters **input** sub-focus; Shift+Tab moves to the previous panel
 

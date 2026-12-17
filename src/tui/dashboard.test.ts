@@ -6870,6 +6870,30 @@ describe("input field integration", () => {
     });
   }
 
+  test("Shift-Tab enters active-agent at pane, not [Send], under the too-small warning", () => {
+    const dashboard = makeDashboard();
+    const agent = makeAgent("agent-a", "/repos/test");
+    dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+    dashboard.handleInput("\t"); // info
+    dashboard.handleInput("\t"); // active-agent (pane)
+    dashboard.handleInput("\t"); // pane → input
+    dashboard.handleInput("h");
+    dashboard.handleInput("\t"); // input → send
+    dashboard.handleInput("\t"); // send → right-pane
+
+    const origColumns = process.stdout.columns;
+    Object.defineProperty(process.stdout, "columns", { value: MIN_TERMINAL_WIDTH - 10, writable: true, configurable: true });
+    try {
+      expect(stripAnsi(dashboard.render(MIN_TERMINAL_WIDTH - 10).join("\n"))).toContain("Terminal too small");
+      dashboard.handleInput("\x1b[Z"); // right-pane → active-agent
+      expect(dashboard.focus).toBe("active-agent");
+      expect(dashboard.subFocus).toBe("pane");
+      expect(dashboard.inputField.getText()).toBe("h");
+    } finally {
+      Object.defineProperty(process.stdout, "columns", { value: origColumns, writable: true, configurable: true });
+    }
+  });
+
   test("Shift-Tab into active-agent with no agent selected stays at pane sub-focus", () => {
     const dashboard = makeDashboard();
     dashboard.handleInput("\x1b[Z"); // agent-tree → right-pane (wrap)
@@ -7288,6 +7312,24 @@ describe("coordinator input field (Phase 49)", () => {
     expect(dashboard.subFocus).toBe("pane");
     dashboard.handleInput("\t"); // no hidden input stop
     expect(dashboard.focus).toBe("agent-tree");
+  });
+
+  test("[Send] left armed when the DASHBOARD view hides it is disarmed, keeping the draft", () => {
+    const dashboard = setupCoordinatorDashboard();
+    tabToCoordinator(dashboard);
+    dashboard.handleInput("\t"); // pane → input
+    for (const ch of "draft") dashboard.handleInput(ch);
+    dashboard.handleInput("\t"); // input → send
+    expect(dashboard.subFocus).toBe("send");
+
+    dashboard.handleInput("p"); // send falls through: TMUX → DASHBOARD
+    expect(dashboard.coordinatorViewMode).toBe("DASHBOARD");
+    dashboard.handleInput("\x1b");
+    dashboard.handleInput("p"); // DASHBOARD → TMUX
+    expect(dashboard.coordinatorViewMode).toBe("TMUX");
+    expect(dashboard.focus).toBe("coordinator");
+    expect(dashboard.subFocus).toBe("pane");
+    expect(dashboard.coordinatorInputField.getText()).toBe("draft");
   });
 
   test("coordinator input field renders in main area when in input sub-focus", () => {

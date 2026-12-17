@@ -577,7 +577,11 @@ const COMMAND_HELP: Record<string, string> = {
     "  --check         Check, and change nothing\n" +
     "  --commits       Check, then carry the agent's commits to the machine that\n" +
     "                  would receive it, as a git bundle over the peer link (no\n" +
-    "                  push or pull); it keeps them as refs/itsybitsy/incoming/<id>\n" +
+    "                  push or pull); it keeps them as refs/itsybitsy/incoming/<id>.\n" +
+    "                  The carry goes ahead even when the check finds problems\n" +
+    "                  that would stop the move itself (a running agent, say):\n" +
+    "                  those are printed after its result. Only a missing\n" +
+    "                  shared commit stops it.\n" +
     "  --              Every word after it is an operand (a machine name that\n" +
     "                  starts with -)",
   rehire:

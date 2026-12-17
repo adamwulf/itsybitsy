@@ -1919,7 +1919,7 @@ Minimum terminal size: **140 columns × 24 rows**.
 - Main area: 79 columns minimum (same as current 80-column minimum for the split pane)
 
 Terminals narrower than 140 columns or shorter than 24 rows display a warning: `[Terminal too small — resize to at least 140×24]`.
-The dashboard discards keyboard input, including input to open dialogs, until the terminal meets both minimums. Ctrl+C can still quit `ib watch`.
+The dashboard hides open dialogs and discards keyboard input until the terminal meets both minimums. Open dialogs reappear with their contents when the terminal fits again. Ctrl+C can still quit `ib watch`.
 
 ---
 
@@ -2492,7 +2492,7 @@ The input and send stops exist only while the current view can show the panel's 
 - `coordinator` (system): any view but TMUX.
 - `repo-coordinator`: any mode but REPO.
 
-While the terminal is below its minimum size, the dashboard draws only its resize warning. Shift-Tab then enters these panels at **pane**, never at **send**. Key routing is unchanged, so typing on through a resize still goes to the draft.
+While the terminal is below its minimum size, the dashboard preserves the draft and ignores keyboard input (§11.5).
 
 | Sub-focus | Input field state | Keyboard routing | Tab action | Shift-Tab action |
 |-----------|-------------------|------------------|------------|------------------|

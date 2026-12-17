@@ -2797,6 +2797,7 @@ export class DashboardComponent implements Component {
       this.overlayHandle = this.tui.showOverlay(this.dialogOverlay, {
         width,
         anchor: "center",
+        visible: dashboardFits,
       });
     }
     this.tui?.requestRender();
@@ -4476,7 +4477,8 @@ export class DashboardComponent implements Component {
     if (!dashboardFits(width, termRows)) {
       // No sidebar is drawn, so no info panel shows: a remote agent's probe waits.
       this.sidebar.infoPanelDrawn = false;
-      return [`${BOLD}${YELLOW}[Terminal too small — resize to at least ${MIN_TERMINAL_WIDTH}×${MIN_TERMINAL_HEIGHT}]${RESET}`];
+      const warning = `${BOLD}${YELLOW}[Terminal too small — resize to at least ${MIN_TERMINAL_WIDTH}×${MIN_TERMINAL_HEIGHT}]${RESET}`;
+      return [truncateToWidth(warning, width, "…")];
     }
 
     const lines: string[] = [];
@@ -5015,6 +5017,7 @@ export function installDashboardInput(tui: TUI, handlers: {
   onInput(data: string): void;
   onQuit(): void;
   filterTerminalResponse(data: string): boolean;
+  typePickerKeyboard: TypePickerKeyboard;
 }): void {
   tui.addInputListener((data) => {
     if (matchesKey(data, Key.ctrl("c"))) {
@@ -5022,9 +5025,10 @@ export function installDashboardInput(tui: TUI, handlers: {
       return undefined;
     }
     if (handlers.filterTerminalResponse(data)) return undefined;
-    if (!dashboardFits(tui.terminal.columns, tui.terminal.rows)) return { consume: true };
+    // Skip dashboard dispatch but let pi-tui process its terminal replies.
+    if (!dashboardFits(tui.terminal.columns, tui.terminal.rows)) return undefined;
     if (isKeyRelease(data)) return undefined;
-    handlers.onInput(data);
+    handlers.typePickerKeyboard.handleInput(data, handlers.onInput);
     return undefined;
   });
 }
@@ -5523,9 +5527,10 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     setTimeout(() => quitDashboard(false), BOUNCE_QUIT_DELAY_MS);
   });
   installDashboardInput(tui, {
-    onInput: (data) => typePickerKeyboard.handleInput(data, input => dashboard.handleInput(input)),
+    onInput: (data) => dashboard.handleInput(data),
     onQuit: () => quitDashboard(true),
     filterTerminalResponse: colorDetection.inputFilter,
+    typePickerKeyboard,
   });
 
   // Handle terminal resize. No tmux resize here: every agent + coordinator tmux
@@ -5548,7 +5553,9 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
         }
       });
     }
-    tui.requestRender();
+    // Clear pi-tui's previous viewport height so a hidden dialog cannot pad
+    // the warning off-screen after a height-only shrink.
+    tui.requestRender(!dashboardFits(terminal.columns, terminal.rows));
   });
 
   // Disable terminal mouse reporting so the emulator handles clicks natively

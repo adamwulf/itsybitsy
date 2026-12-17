@@ -362,6 +362,11 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
     } else if (shared !== facts.base) {
       warnings.push(`${repo.name} here lacks the agent's merge base ${facts.base.slice(0, 10)}: a move carries it, with the commits after ${shared.slice(0, 10)}`);
     }
+    // A bundle can also start from older commits, such as the fork point of a
+    // branch the agent merged, which a shallow clone may not have.
+    if ((await deps.run(["git", "-C", repo.path, "rev-parse", "--is-shallow-repository"], signal)).stdout.trim() === "true") {
+      warnings.push(`${repo.name} here is a shallow clone: a move can need commits older than its history (deepen it with git fetch --unshallow)`);
+    }
   }
   signal?.throwIfAborted();
   if (facts.nickname !== null) {

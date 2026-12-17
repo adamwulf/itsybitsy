@@ -213,6 +213,7 @@ describe("checkMoveSource", () => {
 describe("checkMoveTarget", () => {
   const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE, history: [] };
   const revParse = (commit: string) => `git -C ${REPO.path} rev-parse --verify --quiet --end-of-options ${commit}`;
+  const shallow = `git -C ${REPO.path} rev-parse --is-shallow-repository`;
   const catFile = `git -C ${REPO.path} cat-file -t ${BASE}`;
   const branch = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads/agent`;
   const tmux = "tmux has-session -t =itsybitsy-rid-worker-1:";
@@ -221,7 +222,7 @@ describe("checkMoveTarget", () => {
   test("a free id in the same registered repo with the merge base present is ready, the repo matched ignoring case", async () => {
     const { deps: d, ran } = deps({ commands: ready });
     expect(await checkMoveTarget(facts, d)).toEqual({ problems: [], warnings: [], shared: BASE });
-    expect(ran).toEqual([branch, tmux, revParse(BASE), catFile]);
+    expect(ran).toEqual([branch, tmux, revParse(BASE), catFile, shallow]);
   });
 
   test("an unregistered repo is the only problem: nothing else can be checked", async () => {
@@ -281,6 +282,10 @@ describe("checkMoveTarget", () => {
       shared: oldest,
     });
     // Newest first, and no further once one is found.
+    // A shallow clone can lack an older commit a bundle starts from: a warning.
+    const shallowClone = deps({ commands: { ...ready, [shallow]: { stdout: "true\n", exitCode: 0 } } });
+    expect((await checkMoveTarget(facts, shallowClone.deps)).warnings)
+      .toContain("app here is a shallow clone: a move can need commits older than its history (deepen it with git fetch --unshallow)");
     // An id this repo does not resolve to itself is not looked up further.
     expect(carried.ran.filter(command => command.includes("rev-parse --verify"))).toEqual([revParse(BASE), revParse(older), revParse(oldest)]);
     expect(carried.ran.filter(command => command.includes("cat-file"))).toEqual([has(oldest)]);

@@ -192,88 +192,104 @@ describe("carrying commits over the trusted link", () => {
     }
   });
 
-  test("a receipt that comes before this side sent its whole body and FIN is not a success", async () => {
+  test("a receipt that began before this side sent its whole body and FIN is not a success, even if its end comes later", async () => {
     const link = createMemoryLink(ID_A, ID_B);
     const clock = createFakeClock();
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
-    // Every write after the frame header blocks until the exchange tears the stream down.
-    const unblock = Promise.withResolvers<never>();
-    unblock.promise.catch(() => {});
+    // Every write after the frame header waits for the gate.
+    const gate = Promise.withResolvers<void>();
     const open = link.a.openBi.bind(link.a);
     link.a.openBi = async () => {
       const stream = await open();
       let writes = 0;
       const write = stream.write.bind(stream);
-      stream.write = async bytes => (++writes === 1 ? write(bytes) : unblock.promise);
-      const cancel = stream.cancel.bind(stream);
-      stream.cancel = async () => { unblock.reject(new Error("cancelled")); return cancel(); };
+      stream.write = async bytes => (++writes === 1 ? write(bytes) : gate.promise.then(() => write(bytes)));
       return stream;
     };
     try {
       await Bun.write(join(dir, "0"), "b".repeat(4096));
       const head = "d".repeat(40);
+      let replied = 0;
       const pushed = requestMoveBundle(link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: "c".repeat(40), size: 4096, sha256: "0".repeat(64) },
-        head, dir, "laptop-b", clock.setTimer).catch((err: Error) => err);
+        head, dir, "laptop-b", clock.setTimer, { onProgress: () => { replied++; } }).catch((err: Error) => err);
       const far = await link.b.acceptBi();
       await far.read(64);
+      // The receipt and a success arrive while the body is still held back...
+      const before = replied;
       await far.writeAll(new TextEncoder().encode(`\n${JSON.stringify({ op: MOVE_BUNDLE_OP, ok: true, head, ref: incomingCommitsRef("worker-1") })}`));
+      await waitFor(() => replied > before);
+      // ...and their end only after this side sent the body and FIN.
+      gate.resolve();
+      await far.readToEnd(8192);
       await far.finish();
-      expect(await pushed).toBeInstanceOf(Error);
+      expect(((await pushed) as Error).message).toBe("outcome unknown — check laptop-b");
     } finally {
-      unblock.reject(new Error("done"));
+      gate.resolve();
       link.a.close(PEER_CLOSE.done, "done");
       await rm(dir, { recursive: true, force: true });
     }
   });
 
-  test("a marker write that stalls ends the push after one wait, with no refusal behind it, and frees the slot", async () => {
+  test.each(["marker", "receipt"] as const)("a %s write that stalls ends the push after one wait, with nothing written behind it, and frees the slot", async stalls => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
-    const { target, main } = await machines(dir);
+    const { source, target, main } = await machines(dir);
+    // A commit of incompressible bytes, so the bundle is over a KiB and earns a marker.
+    await git(source, "checkout", "-q", "agent/worker-1");
+    await Bun.write(join(source, "noise.bin"), crypto.getRandomValues(new Uint8Array(8192)));
+    await git(source, "add", "noise.bin");
+    await commit(source, "noise");
+    await git(source, "checkout", "-q", "main");
+    const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
     const link = createMemoryLink(ID_A, ID_B);
     const clock = createFakeClock();
     const logs: string[] = [];
     const deps = depsFor(target);
-    // The receiver's first marker write never settles; any write after it is recorded.
+    // The first write of the stalling kind never settles; any write after it is recorded.
     const behind: Uint8Array[] = [];
     let stalled = false;
+    const stallsOn = stalls === "marker" ? 0x20 : 0x0a;
     const accept = link.b.acceptBi.bind(link.b);
     let wrapped = 0;
     link.b.acceptBi = async () => {
       const stream = await accept();
       if (++wrapped > 1) return stream;
+      const write = stream.write.bind(stream);
       const writeAll = stream.writeAll.bind(stream);
-      stream.writeAll = async bytes => {
-        if (stalled) { behind.push(bytes); return writeAll(bytes); }
-        if (bytes.length === 1 && bytes[0] === 0x20) { stalled = true; return new Promise<void>(() => {}); }
-        return writeAll(bytes);
+      const hold = <T>(bytes: Uint8Array, real: () => Promise<T>): Promise<T> => {
+        if (stalled) { behind.push(bytes); return real(); }
+        if (bytes.length === 1 && bytes[0] === stallsOn) { stalled = true; return new Promise<T>(() => {}); }
+        return real();
       };
+      stream.write = async bytes => hold(bytes, () => write(bytes));
+      stream.writeAll = async bytes => hold(bytes, () => writeAll(bytes));
       return stream;
     };
+    // The wait for the stalled write is armed when the receipt step starts (or, for the receipt, when its write does).
+    let armed = false;
     const done = serveTrustedConnection(link.b, {
       setTimer: clock.setTimer, now: clock.now, peerName: async () => "Alice",
       snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
-      receiveMoveBundle: (header, body, options, stillPaired, bodyIn) => receiveMoveBundle(header, body, options, stillPaired, deps, bodyIn),
+      receiveMoveBundle: (header, body, options, stillPaired, bodyIn) => receiveMoveBundle(header, body, options, stillPaired, deps,
+        () => { const receipt = bodyIn(); armed = true; return receipt; }),
       bundleAgentCommits: (request, signal) => bundleAgentCommits(request, deps, signal),
       log: line => logs.push(line),
     });
     try {
       const stream = await link.a.openBi();
-      await stream.writeAll(encodeFrameHeader({ op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: main[1]!, size: 2048, sha256: "0".repeat(64) }));
-      await stream.writeAll(new Uint8Array(2048));
+      await stream.writeAll(encodeFrameHeader({ op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: main[1]!, size: bundle.size, sha256: bundle.sha256 }));
+      await stream.writeAll(new Uint8Array(await Bun.file(bundle.file!).arrayBuffer()));
       await stream.finish();
-      // The body was not a bundle: the refusal would follow the marker, which waits out one idle window.
-      // Advance until that wait has been set and has run out, however late the receiver gets to it.
-      await waitFor(() => stalled);
-      await waitFor(async () => {
-        clock.advance(60_000);
-        await Bun.sleep(5);
-        return logs.some(line => line.endsWith("failed: The reply stream stalled"));
-      });
+      await waitFor(() => armed && stalled);
+      // Exactly one idle window: the push ends, with no second wait and nothing written behind the stalled write.
+      clock.advance(60_000);
+      await waitFor(() => logs.some(line => line.endsWith("failed: The reply stream stalled")));
       expect(behind).toEqual([]);
+      expect((await run(["git", "-C", target, "rev-parse", "--verify", "--quiet", incomingCommitsRef("worker-1")])).exitCode).not.toBe(0);
       // The slot is free: a fetch is answered, not refused as busy.
       await expect(requestMoveBundleFetch(link.a, { repo: "app", id: "worker-2", shared: main[1]! }, async () => {}, "laptop-b", clock.setTimer))
         .rejects.toThrow(new PeerErrorReply("Agent not found: worker-2"));
     } finally {
+      await bundle.cleanup();
       link.a.close(PEER_CLOSE.done, "done");
       await done;
       await rm(dir, { recursive: true, force: true });

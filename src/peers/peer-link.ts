@@ -1421,14 +1421,15 @@ export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader
     try { transfer.verifyClient!(); } catch (err) { gone.abort(err); throw err; }
   });
   let finAttempted = false;
+  let receiptAfterFin = false;
   return clientExchange(conn, encodeFrameHeader(header), payload => decodeReply(payload, {
     successFirst: true,
-    // Success only once this side has sent the whole body and attempted FIN,
-    // after the receipt newline (the receiver had the body and FIN), for the
-    // head sent, kept under the hidden ref. Anything else after FIN is
-    // malformed, so its outcome is unknown.
+    // Success only for a receipt newline (the receiver had the body and FIN)
+    // that began arriving after this side had sent the whole body and
+    // attempted FIN, for the head sent, kept under the hidden ref. Anything
+    // else after FIN is malformed, so its outcome is unknown.
     success: reply => {
-      if (!finAttempted || payload[0] !== BODY_RECEIVED[0] || reply.op !== MOVE_BUNDLE_OP || reply.ok !== true) return NOT_SUCCESS;
+      if (!receiptAfterFin || payload[0] !== BODY_RECEIVED[0] || reply.op !== MOVE_BUNDLE_OP || reply.ok !== true) return NOT_SUCCESS;
       const carried = parseCarriedCommits(reply, header.id);
       return carried && carried.ref !== null && carried.head === head ? carried : NOT_SUCCESS;
     },
@@ -1437,6 +1438,7 @@ export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader
   }), {
     ...transfer, verifyClient, signal: AbortSignal.any([...transfer?.signal ? [transfer.signal] : [], gone.signal]),
     onFinAttempt: () => { finAttempted = true; },
+    onReplyStart: () => { receiptAfterFin = finAttempted; },
     setTimer, filesDir, files: [{ size: header.size } as AttachmentEntry],
     // The receiver's markers while the body arrives: at most one per received chunk.
     replyProgress: { byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 1, idleTimeoutMs: IDLE_TIMEOUT_MS },
@@ -1703,6 +1705,8 @@ export interface OutgoingTransfer {
   onSent?: () => void;
   /** Called as the request's FIN is attempted, before the transport accepts it: every body byte has been written. */
   onFinAttempt?: () => void;
+  /** Called when the reply's first byte arrives, progress markers aside (a body exchange's reply only). */
+  onReplyStart?: () => void;
 }
 
 interface ClientOptions extends OutgoingTransfer {
@@ -1824,6 +1828,7 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [head
           continue;
         }
       }
+      if (length === 0) options.onReplyStart?.();
       // An exchange that is ending has aborted `deadline` first, so this timer cannot outlive it.
       if (options.timeoutAfterBodyReceived && length === 0 && chunk[0] === BODY_RECEIVED[0] && !signal.aborted) clear = armTimeout();
       length += chunk.length;
@@ -2774,6 +2779,8 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           // The native write itself, until it settles: no other write starts behind it.
           let marking: Promise<void> | undefined;
           let markFailed = false;
+          // Set once a write to the reply has stalled (a marker, or the receipt):
+          // the stream is given up, and nothing more is written to it.
           let markStalled = false;
           const mark = (bytes: number) => {
             const at = now();
@@ -2801,7 +2808,15 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
             const carried = await deps.receiveMoveBundle(header, reader,
               { ...options, signal, onProgress: bytes => { transfer?.progress(bytes); mark(bytes); } },
               async () => await readPeerName() !== null,
-              async () => { await afterMarker(); await writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal); });
+              async () => {
+                await afterMarker();
+                try { await writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal); }
+                catch (err) {
+                  markStalled = true;
+                  void stream.cancel().catch(() => {});
+                  throw err;
+                }
+              });
             transfer?.ok();
             reply = encodeJson({ op: MOVE_BUNDLE_OP, ok: true, ...carried });
             deps.log(`peer link: ${singleLine(acceptedPeerName)} carried the commits of ${header.id} into ${header.repo} (${carried.head.slice(0, 10)})`);

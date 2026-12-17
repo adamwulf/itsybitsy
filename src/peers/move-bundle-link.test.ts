@@ -500,6 +500,10 @@ describe("carrying commits over the trusted link", () => {
         storeGate.resolve();
         await waitFor(() => updating && progress > before);
         side.clock.advance(30_000);
+        // Past the first wait's end and the teardown grace after it, the update still held:
+        // only a renewed wait keeps the exchange alive to take its reply.
+        side.clock.advance(1_000);
+        await Bun.sleep(20);
         updateGate.resolve();
         expect(await pushed).toEqual({ head: bundle.head, ref: incomingCommitsRef("worker-1") });
       } finally { await bundle.cleanup(); }
@@ -530,8 +534,9 @@ describe("carrying commits over the trusted link", () => {
           bundle.head, bundle.dir, "laptop-b", side.clock.setTimer).catch((err: Error) => err);
         await waitFor(() => updating);
         side.clock.advance(MOVE_BUNDLE_PHASE_DEADLINE_MS);
-        expect(await pushed).toEqual(new PeerErrorReply(
-          `The update of ${incomingCommitsRef("worker-1")} had not finished within ${MOVE_BUNDLE_PHASE_DEADLINE_MS / 1000} s; it may still land`));
+        // Not a refusal: an unknown outcome, with the receiver's word for why.
+        expect(((await pushed) as Error).message).toBe(
+          `outcome unknown — check laptop-b: its update of ${incomingCommitsRef("worker-1")} had not finished; it may still land`);
       } finally { await bundle.cleanup(); }
       // The receiver's slot is free while git still runs: a fetch is answered, not refused as busy.
       await expect(requestMoveBundleFetch(side.link.a, { repo: "app", id: "worker-2", shared: main[1]! }, async () => {}, "laptop-b", side.clock.setTimer))

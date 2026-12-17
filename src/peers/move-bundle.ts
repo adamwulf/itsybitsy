@@ -270,13 +270,14 @@ async function storeAndKeep(deps: MoveBundleDeps, repo: RepoEntry, id: string, f
   allowed: () => Promise<void>, signal?: AbortSignal, setTimer?: Timer, onPhase?: () => unknown): Promise<string> {
   const head = await withinPhaseDeadline(`Storing the commits of ${id}`,
     stopping => storeAgentBundle(deps.run, repo.path, id, file, { ...options, allowed }, stopping), signal, setTimer);
-  // Each phase has its own 45 s, and the requester one wait for them all:
-  // each boundary starts that wait again (`onPhase`).
+  // The store and the ref update each have their own 45 s, and the requester
+  // one wait for them all: the boundary starts that wait again (`onPhase`).
+  // It comes before the last check, so nothing (a slow progress write) sits
+  // between that check and the update.
   await onPhase?.();
   // The last check has its own deadline: a stalled pairing read must not hold the slot.
   await withinPhaseDeadline(`Checking before keeping the commits of ${id}`, () => allowed(), signal, setTimer);
   signal?.throwIfAborted();
-  await onPhase?.();
   // The update itself is not stopped once begun (a kill could leave its lock
   // behind), but neither does it hold the slot past the deadline: a hook in
   // the repo's config that hangs leaves the outcome unknown.
@@ -290,12 +291,15 @@ async function storeAndKeep(deps: MoveBundleDeps, repo: RepoEntry, id: string, f
     // The update still runs: whatever ended the wait, the ref may still land.
     const why = signal?.aborted ? `when the carry stopped (${signal.reason instanceof Error ? signal.reason.message : String(signal.reason)})`
       : `within ${MOVE_BUNDLE_PHASE_DEADLINE_MS / 1000} s`;
-    throw new Error(`The update of ${incomingCommitsRef(id)} had not finished ${why}; it may still land`, { cause: signal?.aborted ? signal.reason : err });
+    throw new RefUpdateUnfinished(`The update of ${incomingCommitsRef(id)} had not finished ${why}; it may still land`, { cause: signal?.aborted ? signal.reason : err });
   }
   return head;
 }
 
 type FileBodyStream = { read(limit: number): Promise<Uint8Array> };
+
+/** The hidden ref's update was still running when its wait ended: not a refusal, an unknown outcome. */
+export class RefUpdateUnfinished extends Error {}
 
 /**
  * The receiving machine's side of a push: the header's repo must be

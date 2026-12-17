@@ -65,9 +65,10 @@ import { open } from "node:fs/promises";
 import { hashFile } from "./attachment-manifest";
 import {
   MOVE_BUNDLE_FETCH_OP, MOVE_BUNDLE_OP, MOVE_BUNDLE_PROGRESS_BYTE, MOVE_BUNDLE_PROGRESS_INTERVAL_MS, parseCarriedCommits, parseMoveBundleHeader, parseMoveBundleRequest,
+  RefUpdateUnfinished,
   type BuiltBundle, type CarriedCommits, type MoveBundleHeader, type MoveBundleRequest,
 } from "./move-bundle";
-import { MAX_MOVE_BUNDLE_BYTES, OBJECT_ID as COMMIT_ID } from "./move-commits";
+import { incomingCommitsRef, MAX_MOVE_BUNDLE_BYTES, OBJECT_ID as COMMIT_ID } from "./move-commits";
 import { MAX_USAGE_SNAPSHOT_BYTES, USAGE_SNAPSHOT_VERSION } from "../usage/snapshot";
 import { Pacer, type PaceOptions } from "../cooperative";
 import { isAgentDiffBase, isManagerRef, MAX_AGENT_DIFF_BYTES, type AgentDiff, type AgentDiffBase, type ManagerDiff } from "./agent-diff";
@@ -1429,6 +1430,10 @@ export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader
     // attempted FIN, for the head sent, kept under the hidden ref. Anything
     // else after FIN is malformed, so its outcome is unknown.
     success: reply => {
+      // The receiver's ref update was still running: neither a success nor a refusal.
+      if (reply.op === MOVE_BUNDLE_OP && reply.ok === false && reply.unknown === true) {
+        throw new RefUpdateUnfinished(`its update of ${incomingCommitsRef(header.id)} had not finished; it may still land`);
+      }
       if (!receiptAfterFin || payload[0] !== BODY_RECEIVED[0] || reply.op !== MOVE_BUNDLE_OP || reply.ok !== true) return NOT_SUCCESS;
       const carried = parseCarriedCommits(reply, header.id);
       return carried && carried.ref !== null && carried.head === head ? carried : NOT_SUCCESS;
@@ -1442,7 +1447,10 @@ export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader
     setTimer, filesDir, files: [{ size: header.size } as AttachmentEntry],
     // The receiver's markers while the body arrives: at most one per received chunk.
     replyProgress: { byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 1, idleTimeoutMs: IDLE_TIMEOUT_MS },
-    unknownAfterFin: `outcome unknown — check ${machine}`,
+    // Unknown after FIN, keeping the receiver's word when it said its update was still running.
+    unknownAfterFin: cause => cause instanceof RefUpdateUnfinished
+      ? new Error(`outcome unknown — check ${machine}: ${cause.message}`, { cause })
+      : new Error(`outcome unknown — check ${machine}`, { cause }),
     onAbortedStream: abandonBundleStream(conn),
   });
 }
@@ -2850,7 +2858,10 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
               deps.log(`peer link: move-bundle from ${from} failed: The reply stream stalled`);
               return;
             }
-            throw err;
+            if (!(err instanceof RefUpdateUnfinished)) throw err;
+            // Not a refusal: the update may still land, so the reply says the outcome is unknown.
+            reply = encodeJson({ op: MOVE_BUNDLE_OP, ok: false, unknown: true, reason: sendDiagnostic(err.message) });
+            deps.log(`peer link: move-bundle from ${from} left its ref update running: ${err.message}`);
           } finally { slot.busy = false; }
         } else if (op === AGENT_TYPE_PUBLISH_OP) {
           publishing = true;

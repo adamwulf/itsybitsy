@@ -6751,6 +6751,72 @@ describe("input field integration", () => {
     expect(dashboard.focus).toBe("info");
   });
 
+  test("[Send] is highlighted only while active-agent holds focus on it", () => {
+    const dashboard = makeDashboard();
+    const agent = makeAgent("agent-a", "/repos/test");
+    dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+    const highlighted = `${BOLD}${GREEN}[Send]`;
+
+    const origRows = process.stdout.rows;
+    Object.defineProperty(process.stdout, "rows", { value: 30, writable: true, configurable: true });
+    try {
+      dashboard.handleInput("\t"); // info
+      dashboard.handleInput("\t"); // active-agent (pane)
+      dashboard.handleInput("\t"); // pane → input
+      dashboard.handleInput("\t"); // input → send
+      expect(dashboard.render(160).join("\n")).toContain(highlighted);
+
+      dashboard.handleInput("\t"); // send → right-pane
+      expect(dashboard.focus).toBe("right-pane");
+      const screen = dashboard.render(160).join("\n");
+      expect(stripAnsi(screen)).toContain("[Send]");
+      expect(screen).not.toContain(highlighted);
+    } finally {
+      Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
+    }
+  });
+
+  test("Shift-Tab from the next panel enters active-agent at [Send], retracing Tab", () => {
+    const dashboard = makeDashboard();
+    const agent = makeAgent("agent-a", "/repos/test");
+    dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+
+    const origRows = process.stdout.rows;
+    Object.defineProperty(process.stdout, "rows", { value: 30, writable: true, configurable: true });
+    try {
+      dashboard.handleInput("\t"); // info
+      dashboard.handleInput("\t"); // active-agent (pane)
+      dashboard.handleInput("\t"); // pane → input
+      dashboard.handleInput("\t"); // input → send
+      dashboard.handleInput("\t"); // send → right-pane
+      expect(dashboard.focus).toBe("right-pane");
+      dashboard.render(160);
+
+      dashboard.handleInput("\x1b[Z"); // right-pane → active-agent [Send]
+      expect(dashboard.focus).toBe("active-agent");
+      expect(dashboard.subFocus).toBe("send");
+      expect(dashboard.render(160).join("\n")).toContain(`${BOLD}${GREEN}[Send]`);
+
+      dashboard.handleInput("\x1b[Z"); // send → input
+      expect(dashboard.subFocus).toBe("input");
+      dashboard.handleInput("\x1b[Z"); // input → pane
+      expect(dashboard.subFocus).toBe("pane");
+      dashboard.handleInput("\x1b[Z"); // pane → info
+      expect(dashboard.focus).toBe("info");
+    } finally {
+      Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
+    }
+  });
+
+  test("Shift-Tab into active-agent with no agent selected stays at pane sub-focus", () => {
+    const dashboard = makeDashboard();
+    dashboard.handleInput("\x1b[Z"); // agent-tree → right-pane (wrap)
+    expect(dashboard.focus).toBe("right-pane");
+    dashboard.handleInput("\x1b[Z"); // right-pane → active-agent
+    expect(dashboard.focus).toBe("active-agent");
+    expect(dashboard.subFocus).toBe("pane");
+  });
+
   test("[/] keys work in send sub-focus (resize, not captured)", () => {
     const dashboard = makeDashboard();
     const agent = makeAgent("agent-a", "/repos/test");
@@ -7136,6 +7202,18 @@ describe("coordinator input field (Phase 49)", () => {
     // Shift-Tab from pane sub-focus — cycles backward to info
     dashboard.handleInput("\x1b[Z");
     expect(dashboard.focus).toBe("info");
+  });
+
+  test("Shift-Tab from agent-tree wraps into the coordinator at [Send]", () => {
+    const dashboard = setupCoordinatorDashboard();
+    expect(dashboard.focus).toBe("agent-tree");
+
+    // Tab leaves the coordinator from [Send] to agent-tree; Shift-Tab returns there.
+    dashboard.handleInput("\x1b[Z");
+    expect(dashboard.focus).toBe("coordinator");
+    expect(dashboard.subFocus).toBe("send");
+    dashboard.handleInput("\x1b[Z");
+    expect(dashboard.subFocus).toBe("input");
   });
 
   test("coordinator input field renders in main area when in input sub-focus", () => {

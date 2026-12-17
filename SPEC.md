@@ -2483,13 +2483,15 @@ When the `coordinator` or `active-agent` panel has focus, an input field appears
 
 #### Sub-Focus States
 
-Panels with input fields (`active-agent`, `coordinator`) use a three-level sub-focus system. When Tab moves focus to one of these panels, it enters **pane** sub-focus first — the input field is visible but inactive (no cursor), and all dashboard shortcuts work normally.
+Panels with input fields (`active-agent`, `coordinator`, `repo-coordinator`) use a three-level sub-focus system. When Tab moves focus to one of these panels, it enters **pane** sub-focus first — the input field is visible but inactive (no cursor), and all dashboard shortcuts work normally. When Shift-Tab moves focus to one of these panels from the next panel, it enters **send** sub-focus, so Shift-Tab retraces Tab's path exactly. A panel whose input field is not in use (no agent selected) is entered at **pane** either way.
 
 | Sub-focus | Input field state | Keyboard routing | Tab action | Shift-Tab action |
 |-----------|-------------------|------------------|------------|------------------|
 | **pane** | Visible, cursor hidden (`active=false`) | Dashboard shortcuts work normally (`[`/`]` resize, `j`/`k` navigate, action keys) | → **input** | → previous panel |
 | **input** | Active, cursor shown (`█`) | All input captured by text field (typing, backspace, Ctrl-A/E/U) | → **send** | → **pane** |
 | **send** | Active, `[Send]` highlighted | Enter submits; Escape → **pane**; all other keys fall through to dashboard | → next panel | → **input** |
+
+`[Send]` is highlighted only while its panel has focus in **send** sub-focus; once focus moves to another panel, an input field that stays visible shows `[Send]` dim.
 
 - **Escape** in **input** sub-focus: clears the input field and returns to **pane** sub-focus (stays on the same panel, does NOT jump to `agent-tree`).
 - **Escape** in **send** sub-focus: returns to **pane** sub-focus without clearing input.
@@ -2502,7 +2504,7 @@ The input field takes 3 lines of vertical space: top separator, input line, bott
 
 When a panel with an input field has focus, routing depends on the sub-focus state:
 
-**pane sub-focus** (default when panel receives focus):
+**pane sub-focus** (default when Tab gives the panel focus; Shift-Tab gives it focus at **send**):
 - All dashboard keybindings work normally (`[`/`]` resize, `j`/`k` navigate, `p`/`n` cycle pane modes, action keys)
 - Tab enters **input** sub-focus; Shift+Tab moves to the previous panel
 

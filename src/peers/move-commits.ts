@@ -88,6 +88,24 @@ async function bundleHead(run: RunCommand, repoPath: string, id: string, file: s
 /** How often a bundle being written is measured against {@link MAX_MOVE_BUNDLE_BYTES}. */
 const BUNDLE_SIZE_POLL_MS = 100;
 
+/**
+ * Whether `repoPath` is a partial clone (blobless, treeless): it can lack
+ * objects of its own commits. Git marks one by a promisor remote
+ * (`remote.<name>.promisor`), or, in older clones, `extensions.partialClone`.
+ */
+export async function isPartialClone(run: RunCommand, repoPath: string, signal?: AbortSignal): Promise<boolean> {
+  const listed = await run(["git", "-C", repoPath, "config", "--get-regexp", PARTIAL_CLONE_KEYS], signal);
+  return listed.stdout.split("\n").some(line => {
+    const [key, value = ""] = line.trim().split(/\s+/, 2);
+    return key === "extensions.partialclone" ? value !== "" : key !== undefined && key.endsWith(".promisor") && value === "true";
+  });
+}
+export const PARTIAL_CLONE_KEYS = "^(remote\\..*\\.promisor|extensions\\.partialclone)$";
+
+/** Why a partial clone could not take part: it lacks objects the agent's commits need, which it never fetched. */
+export const partialCloneLacks = (id: string): string =>
+  `This repo is a partial clone that lacks objects the commits of ${id} need: fetch them here (check out or diff those commits), then carry again`;
+
 /** `git merge-base --is-ancestor`: 0 yes, 1 no, anything else git's own failure. */
 const isAncestor = async (run: RunCommand, repoPath: string, older: string, newer: string, signal?: AbortSignal) =>
   (await run(["git", "-C", repoPath, "merge-base", "--is-ancestor", older, newer], signal)).exitCode;
@@ -120,16 +138,20 @@ export async function createAgentBundle(run: RunCommand, repoPath: string, id: s
   }, BUNDLE_SIZE_POLL_MS);
   let made: Awaited<ReturnType<RunCommand>>;
   try {
-    // No deltas: a delta's base can be an older blob that a partial
-    // (blobless) clone on the receiving machine never downloaded. No new
-    // ones (`pack.window=0`), and none reused from this repo's packs, which
-    // bitmaps would otherwise copy as they are.
+    // No delta against a base outside the bundle: that base can be an older
+    // blob a partial (blobless) clone on the receiving machine never
+    // downloaded. No new deltas (`pack.window=0`), and no reuse through
+    // bitmaps, which would copy this repo's stored deltas as they are; a
+    // stored delta whose base travels in the same bundle can still be reused.
     made = await run(["git", "-c", "pack.window=0", "-c", "pack.useBitmaps=false", "-c", "pack.allowPackReuse=false",
       "-C", repoPath, "bundle", "create", "-q", file, ref, `^${shared}`],
       signal ? AbortSignal.any([signal, tooLarge.signal]) : tooLarge.signal);
   } finally { clearInterval(measure); }
   if (tooLarge.signal.aborted) throw tooLarge.signal.reason;
-  if (made.exitCode !== 0) throw new Error(`Could not bundle the commits of ${id}`);
+  if (made.exitCode !== 0) {
+    // A partial clone can lack objects in the range it must send: it never fetched them.
+    throw new Error(await isPartialClone(run, repoPath, signal) ? partialCloneLacks(id) : `Could not bundle the commits of ${id}`);
+  }
   const head = await bundleHead(run, repoPath, id, file, signal);
   if (head !== tip && await isAncestor(run, repoPath, shared, head, signal) !== 0) {
     throw new Error(`Branch agent/${id} changed while it was bundled; try again`);
@@ -201,7 +223,10 @@ export async function storeAgentBundle(run: RunCommand, repoPath: string, id: st
     throw new Error(`Could not store the commits of ${id} from the bundle`);
   }
   if (!await hasCommit(run, repoPath, head, signal)) throw new Error(whole);
-  if ((await run(["git", "-C", repoPath, "rev-list", "--objects", "--quiet", head, "--not", "--all"], signal)).exitCode !== 0) throw new Error(whole);
+  if ((await run(["git", "-C", repoPath, "rev-list", "--objects", "--quiet", head, "--not", "--all"], signal)).exitCode !== 0) {
+    // A partial clone can lack objects of its own history that the commits reuse (a tree a treeless clone never fetched).
+    throw new Error(await isPartialClone(run, repoPath, signal) ? partialCloneLacks(id) : whole);
+  }
   if (options.shared !== undefined && await isAncestor(run, repoPath, options.shared, head, signal) !== 0) {
     throw new Error(`The commits of ${id} do not follow from ${options.shared.slice(0, 10)}`);
   }

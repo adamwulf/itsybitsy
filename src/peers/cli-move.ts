@@ -222,7 +222,8 @@ async function localHalf<T>(run: (signal: AbortSignal) => Promise<T>, signal: Ab
  * are listed after the result.
  */
 async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, carrying: CarryState, id: string, from: Machine, to: Machine,
-  facts: MoveAgentFacts, shared: string | null | undefined, halves: { machine: string; findings: MoveCheckFindings }[]): Promise<IbCommandResult> {
+  facts: MoveAgentFacts, shared: string | null | undefined, halves: { machine: string; findings: MoveCheckFindings }[],
+  targetChecked: boolean): Promise<IbCommandResult> {
   const problems = halves.flatMap(({ machine, findings }) => findings.problems.map(text => `  ${machine}: ${text}`));
   // The check's warnings (a shallow clone that a carry can need deepened, a
   // merge base carried along) follow the carry's result, failed or not.
@@ -232,6 +233,8 @@ async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, carrying: Ca
   const cannot = (reason: string) => fail([`The commits of ${id} cannot be carried from ${from.name} to ${to.name}: ${reason}`, ...refused].join("\n"));
   // A receiving half from an ib before bundles names no shared commit at
   // all; so does this machine's ib watch from before them, which rebuilds the reply.
+  // A receiving half that failed (a disconnect, a timeout) named nothing; its reason is among the problems.
+  if (!targetChecked) return cannot(`${to.name} did not finish its half of the check`);
   const oldIb = (machine: string) =>
     fail([`${machine} runs an ib without move bundles, or this machine's ib watch predates them: update ib there, or restart ib watch here`, ...refused].join("\n"));
   if (shared === undefined) return oldIb(to.name);
@@ -329,13 +332,14 @@ async function check(parsed: { agent: string; machine: string }, deps: MoveCliDe
     if (typeof source === "string") return report(id, from.name, to.name, [{ machine: from.name, findings: halfFailure(source) }]);
     const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
     let shared: string | null | undefined = null;
+    let targetChecked = false;
     if (source.agent) {
       const target = await remoteHalf(deps, to as Required<Machine>, { role: "target", agent: source.agent }, signal);
       halves.push({ machine: to.name, findings: typeof target === "string" ? halfFailure(target) : target });
-      if (typeof target !== "string") shared = target.shared;
+      if (typeof target !== "string") { shared = target.shared; targetChecked = true; }
     }
     if (signal.aborted) return cancelled();
-    if (mode === "commits" && source.agent) return carryCommits(deps, signal, carrying, id, from, to, source.agent, shared, halves);
+    if (mode === "commits" && source.agent) return carryCommits(deps, signal, carrying, id, from, to, source.agent, shared, halves, targetChecked);
     return report(id, from.name, to.name, halves);
   }
   // The paired machine has the agent; this machine would receive it.
@@ -344,14 +348,15 @@ async function check(parsed: { agent: string; machine: string }, deps: MoveCliDe
   if (typeof source === "string") return report(id, from.name, to.name, [{ machine: from.name, findings: halfFailure(source) }]);
   const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
   let shared: string | null | undefined = null;
+  let targetChecked = false;
   if (source.agent) {
     const facts = source.agent;
     const target = await localHalf(stopping => checkMoveTarget(facts, checkDeps, stopping), signal, localDeadlineMs);
     halves.push({ machine: to.name, findings: typeof target === "string" ? halfFailure(target) : target });
-    if (typeof target !== "string") shared = target.shared;
+    if (typeof target !== "string") { shared = target.shared; targetChecked = true; }
   }
   if (signal.aborted) return cancelled();
-  if (mode === "commits" && source.agent) return carryCommits(deps, signal, carrying, id, from, to, source.agent, shared, halves);
+  if (mode === "commits" && source.agent) return carryCommits(deps, signal, carrying, id, from, to, source.agent, shared, halves, targetChecked);
   return report(id, from.name, to.name, halves);
 }
 

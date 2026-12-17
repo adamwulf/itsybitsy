@@ -8,7 +8,7 @@ import { sameRepoPath } from "../repo-identity";
 import * as runtimeNames from "../runtime-names";
 import { isValidAgentId, isValidModel, tmuxSessionTarget } from "../validation";
 import { killProcessGroup, processGroupGone } from "../process-group";
-import { agentBranchRef, MAX_SAMPLED_COMMITS, newestSharedCommit, OBJECT_ID, sampleBaseHistory } from "./move-commits";
+import { agentBranchRef, isPartialClone, MAX_SAMPLED_COMMITS, newestSharedCommit, OBJECT_ID, sampleBaseHistory } from "./move-commits";
 import { singleLine } from "./single-line";
 
 /**
@@ -258,6 +258,10 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   const history = base === null ? [] : await sampleBaseHistory(deps.run, agent.repoPath, base, signal);
   signal?.throwIfAborted();
   if (base === null && meta.worktree !== false) problems.push("Could not find the agent's merge base with main");
+  // A carry sends every object in the commits after the shared one, which a partial clone may never have fetched.
+  if (base !== null && await isPartialClone(deps.run, agent.repoPath, signal)) {
+    warnings.push(`${agent.repoRegistryName} here is a partial clone: a carry needs every object in the commits it sends (fetch them, then carry)`);
+  }
   if (meta.manager) warnings.push(`${agent.id} would no longer be managed by ${meta.manager}`);
   return {
     problems, warnings,
@@ -367,6 +371,10 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
       problems.push(`${repo.name} here has none of the agent's recent history (its merge base ${facts.base.slice(0, 10)} and the commits sampled behind it): pull ${repo.name} first`);
     } else if (shared !== facts.base) {
       warnings.push(`${repo.name} here lacks the agent's merge base ${facts.base.slice(0, 10)}: a move carries it, with the commits after ${shared.slice(0, 10)}`);
+    }
+    // A partial clone can lack objects of its own history that the agent's commits reuse.
+    if (await isPartialClone(deps.run, repo.path, signal)) {
+      warnings.push(`${repo.name} here is a partial clone: a carry can need objects it never fetched (fetch them, then carry)`);
     }
     // A bundle can also start from older commits, such as the fork point of a
     // branch the agent merged, which a shallow clone may not have.

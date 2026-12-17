@@ -227,6 +227,49 @@ describe("the commits a move carries", () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
+  test("a partial clone missing objects a carry needs says so, on either side", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-")));
+    try {
+      const { repo: origin, commits } = await repoWithCommits(dir, 1);
+      const commit = (cwd: string, message: string) =>
+        git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", message);
+      // A directory the agent keeps, which main then removes; the agent branches before the removal.
+      await Bun.write(join(origin, "dir", "kept.txt"), "kept");
+      await git(origin, "add", "dir");
+      await commit(origin, "add dir");
+      const fork = await git(origin, "rev-parse", "HEAD");
+      await git(origin, "rm", "-q", "-r", "dir");
+      await commit(origin, "remove dir");
+      await git(origin, "branch", "agent/worker-1", fork);
+      await git(origin, "checkout", "-q", "agent/worker-1");
+      await git(origin, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "agent");
+      await git(origin, "checkout", "-q", "main");
+      await git(origin, "config", "uploadpack.allowFilter", "true");
+      // The receiving side: a partial clone whose connectivity check finds an object of its own history missing.
+      const receiver = join(dir, "receiver");
+      await git(dir, "clone", "-q", "--no-local", origin, receiver);
+      const file = join(dir, "worker-1.bundle");
+      await createAgentBundle(run, origin, "worker-1", fork, file);
+      const partial: RunCommand = async (cmd, signal) => {
+        if (cmd.includes("--get-regexp")) return { stdout: "remote.origin.promisor true\n", stderr: "", exitCode: 0 };
+        if (cmd.includes("rev-list") && cmd.includes("--quiet")) return { stdout: "", stderr: "fatal: bad tree object", exitCode: 128 };
+        return run(cmd, signal);
+      };
+      await expect(importAgentBundle(partial, receiver, "worker-1", file))
+        .rejects.toThrow("This repo is a partial clone that lacks objects the commits of worker-1 need: fetch them here (check out or diff those commits), then carry again");
+      // Not a partial clone: the same failure is the bundle's.
+      const whole: RunCommand = async (cmd, signal) =>
+        cmd.includes("rev-list") && cmd.includes("--quiet") ? { stdout: "", stderr: "fatal: bad tree object", exitCode: 128 } : run(cmd, signal);
+      await expect(importAgentBundle(whole, receiver, "worker-1", file)).rejects.toThrow("The commits of worker-1 did not arrive whole");
+      // The sending side: blobless, asked to send main commits whose blobs it never downloaded.
+      const blobless = join(dir, "blobless");
+      await git(dir, "clone", "-q", "--no-checkout", "--filter=blob:none", `file://${origin}`, blobless);
+      await git(blobless, "branch", "agent/worker-1", `origin/agent/worker-1`);
+      await expect(createAgentBundle(run, blobless, "worker-1", commits[0]!, join(dir, "sent.bundle")))
+        .rejects.toThrow("This repo is a partial clone that lacks objects the commits of worker-1 need: fetch them here (check out or diff those commits), then carry again");
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
   test("the move's git can use no transport, whatever the repo's own protocol settings allow", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-")));
     try {

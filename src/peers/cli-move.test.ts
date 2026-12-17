@@ -367,6 +367,15 @@ describe("runMove", () => {
     expect((await runMove(["worker-1", "laptop-b", "--commits"], malformed.deps)).stderr).toBe("Could not carry the commits of worker-1: malformed result");
   });
 
+  test("--commits stops when the receiving half did not finish, and says so", async () => {
+    // No reply from laptop-b: its half failed (here, a lost link).
+    const { deps, carries } = fixture({ replies: {} });
+    expect((await runMove(["worker-1", "laptop-b", "--commits"], deps)).stderr).toBe([
+      "The commits of worker-1 cannot be carried from laptop-a to laptop-b: laptop-b did not finish its half of the check",
+      "The move itself would still be refused:", "  laptop-b: laptop-b is disconnected"].join("\n"));
+    expect(carries).toEqual([]);
+  });
+
   test("--commits starts only from a commit the agent's machine offered, from an ib that has bundles", async () => {
     const unoffered = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: "a".repeat(40) }) } });
     expect((await runMove(["worker-1", "laptop-b", "--commits"], unoffered.deps)).stderr)

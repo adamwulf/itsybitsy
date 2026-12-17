@@ -7,6 +7,7 @@ import { findClaudeTranscript } from "../agent-transcript";
 import { resetUserHome, setUserHome } from "../home";
 import type { RepoEntry } from "../registry";
 import { makeAgent } from "../test-utils";
+import { PARTIAL_CLONE_KEYS } from "./move-commits";
 import {
   acceptMoveCheck, checkMoveSource, checkMoveTarget, encodeMoveCheckReply, localMoveCheckDeps, MAX_MOVE_CHECK_LINE_CHARS,
   MAX_MOVE_CHECK_LINES, parseMoveCheckReply, parseMoveCheckRequest, type MoveAgentFacts, type MoveCheckDeps, type PathState,
@@ -122,7 +123,7 @@ describe("checkMoveSource", () => {
     } });
     expect((await checkMoveSource(worker, d)).agent?.base).toBe(BASE);
     expect(ran).toEqual([branches("worker-1"), mergeBase("worker-1", "master"),
-      `git -C ${REPO.path} rev-list --first-parent --max-count=1025 ${BASE}`]);
+      `git -C ${REPO.path} rev-list --first-parent --max-count=1025 ${BASE}`, `git -C ${REPO.path} config --get-regexp ${PARTIAL_CLONE_KEYS}`]);
 
     // A main that shares no history with the agent is not replaced by master,
     // and branches git cannot list are not taken as no main.
@@ -214,6 +215,7 @@ describe("checkMoveTarget", () => {
   const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE, history: [] };
   const revParse = (commit: string) => `git -C ${REPO.path} rev-parse --verify --quiet --end-of-options ${commit}`;
   const shallow = `git -C ${REPO.path} rev-parse --is-shallow-repository`;
+  const partial = `git -C ${REPO.path} config --get-regexp ${PARTIAL_CLONE_KEYS}`;
   const catFile = `git -C ${REPO.path} cat-file -t ${BASE}`;
   const branch = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads/agent`;
   const tmux = "tmux has-session -t =itsybitsy-rid-worker-1:";
@@ -222,7 +224,7 @@ describe("checkMoveTarget", () => {
   test("a free id in the same registered repo with the merge base present is ready, the repo matched ignoring case", async () => {
     const { deps: d, ran } = deps({ commands: ready });
     expect(await checkMoveTarget(facts, d)).toEqual({ problems: [], warnings: [], shared: BASE });
-    expect(ran).toEqual([branch, tmux, revParse(BASE), catFile, shallow]);
+    expect(ran).toEqual([branch, tmux, revParse(BASE), catFile, partial, shallow]);
   });
 
   test("an unregistered repo is the only problem: nothing else can be checked", async () => {
@@ -282,6 +284,10 @@ describe("checkMoveTarget", () => {
       shared: oldest,
     });
     // Newest first, and no further once one is found.
+    // A partial clone can lack objects the agent's commits reuse: a warning.
+    const partialClone = deps({ commands: { ...ready, [partial]: { stdout: "remote.origin.promisor true\n", exitCode: 0 } } });
+    expect((await checkMoveTarget(facts, partialClone.deps)).warnings)
+      .toContain("app here is a partial clone: a carry can need objects it never fetched (fetch them, then carry)");
     // A shallow clone can lack an older commit a bundle starts from: a warning.
     const shallowClone = deps({ commands: { ...ready, [shallow]: { stdout: "true\n", exitCode: 0 } } });
     expect((await checkMoveTarget(facts, shallowClone.deps)).warnings)

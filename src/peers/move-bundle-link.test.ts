@@ -474,6 +474,38 @@ describe("carrying commits over the trusted link", () => {
     }
   });
 
+  test("a ref update that does not finish by the deadline frees the slot and says the ref may still change", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    const { source, target, main, head } = await machines(dir);
+    const clock = createFakeClock();
+    // A hook in the repo's config that hangs: the update waits until released.
+    const release = Promise.withResolvers<void>();
+    let updating = false;
+    const hung: RunCommand = async (cmd, signal) => {
+      if (cmd.includes("update-ref")) { updating = true; await release.promise; }
+      return run(cmd, signal);
+    };
+    try {
+      const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
+      const body = new Uint8Array(await Bun.file(bundle.file!).arrayBuffer());
+      await bundle.cleanup();
+      const pulled = pullAgentBundle("app", "worker-1", main[1]!, { ...depsFor(target), run: hung }, async sink => {
+        await sink(body);
+        return { head, size: body.length };
+      }, { setTimer: clock.setTimer }).catch((err: Error) => err);
+      await waitFor(() => updating);
+      clock.advance(MOVE_BUNDLE_PHASE_DEADLINE_MS);
+      expect(((await pulled) as Error).message)
+        .toBe(`The update of ${incomingCommitsRef("worker-1")} did not finish within ${MOVE_BUNDLE_PHASE_DEADLINE_MS / 1000} s; it may still land`);
+      // Not stopped: once the hook lets it, the update lands.
+      release.resolve();
+      await waitFor(async () => (await run(["git", "-C", target, "rev-parse", "--verify", "--quiet", incomingCommitsRef("worker-1")])).stdout.trim() === head);
+    } finally {
+      release.resolve();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("importing checks the bundle against the repo it lands in", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
     const { source, target, main } = await machines(dir);

@@ -272,7 +272,19 @@ async function storeAndKeep(deps: MoveBundleDeps, repo: RepoEntry, id: string, f
   // The last check has its own deadline: a stalled pairing read must not hold the slot.
   await withinPhaseDeadline(`Checking before keeping the commits of ${id}`, () => allowed(), signal, setTimer);
   signal?.throwIfAborted();
-  await keepIncomingRef(deps.run, repo.path, id, head);
+  // The update itself is not stopped once begun (a kill could leave its lock
+  // behind), but neither does it hold the slot past the deadline: a hook in
+  // the repo's config that hangs leaves the outcome unknown.
+  const updating = keepIncomingRef(deps.run, repo.path, id, head);
+  let settled = false;
+  void updating.then(() => { settled = true; }, () => { settled = true; });
+  try {
+    await withinPhaseDeadline(`Keeping the commits of ${id}`, () => updating, signal, setTimer);
+  } catch (err) {
+    if (settled) throw err;
+    if (signal?.aborted) throw signal.reason;
+    throw new Error(`The update of ${incomingCommitsRef(id)} did not finish within ${MOVE_BUNDLE_PHASE_DEADLINE_MS / 1000} s; it may still land`);
+  }
   return head;
 }
 

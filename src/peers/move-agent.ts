@@ -914,8 +914,10 @@ const UNFINISHED = [["rebase-merge", "a rebase"], ["rebase-apply", "a rebase"], 
  */
 export async function readWorktreeProblems(run: MoveBundleDeps["run"], worktree: string, id: string): Promise<string[] | null> {
   // Untracked files shown everywhere: a submodule's own `status.showUntrackedFiles=no` would hide its drafts.
-  const status = await run(["git", "-c", "status.showUntrackedFiles=all", "-C", worktree, "status", "--porcelain=v2", "-z", "--branch",
-    "--ignore-submodules=none"]);
+  // No optional locks: a check runs it while the agent works, and a status
+  // that refreshed the index would take its lock.
+  const status = await run(["git", "--no-optional-locks", "-c", "status.showUntrackedFiles=all", "-C", worktree, "status", "--porcelain=v2", "-z",
+    "--branch", "--ignore-submodules=none"]);
   if (status.exitCode !== 0) return null;
   const kept = new Set<string>();
   for (const path of indexDeletions(status.stdout)) {

@@ -174,6 +174,12 @@ export interface MoveCheckDeps {
   run(cmd: string[], signal?: AbortSignal): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   /** The transcript a rehire resumes (`findClaudeTranscript`); throws when one is there but cannot be opened. */
   findTranscript(meta: AgentMeta, checkout: string): Promise<string | undefined>;
+  /**
+   * What a retirement of agent `id` would drop from its worktree, one line
+   * each (`readWorktreeProblems`), or null when git could not say. Stops
+   * its git once `signal` aborts.
+   */
+  worktreeProblems(worktree: string, id: string, signal?: AbortSignal): Promise<string[] | null>;
   /** Why a retirement of the agent could not start (its own preconditions), or null. Stops its git once `signal` aborts. */
   retirementProblem(agentDir: string, worktree: string, signal?: AbortSignal): Promise<string | null>;
   /** The repo's id, or null when none was assigned yet; never assigns one. Throws when it cannot be read. */
@@ -267,8 +273,14 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   if (meta.worktree !== false) {
     const retirement = await deps.retirementProblem(agentDir, worktree, signal);
     if (retirement) problems.push(`${agent.id} cannot be retired: ${retirement}`);
-    // Tracked changes are not probed: comparing their contents runs the
-    // repo's clean filters (Git LFS's among them), which write.
+    signal?.throwIfAborted();
+    // Work a retirement would drop, found now as the move finds it again once
+    // the agent is paused (it can change meanwhile). Its status takes no
+    // index lock; a clean filter it runs (Git LFS's) may store content in its
+    // own cache, as the move's own scan does.
+    const lost = await deps.worktreeProblems(worktree, agent.id, signal).catch(() => null);
+    if (lost === null) problems.push(`Could not read the state of ${agent.id}'s worktree`);
+    else problems.push(...lost.map(problem => `${agent.id} cannot move: ${problem}`));
     signal?.throwIfAborted();
     if (cli === "claude") {
       try {
@@ -610,7 +622,7 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
     { queueDirForKey }, { readMachineName }] =
     await Promise.all([import("../agents"), import("../registry"), import("../agent-types"), import("../agent-transcript"),
       import("../repo-id"), import("../resolve-target"), import("../outbox"), import("../machine-name")]);
-  return {
+  const local: MoveCheckDeps = {
     listRepos,
     readAgents: async repos => {
       const { agents, errors } = await readAgentsOfRepos(repos, false);
@@ -659,6 +671,8 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
       }
     },
     findTranscript: findClaudeTranscript,
+    worktreeProblems: async (worktree, id, signal) =>
+      (await import("./move-agent")).readWorktreeProblems(cmd => local.run(cmd, signal), worktree, id),
     retirementProblem: localRetirementProblem,
     repoId: storedRepoId,
     queueDir: queueDirForKey,
@@ -671,4 +685,5 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
     sandboxUnavailable: () => process.platform !== "darwin" ? `Seatbelt requires macOS (this machine is ${process.platform})`
       : Bun.which("sandbox-exec") ? null : "sandbox-exec was not found",
   };
+  return local;
 }

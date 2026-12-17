@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink } from "fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { isRecentlyCreatedDirCtx, type Agent, type AgentMeta } from "../agents";
@@ -43,6 +43,8 @@ function deps(options: {
   missing?: string[];
   paths?: Record<string, PathState>;
   claude?: boolean;
+  /** What the worktree scan finds; null when git could not say. */
+  lost?: string[] | null;
 } = {}) {
   const ran: string[] = [];
   const d: MoveCheckDeps = {
@@ -70,6 +72,7 @@ function deps(options: {
       if (options.transcript === "unreadable") throw new Error("EACCES: /home/u/.claude/projects");
       return options.transcript === "missing" ? undefined : "/home/u/.claude/projects/x/session.jsonl";
     },
+    worktreeProblems: async () => options.lost === undefined ? [] : options.lost,
     retirementProblem: async () => options.retirement ?? null,
     repoId: async () => {
       if (options.repoId instanceof Error) throw options.repoId;
@@ -172,6 +175,17 @@ describe("checkMoveSource", () => {
     const found = await checkMoveSource(worker, unreadable.deps);
     expect(found.problems).toEqual(["Could not tell whether the volume of app here tells file names apart by case"]);
     expect(found.agent && "caseSensitive" in found.agent).toBe(false);
+  });
+
+  test("work a retirement would drop stops the move in the check too, each kind its own line", async () => {
+    const worker = agent("worker-1");
+    const lost = deps({ agents: [worker], commands: movable("worker-1"),
+      lost: ["it has unmerged files (a.txt)", "a rebase is unfinished in its worktree"] });
+    expect((await checkMoveSource(worker, lost.deps)).problems).toEqual([
+      "worker-1 cannot move: it has unmerged files (a.txt)", "worker-1 cannot move: a rebase is unfinished in its worktree",
+    ]);
+    const unread = deps({ agents: [worker], commands: movable("worker-1"), lost: null });
+    expect((await checkMoveSource(worker, unread.deps)).problems).toEqual(["Could not read the state of worker-1's worktree"]);
   });
 
   test("a session file that is there but cannot be opened is a problem that names no path", async () => {
@@ -446,6 +460,17 @@ describe("this machine's dependencies", () => {
     await git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "base");
     return { dir, repo, git };
   }
+
+  test("the worktree scan runs with this machine's git: a merge left unfinished is found", async () => {
+    const { dir, repo, git } = await gitRepo();
+    try {
+      await git(repo, "checkout", "-q", "-b", "agent/worker-1");
+      const local = await localMoveCheckDeps();
+      expect(await local.worktreeProblems(repo, "worker-1")).toEqual([]);
+      await writeFile(join(repo, ".git", "MERGE_HEAD"), "0".repeat(40) + "\n");
+      expect(await local.worktreeProblems(repo, "worker-1")).toEqual(["a merge is unfinished in its worktree"]);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
 
   test("checking a repo that never hosted an agent assigns it no repository id", async () => {
     const { dir, repo } = await gitRepo();

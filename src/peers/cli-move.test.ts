@@ -47,6 +47,7 @@ function fixture(options: {
     readAgents: async () => ({ agents, unreadableRepos: [] }),
     resolveAgent: async () => ({ agent: null }),
     typeSandbox: async () => false,
+    worktreeProblems: async () => [],
     run: async cmd => {
       options.onRun?.();
       const line = cmd.join(" ");

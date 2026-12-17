@@ -780,7 +780,12 @@ describe("CLI arg parsing", () => {
     const hookAdministration = await runCli(["hooks", "uninstall"], { cwd, ancestry });
     expect(hookAdministration.exitCode).toBe(1);
     expect(hookAdministration.stderr).toContain("ib hooks is an internal operation");
-    await Bun.write(join(cwd, "agent-types", "system-coordinator.md"),
+    const typeFile = join(cwd, "agent-types", "system-coordinator.md");
+    await Bun.write(typeFile, '---\nname: system-coordinator\ninherits: missing-type\npermissions:\n  deny: ["Bash(ib peer list)"]\n---\n');
+    const invalidPolicy = await runCli(["peer", "list"], { cwd, ancestry });
+    expect(invalidPolicy.exitCode).toBe(1);
+    expect(invalidPolicy.stdout).toBe("");
+    await Bun.write(typeFile,
       '---\nname: system-coordinator\nspawnable: false\npermissions:\n  deny: ["Bash(ib export-logs --out=./blocked-logs:*)", "Bash(ib peer list)"]\n---\n');
     const blockedPeerList = await runCli(["peer", "list"], { cwd, ancestry });
     expect(blockedPeerList.exitCode).toBe(1);

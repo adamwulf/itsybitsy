@@ -109,11 +109,20 @@ describe("ib peer (CLI)", () => {
     const result = await cli.run(["peer", "list"], { cwd: sessionCwd });
     expect(result.exitCode, result.stderr).toBe(0);
     expect(result.stdout).toBe("No paired peers.\n");
-    const attach = await cli.run(["peer", "attach", "--help"], {
-      cwd: cli.cwd, env: { TMUX: "/tmp/fake-tmux,1,0" },
+    const attach = await cli.run(["peer", "attach", `${ID_A}/remote/worker`], {
+      ancestry: { pid: 300, parents: [[300, 1]], identityCurrent: true, terminal: "tmux" },
     });
-    expect(attach.exitCode, attach.stderr).toBe(0);
-    expect(attach.stdout).toContain("Usage: ib peer attach");
+    expect(attach.exitCode).toBe(1);
+    expect(attach.stderr.trim()).toBe("Error: ib peer attach needs an interactive terminal");
+  });
+
+  test("listing peers does not create a watch log during caller verification", async () => {
+    await cli.writeRegistry({ version: 1, repos: [{ name: "empty-repo", path: cli.cwd }] });
+    const log = Bun.file(join(cli.home, ".itsybitsy", "watch.log"));
+    const result = await cli.run(["peer", "list"], { env: { IB_WATCH_LOG_PATH: log.name! } });
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout).toBe("No paired peers.\n");
+    expect(await log.exists()).toBe(false);
   });
 
   test("the peer CLI refuses identity creation when caller ancestry cannot be checked", async () => {

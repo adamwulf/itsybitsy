@@ -18535,3 +18535,23 @@ describe("Repo header main hash (§8.11)", () => {
     expect(dashboard.rightPane.repoMainHead).toBeNull();
   });
 });
+
+// SPEC.md §3.7: each watcher update hands the repos' running pushes and pulls to the tree.
+test("onUpdate passes the watcher's repoSync to the agent tree, so the repo header shows its arrow", () => {
+  const dashboard = makeDashboard();
+  const agent = makeAgent("agent-a", "/test/repo");
+  const flat = [makeFlatRepoHeader("my-repo", "/test/repo", true), makeFlatAgent(agent)];
+  const publish = (repoSync: Map<string, { push: boolean; pull: boolean }>) => {
+    dashboard.watcher = {
+      lastAgents: [agent], lastDetectedAgents: [agent], lastLiveTmuxSessions: new Set(), lastTmuxPanePids: new Map(),
+      healthReports: new Map(), repoSync,
+    } as unknown as DashboardComponent["watcher"];
+    dashboard.onUpdate([agent], flat, []);
+  };
+  const header = () => stripAnsi(dashboard.agentTree.render(80)[0]!);
+
+  publish(new Map([["/test/repo", { push: true, pull: false }]]));
+  expect(header()).toContain("my-repo ↑");
+  publish(new Map());
+  expect(header()).not.toMatch(/[↑↓↕]/);
+});

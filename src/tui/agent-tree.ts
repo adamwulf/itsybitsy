@@ -651,6 +651,8 @@ export class AgentTreeComponent implements Component {
     }
     // These public sets can change in place. Only the active filters depend on them.
     if (this.repoFilter !== "all") {
+      // The watcher publishes a new Map each refresh, so its identity is the input.
+      inputs.push(this.repoSync);
       inputs.push(this.pinnedRepoPaths.size);
       for (const path of this.pinnedRepoPaths) inputs.push(path);
       inputs.push(this.pinnedRemoteRepoNames.size);
@@ -761,7 +763,9 @@ export class AgentTreeComponent implements Component {
    * The V filter's header rule (repoFilter "non-empty" / "running-only") over
    * `entries`, whose agent rows repoRows already filtered. Callers skip it
    * for "all". A header with no shown agent stays when it is selected,
-   * pinned, sticky-revealed, or (local) passes the mode's repo test.
+   * pinned, sticky-revealed, or (local) passes the mode's repo test or has a
+   * push or pull running (its ↑/↓/↕, SPEC §3.7: the push after a merge starts
+   * once the merged agent, maybe the repo's last, is gone).
    */
   private applyRepoFilter(entries: FlatEntry[], repoFilter: Exclude<RepoFilter, "all">): FlatEntry[] {
     const sticky = this._stickyRevealedRepoPath;
@@ -771,7 +775,7 @@ export class AgentTreeComponent implements Component {
       if (next?.kind === "agent" || next?.kind === "remote-agent" || this.isSelectedRow(f)) return true;
       if (f.kind === "remote-repo-header") return this.pinnedRemoteRepoNames.has(f.repoRegistryName.toLowerCase());
       const passes = repoFilter === "non-empty" ? f.hasAgents : f.hasNonStoppedAgents;
-      return passes || this.pinnedRepoPaths.has(f.repoPath) || f.repoPath === sticky;
+      return passes || this.pinnedRepoPaths.has(f.repoPath) || f.repoPath === sticky || this.repoSync.has(f.repoPath);
     });
   }
 

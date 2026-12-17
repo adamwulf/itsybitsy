@@ -2437,6 +2437,36 @@ describe("manager cycles, self managers and repo coordinators through the produc
     expect(rows(tree)).toEqual(PEER_RUNNING);
   });
 
+  // SPEC §3.7: the push after a merge starts once the merged agent is gone,
+  // maybe the repo's last, so a V filter keeps a header whose repo is pushing.
+  test("a V filter keeps an agentless local repo while it pushes or pulls, local and peered, and drops it once that ends", () => {
+    for (const withPeer of [false, true]) {
+      const tree = makeTree(withPeer);
+      const cases = [
+        ["non-empty", (withPeer ? PEER_ALL : LOCAL_ALL).filter((row) => row !== "[gamma]")],
+        ["running-only", withPeer ? PEER_RUNNING : LOCAL_RUNNING],
+      ] as const;
+      for (const [filter, without] of cases) {
+        tree.setRepoFilter(filter);
+        for (const state of [{ push: true, pull: false }, { push: false, pull: true }]) {
+          // The watcher publishes a new Map each refresh.
+          tree.repoSync = new Map([["/repos/gamma", state]]);
+          expect({ withPeer, filter, state, rows: rows(tree) }).toEqual({ withPeer, filter, state, rows: [...without, "[gamma]"] });
+          tree.repoSync = new Map();
+          expect({ withPeer, filter, state, rows: rows(tree) }).toEqual({ withPeer, filter, state, rows: without });
+        }
+      }
+    }
+  });
+
+  test("Favorites keeps its own rule: an agentless repo stays hidden while it pushes", () => {
+    const tree = makeTree();
+    tree.toggleFavorite("studio/beta/solo");
+    tree.setFavoritesOnly(true);
+    tree.repoSync = new Map([["/repos/gamma", { push: true, pull: false }]]);
+    expect(rows(tree)).toEqual(["[beta]", "└── solo"]);
+  });
+
   test("Favorites: any member of a cycle shows the whole cycle, and a coordinator's child shows with its own, under every V filter, local and remote", () => {
     // Per favorite: the Favorites rows, and those rows under running-only.
     const cycle = ["[alpha]", "└── cyc-a", "    └── cyc-c", "        └── cyc-b"];

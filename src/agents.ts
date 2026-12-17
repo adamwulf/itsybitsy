@@ -3192,6 +3192,8 @@ export const CLAUDE_PID_START_MARGIN_SECONDS = 60;
  *    machine's info panel draws it (the `agent-probe` op, SPEC §20.4). It
  *    uses a fresh bounded observation on a miss and never writes the cache.
  *    A delayed probe could otherwise overwrite a newer local observation.
+ *  - repo-sync's readRepoSync, a repo's push/pull arrow (SPEC §3.7): counts a
+ *    sync marker's writer as live, so the arrow shows for one extra window.
  *
  * BYPASSES the cache — every decision that destroys something. Each deletes
  * the entry and probes fresh at the moment of use, so no teardown, signal, or
@@ -3201,10 +3203,11 @@ export const CLAUDE_PID_START_MARGIN_SECONDS = 60;
  *    the tmux session alike).
  *  - isPidAliveSinceUncached: confirming a dead verdict in the claude_pid gate
  *    before the reap, both lifecycle-lock gates (stepping over a reclaim
- *    claim, reclaiming an owner's lock), and taking over the iroh endpoint lock
- *    (src/peers/endpoint-lock.ts). The gate skips it only when the reap is
- *    memoized as a no-op (reapPassMemos) — then no teardown follows and the
- *    cached read only renders.
+ *    claim, reclaiming an owner's lock), taking over the iroh endpoint lock
+ *    (src/peers/endpoint-lock.ts), and readRepoSync's deletion of a sync
+ *    marker whose writer reads as gone (src/repo-sync.ts). The gate skips it
+ *    only when the reap is memoized as a no-op (reapPassMemos) — then no
+ *    teardown follows and the cached read only renders.
  *
  * The rule the split encodes: a cached process-start read may RENDER a state,
  * never AUTHORIZE a teardown. A new caller that only labels something belongs

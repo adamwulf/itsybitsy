@@ -2,15 +2,15 @@
  * Repo sync markers (SPEC.md §3.7): while a process pushes or pulls a repo's
  * main branch, it keeps an empty marker file in `<repo>/.itsybitsy/sync/`, so
  * `ib watch` can show `↑`, `↓` or `↕` after the repo's name whichever process
- * runs the push or pull: the dashboard itself, a terminal's `ib merge`,
- * `ib push` or `ib pull`, or a watchdog's brokered merge.
+ * runs the push or pull: the dashboard itself (its merges, and its automatic
+ * pulls for peers), or a terminal's `ib merge`, `ib push` or `ib pull`.
  *
  * The file name carries everything a reader needs, so a reader lists the
  * directory and opens no file: `<kind>-<pid>-<pidEpoch>-<seq>`. `pidEpoch` is
  * the writer's own process start (selfProcessStartEpochSeconds, 0 when it
- * cannot be read), so a marker left by a writer that died, even one whose PID
- * was later reused, reads as gone. `seq` tells apart two runs of one kind in
- * one process.
+ * cannot be read), so a marker left by a writer that died reads as gone even
+ * once its PID is reused, unless the epoch is 0 (then the PID alone decides).
+ * `seq` tells apart two runs of one kind in one process.
  */
 
 import { mkdir, readdir, unlink, writeFile } from "fs/promises";

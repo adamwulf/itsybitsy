@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { IDLE_TIMEOUT_MS, MAX_HEADER_BYTES } from "./transfer-limits";
 import { access, mkdir, open, opendir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { IbCommandResult } from "../ib-commands";
 import { readMachineName } from "../machine-name";
 import { registeredQueueRepo } from "../outbox";
@@ -163,6 +163,7 @@ export function handoffMoveCommits(peer: string, machine: string, request: MoveC
     },
     prepare: async () => ({ peer, moveCommits: request }),
     keepResultOnCancel: true,
+    claimOwnerGone: MOVE_COMMITS_INTERRUPTED,
   });
 }
 
@@ -234,10 +235,16 @@ async function handoffPeerRequest(options: {
    * replaced by "outcome unknown" (a carry of commits, which writes).
    */
   keepResultOnCancel?: boolean;
+  /**
+   * What to report, at once, when the ib watch that claimed the request is
+   * gone (its pid, recorded in the claim's name, is not alive) and no result
+   * was left: rather than waiting out the deadline for a timeout.
+   */
+  claimOwnerGone?: string;
   overall?: OverallDeadline;
   baseDir?: () => string;
 }): Promise<IbCommandResult> {
-  const { id, success, signal, onProgress, beforePublish, overall, keepResultOnCancel } = options;
+  const { id, success, signal, onProgress, beforePublish, overall, keepResultOnCancel, claimOwnerGone } = options;
   const unknown = overall ? overall.unknown : SEND_UNKNOWN;
   let published = false;
   try {
@@ -321,6 +328,15 @@ async function handoffPeerRequest(options: {
         deadline = overall && !overall.idle ? publishedAt + overall.timeout : performance.now() + IDLE_TIMEOUT_MS;
       }
       progressRead ??= readProgress().finally(() => { progressRead = undefined; });
+      if (claimOwnerGone && claimed) {
+        const owner = parseClaim(basename(claimed))?.owner;
+        if (owner && !isPidAliveCtx.fn(owner.pid)) {
+          const last = await readResult.final(150, signal);
+          if (last && !signal?.aborted) return consume(last);
+          polling = false;
+          return fail(claimOwnerGone);
+        }
+      }
       if (performance.now() >= deadline) break;
       await Bun.sleep(50);
     }

@@ -1430,8 +1430,10 @@ export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader
     // attempted FIN, for the head sent, kept under the hidden ref. Anything
     // else after FIN is malformed, so its outcome is unknown.
     success: reply => {
-      // The receiver's ref update was still running: neither a success nor a refusal.
-      if (reply.op === MOVE_BUNDLE_OP && reply.ok === false && reply.unknown === true) {
+      // The receiver's ref update was still running: neither a success nor a
+      // refusal. Only after the receipt, with its reason: else it is malformed.
+      if (reply.op === MOVE_BUNDLE_OP && reply.ok === false && reply.unknown === true && receiptAfterFin &&
+          payload[0] === BODY_RECEIVED[0] && typeof reply.reason === "string") {
         throw new RefUpdateUnfinished(`its update of ${incomingCommitsRef(header.id)} had not finished; it may still land`);
       }
       if (!receiptAfterFin || payload[0] !== BODY_RECEIVED[0] || reply.op !== MOVE_BUNDLE_OP || reply.ok !== true) return NOT_SUCCESS;

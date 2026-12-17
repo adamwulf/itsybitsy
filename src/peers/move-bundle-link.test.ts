@@ -176,13 +176,16 @@ describe("carrying commits over the trusted link", () => {
       await far.finish();
       expect(await pushed).toEqual({ head, ref: incomingCommitsRef("worker-1") });
       // A success without the receipt newline, or for another head, is not one: after FIN its outcome is unknown.
-      for (const reply of [{ op: MOVE_BUNDLE_OP, ok: true, head, ref: incomingCommitsRef("worker-1") },
-        { op: MOVE_BUNDLE_OP, ok: true, head: "f".repeat(40), ref: incomingCommitsRef("worker-1") }]) {
+      // So is an "update still running" reply without the receipt or without its reason.
+      for (const [prefix, reply] of [["", { op: MOVE_BUNDLE_OP, ok: true, head, ref: incomingCommitsRef("worker-1") }],
+        ["\n", { op: MOVE_BUNDLE_OP, ok: true, head: "f".repeat(40), ref: incomingCommitsRef("worker-1") }],
+        ["", { op: MOVE_BUNDLE_OP, ok: false, unknown: true, reason: "still running" }],
+        ["\n", { op: MOVE_BUNDLE_OP, ok: false, unknown: true }]] as const) {
         const again = requestMoveBundle(link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: "c".repeat(40), size: 4096, sha256: "0".repeat(64) },
           head, dir, "laptop-b", clock.setTimer).catch((err: Error) => err);
         const next = await link.b.acceptBi();
         await next.readToEnd(8192);
-        await next.writeAll(new TextEncoder().encode(`${reply.head === head ? "" : "\n"}${JSON.stringify(reply)}`));
+        await next.writeAll(new TextEncoder().encode(`${prefix}${JSON.stringify(reply)}`));
         await next.finish();
         expect(((await again) as Error).message).toBe("outcome unknown — check laptop-b");
       }
@@ -500,9 +503,12 @@ describe("carrying commits over the trusted link", () => {
         storeGate.resolve();
         await waitFor(() => updating && progress > before);
         side.clock.advance(30_000);
-        // Past the first wait's end and the teardown grace after it, the update still held:
-        // only a renewed wait keeps the exchange alive to take its reply.
-        side.clock.advance(1_000);
+        // Past the first wait's end and, once a timed-out exchange has armed it, the teardown
+        // grace after it, the update still held: only a renewed wait keeps the exchange alive.
+        for (let n = 0; n < 3; n++) {
+          await Bun.sleep(10);
+          side.clock.advance(1_000);
+        }
         await Bun.sleep(20);
         updateGate.resolve();
         expect(await pushed).toEqual({ head: bundle.head, ref: incomingCommitsRef("worker-1") });

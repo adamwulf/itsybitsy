@@ -762,6 +762,19 @@ test("a carry whose CLI is gone without a cancel stops, freeing the bundle slot"
   expect(await Bun.file(join(claimed, "result.json")).json()).toEqual({ ok: false, error: "Carry interrupted" });
 });
 
+test("a carry whose claiming ib watch is gone says so at once, without waiting for a replacement watch", async () => {
+  await Bun.write(join(home, ".itsybitsy", "peer", "endpoint.lock"), String(process.pid));
+  const request = { direction: "push" as const, repo: "app", id: "w", shared: "a".repeat(40) };
+  const client = handoffMoveCommits("peer", "laptop-b", request, new AbortController().signal);
+  await waitFor(async () => (await fs.readdir(base).catch(() => [])).some(name => !name.startsWith(".")));
+  const id = (await fs.readdir(base)).find(name => !name.startsWith("."))!;
+  // A watch with another pid claims it, then is gone, leaving no result.
+  await mkdir(join(base, ".claimed"), { recursive: true });
+  isPidAliveCtx.set(pid => pid !== 999_999);
+  await fs.rename(join(base, id), join(base, ".claimed", `${id}@999999-100`));
+  expect(await client).toMatchObject({ ok: false, stderr: MOVE_COMMITS_INTERRUPTED });
+});
+
 test("a move check needs ib watch on this machine", async () => {
   expect(await handoffMoveCheck("peer", "laptop-b", { role: "target", agent: MOVE_FACTS }, new AbortController().signal))
     .toMatchObject({ ok: false, exitCode: 1, stderr: "Moving agents needs ib watch running on this machine" });

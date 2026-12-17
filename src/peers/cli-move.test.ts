@@ -6,7 +6,7 @@ import { isInertCliCommand } from "../test-cli-runner";
 import { makeAgent } from "../test-utils";
 import { MOVE_COMMITS_OLD_WATCH, MOVE_USAGE, parseMoveArgs, runMove, type MoveCliDeps } from "./cli-move";
 import type { MoveCommitsRequest } from "./move-bundle";
-import { MOVE_COMMITS_INTERRUPTED, type MoveCheckDeps, type MoveCheckRequest } from "./move-check";
+import { mergeBaseCarriedWarning, MOVE_COMMITS_INTERRUPTED, type MoveCheckDeps, type MoveCheckRequest } from "./move-check";
 import type { Peer } from "./store";
 
 const BASE = "0123456789abcdef0123456789abcdef01234567";
@@ -47,6 +47,8 @@ function fixture(options: {
       options.onRun?.();
       const line = cmd.join(" ");
       if (line.includes("merge-base")) return { stdout: BASE, stderr: "", exitCode: 0 };
+      // The merge base's first-parent line: one commit behind it, which a sample offers.
+      if (line.includes("rev-list --first-parent")) return { stdout: `${BASE}\n${SAMPLED}\n`, stderr: "", exitCode: 0 };
       if (line.includes("for-each-ref")) return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
       if (line.includes("rev-parse --verify --quiet --end-of-options")) {
         return options.localTarget?.free === false ? { stdout: "", stderr: "", exitCode: 1 } : { stdout: `${cmd.at(-1)}\n`, stderr: "", exitCode: 0 };
@@ -99,6 +101,7 @@ function fixture(options: {
 }
 
 const HEAD = "fedcba9876543210fedcba9876543210fedcba98";
+const SAMPLED = "9".repeat(40);
 
 const ok = (reply: unknown): IbCommandResult => ({ ok: true, exitCode: 0, stdout: JSON.stringify(reply), stderr: "" });
 
@@ -139,7 +142,7 @@ describe("runMove", () => {
     });
     expect(handoffs).toEqual([{
       peer: LAPTOP_B.id, machine: "laptop-b",
-      request: { role: "target", agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, history: [] } },
+      request: { role: "target", agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, history: [SAMPLED] } },
     }]);
   });
 
@@ -365,6 +368,25 @@ describe("runMove", () => {
       "The move itself would still be refused:", "  laptop-b: An agent worker-1 is already active in app"].join("\n"));
     const malformed = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: BASE }) }, carried: ok({ head: "HEAD", ref: null }) });
     expect((await runMove(["worker-1", "laptop-b", "--commits"], malformed.deps)).stderr).toBe("Could not carry the commits of worker-1: malformed result");
+  });
+
+  test("a carry that brought the merge base along says so, and drops the check's warning that it would", async () => {
+    const shallowWarning = "app here is a shallow clone: a move can need commits older than its history (deepen it with git fetch --unshallow)";
+    const { deps, carries } = fixture({ replies: {
+      "laptop-b": ok({ problems: [], warnings: [mergeBaseCarriedWarning("app", BASE, SAMPLED), shallowWarning], shared: SAMPLED }),
+    } });
+    expect(await runMove(["worker-1", "laptop-b", "--commits"], deps)).toEqual({
+      ok: true, exitCode: 0,
+      stdout: `Carried the commits of worker-1 from laptop-a to laptop-b (${HEAD.slice(0, 10)}, with its merge base ${BASE.slice(0, 10)}); laptop-b keeps them as refs/itsybitsy/incoming/worker-1`,
+      stderr: `Warning: laptop-b: ${shallowWarning}`,
+    });
+    expect(carries.map(carry => carry.request.shared)).toEqual([SAMPLED]);
+    // A carry that fails brought nothing: the warning still holds.
+    const failed = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [mergeBaseCarriedWarning("app", BASE, SAMPLED)], shared: SAMPLED }) },
+      carried: { ok: false, exitCode: 1, stdout: "", stderr: "busy, try again" } });
+    expect((await runMove(["worker-1", "laptop-b", "--commits"], failed.deps)).stderr).toBe([
+      "Could not carry the commits of worker-1 from laptop-a to laptop-b: busy, try again",
+      `Warning: laptop-b: ${mergeBaseCarriedWarning("app", BASE, SAMPLED)}`].join("\n"));
   });
 
   test("--commits stops when the receiving half did not finish, and says so", async () => {

@@ -279,6 +279,16 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   };
 }
 
+/**
+ * The receiving half's warning that its repo lacks the agent's merge base,
+ * which a carry brings along: once a carry has done that, the warning no
+ * longer applies (`isMergeBaseCarriedWarning`).
+ */
+export const mergeBaseCarriedWarning = (repo: string, base: string, shared: string): string =>
+  `${repo} here lacks the agent's merge base ${base.slice(0, 10)}: a move carries it, with the commits after ${shared.slice(0, 10)}`;
+export const isMergeBaseCarriedWarning = (text: string, base: string): boolean =>
+  text.includes(` here lacks the agent's merge base ${base.slice(0, 10)}: a move carries it, `);
+
 /** A saved model resume accepts (`isValidModel`, then `parseModel`). */
 function resumableModel(model: string): boolean {
   if (!isValidModel(model)) return false;
@@ -373,7 +383,7 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
     if (shared === null) {
       problems.push(`${repo.name} here has none of the agent's recent history (its merge base ${facts.base.slice(0, 10)} and the commits sampled behind it): pull ${repo.name} first`);
     } else if (shared !== facts.base) {
-      warnings.push(`${repo.name} here lacks the agent's merge base ${facts.base.slice(0, 10)}: a move carries it, with the commits after ${shared.slice(0, 10)}`);
+      warnings.push(mergeBaseCarriedWarning(repo.name, facts.base, shared));
     }
     // A partial clone can lack objects of its own history that the agent's commits reuse.
     if (await isPartialClone(deps.run, repo.path, signal)) {

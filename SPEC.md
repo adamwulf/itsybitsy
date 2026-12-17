@@ -2485,7 +2485,7 @@ When the `coordinator` or `active-agent` panel has focus, an input field appears
 
 Panels with input fields (`active-agent`, `coordinator`, `repo-coordinator`) use a three-level sub-focus system. When Tab moves focus to one of these panels, it enters **pane** sub-focus first: no cursor, and all dashboard shortcuts work normally. The agent panel's input field is visible but inactive there; the two coordinator panels do not draw their field until **input**. When Shift-Tab moves focus to one of these panels from the next panel, it enters **send** sub-focus, so Shift-Tab retraces Tab's path exactly.
 
-The input and send stops exist only while the current view can show the panel's input field and it accepts text; the system coordinator's also wait for its session's first capture. At **pane** the coordinators' field is not yet on screen, but its stops still exist. In a view that cannot show the field, the panel has only its **pane** stop: Tab and Shift-Tab pass through it and keys go to the dashboard, so that view's hidden draft is never typed into or submitted. A sub-focus of **input** or **send** left over when the view changes, such as `p` from **send** to the coordinator's DASHBOARD view or `d` from **send** to DIFF, drops to **pane** at the next key; the draft is kept. A coordinator restart that clears its capture is not a view change and keeps the sub-focus. The views that cannot show the field are listed below.
+The input and send stops exist only while the current view can show the panel's input field and it accepts text; the system coordinator's also wait for its pane's first poll, which counts even when it finds the session stopped. At **pane** the coordinators' field is not yet on screen, but its stops still exist. In a view that cannot show the field, the panel has only its **pane** stop: Tab and Shift-Tab pass through it and keys go to the dashboard, so that view's hidden draft is never typed into or submitted. A sub-focus of **input** or **send** left over when the view changes, such as `p` from **send** to the coordinator's DASHBOARD view or `d` from **send** to DIFF, drops to **pane** at the next key; the draft is kept. A coordinator restart, which resets that poll, is not a view change and keeps the sub-focus. The views that cannot show the field are listed below.
 
 - `active-agent`: no agent or message-taking peer row is selected (a peer repo header takes no messages), TREE, the full-width modes (DENIALS, ERRORS, DIFF, QUESTIONS, REPO), and a team channel. A peer coordinator's field shows in every mode but TREE.
 - `coordinator` (system): any view but TMUX.
@@ -2512,7 +2512,7 @@ The input field takes 3 lines of vertical space: top separator, input line, bott
 
 When a panel with an input field has focus, routing depends on the sub-focus state:
 
-**pane sub-focus** (default when Tab gives the panel focus; Shift-Tab gives it focus at **send** when the view can show the input field and the terminal is not below its minimum size, §13.4):
+**pane sub-focus** (default when Tab gives the panel focus; Shift-Tab gives it focus at **send** when the input and send stops exist and the terminal is not below its minimum size, §13.4):
 - All dashboard keybindings work normally (`[`/`]` resize, `j`/`k` navigate, `p`/`n` cycle pane modes, action keys)
 - Tab enters **input** sub-focus; Shift+Tab moves to the previous panel
 

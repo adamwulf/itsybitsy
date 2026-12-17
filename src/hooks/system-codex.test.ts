@@ -225,11 +225,18 @@ describe("system Codex hooks", () => {
     await run("user-prompt-submit", startup());
     const typeFile = join(home, "agent-types", "system-coordinator.md");
     const deny = '---\nname: system-coordinator\npermissions:\n  deny: ["Bash(ib peer list)"]\n';
-    for (const content of [deny, `${deny}---\n`.replaceAll("\n", "\r\n")]) {
+    for (const [content, reason] of [
+      [deny, "Unterminated agent type frontmatter"],
+      [`${deny}---\n`.replaceAll("\n", "\r\n"), "Tool denied by system coordinator permissions"],
+    ] as const) {
       await Bun.write(typeFile, content);
-      expect((await run("pre-tool-use", bash("ib peer list"))).permissionDecision).toBe("deny");
+      expect(await run("pre-tool-use", bash("ib peer list"))).toMatchObject({
+        permissionDecision: "deny", permissionDecisionReason: expect.stringContaining(reason),
+      });
       expect((await run("pre-tool-use", bash("ib list"))).permissionDecision).toBe("allow");
     }
+    await Bun.write(typeFile, '---\r\nname: system-coordinator\r\npermissions:\r\n  deny:\r\n    # Rules disabled by the operator.\r\n---\r\n');
+    expect((await run("pre-tool-use", bash("ib peer list"))).permissionDecision).toBe("allow");
   });
 
   test("keeps old slash commands invalid until a verified Codex prompt observes the conversation", async () => {

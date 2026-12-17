@@ -794,6 +794,11 @@ describe("CLI arg parsing", () => {
     }
     const preflight = await runCli(["hooks", "codex-pre-tool-use", "@system", "--dry-run"], { cwd });
     expect(preflight.exitCode, preflight.stderr).toBe(0);
+    await Bun.write(typeFile, "---\nname: system-coordinator\ninherits: invalid-parent\n---\n");
+    await Bun.write(join(cwd, "agent-types", "invalid-parent.md"), "---\nname: invalid-parent\n");
+    const invalidParent = await runCli(["peer", "list"], { cwd, ancestry });
+    expect(invalidParent.exitCode).toBe(1);
+    expect(invalidParent.stderr).toContain("invalid-parent.md: Unterminated agent type frontmatter");
     await Bun.write(typeFile,
       '---\nname: system-coordinator\nspawnable: false\npermissions:\n  deny: ["Bash(ib export-logs --out=./blocked-logs:*)", "Bash(ib peer list)"]\n---\n');
     const blockedPeerList = await runCli(["peer", "list"], { cwd, ancestry });

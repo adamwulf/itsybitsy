@@ -3,7 +3,7 @@ import { mkdtemp, realpath, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
-  createAgentBundle, importAgentBundle, incomingCommitsRef, newestSharedCommit, sampleBaseHistory, type RunCommand,
+  createAgentBundle, importAgentBundle, incomingCommitsRef, isPartialClone, newestSharedCommit, sampleBaseHistory, type RunCommand,
 } from "./move-commits";
 import { moveGitEnv } from "./move-check";
 
@@ -252,6 +252,7 @@ describe("the commits a move carries", () => {
       await createAgentBundle(run, origin, "worker-1", fork, file);
       const partial: RunCommand = async (cmd, signal) => {
         if (cmd.includes("--get-regexp")) return { stdout: "remote.origin.promisor true\n", stderr: "", exitCode: 0 };
+        if (cmd.includes("extensions.partialClone")) return { stdout: "", stderr: "", exitCode: 1 };
         if (cmd.includes("rev-list") && cmd.includes("--quiet")) return { stdout: "", stderr: "fatal: bad tree object", exitCode: 128 };
         return run(cmd, signal);
       };
@@ -267,6 +268,21 @@ describe("the commits a move carries", () => {
       await git(blobless, "branch", "agent/worker-1", `origin/agent/worker-1`);
       await expect(createAgentBundle(run, blobless, "worker-1", commits[0]!, join(dir, "sent.bundle")))
         .rejects.toThrow("This repo is a partial clone that lacks objects the commits of worker-1 need: fetch them here (check out or diff those commits), then carry again");
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("a partial clone is known by any boolean git reads as true, and only a missing object is blamed on it", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-")));
+    try {
+      const { repo, commits } = await repoWithCommits(dir, 2);
+      expect(await isPartialClone(run, repo)).toBe(false);
+      await git(repo, "config", "remote.origin.promisor", "yes");
+      expect(await isPartialClone(run, repo)).toBe(true);
+      // A bundle that fails for another reason (a full volume) keeps the generic failure.
+      await git(repo, "branch", "agent/worker-1", commits[1]!);
+      const full: RunCommand = async (cmd, signal) => cmd.includes("bundle") && cmd.includes("create")
+        ? { stdout: "", stderr: "fatal: write error: No space left on device", exitCode: 128 } : run(cmd, signal);
+      await expect(createAgentBundle(full, repo, "worker-1", commits[0]!, join(dir, "w.bundle"))).rejects.toThrow("Could not bundle the commits of worker-1");
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 

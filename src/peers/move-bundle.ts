@@ -261,9 +261,10 @@ function prepareScratch(deps: MoveBundleDeps, name: string, id: string, signal?:
 
 /**
  * Store a received bundle under the phase deadline, then, with `allowed`
- * passed once more, keep its head under the hidden ref outside it: the ref
- * update is the carry's commit point, so a deadline never reports a failure
- * while it may still land.
+ * passed once more, keep its head under the hidden ref: the ref update is
+ * the carry's commit point. It runs after the store's deadline and is never
+ * stopped; its wait is bounded, and a wait that ends (the deadline, a
+ * disconnect, a shutdown) while it still runs reports an unknown outcome.
  */
 async function storeAndKeep(deps: MoveBundleDeps, repo: RepoEntry, id: string, file: string, options: Omit<ImportOptions, "allowed">,
   allowed: () => Promise<void>, signal?: AbortSignal, setTimer?: Timer): Promise<string> {
@@ -282,8 +283,10 @@ async function storeAndKeep(deps: MoveBundleDeps, repo: RepoEntry, id: string, f
     await withinPhaseDeadline(`Keeping the commits of ${id}`, () => updating, signal, setTimer);
   } catch (err) {
     if (settled) throw err;
-    if (signal?.aborted) throw signal.reason;
-    throw new Error(`The update of ${incomingCommitsRef(id)} did not finish within ${MOVE_BUNDLE_PHASE_DEADLINE_MS / 1000} s; it may still land`);
+    // The update still runs: whatever ended the wait, the ref may still land.
+    const why = signal?.aborted ? `when the carry stopped (${signal.reason instanceof Error ? signal.reason.message : String(signal.reason)})`
+      : `within ${MOVE_BUNDLE_PHASE_DEADLINE_MS / 1000} s`;
+    throw new Error(`The update of ${incomingCommitsRef(id)} had not finished ${why}; it may still land`, { cause: signal?.aborted ? signal.reason : err });
   }
   return head;
 }

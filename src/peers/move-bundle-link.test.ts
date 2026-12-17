@@ -477,8 +477,41 @@ describe("carrying commits over the trusted link", () => {
   test("a ref update that does not finish by the deadline frees the slot and says the ref may still change", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
     const { source, target, main, head } = await machines(dir);
-    const clock = createFakeClock();
     // A hook in the repo's config that hangs: the update waits until released.
+    const release = Promise.withResolvers<void>();
+    let updating = false;
+    const hung: RunCommand = async (cmd, signal) => {
+      if (cmd.includes("update-ref")) { updating = true; await release.promise; }
+      return run(cmd, signal);
+    };
+    const side = serve(target, { ...depsFor(target), run: hung });
+    try {
+      const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
+      try {
+        const pushed = requestMoveBundle(side.link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: main[1]!, size: bundle.size, sha256: bundle.sha256! },
+          bundle.head, bundle.dir, "laptop-b", side.clock.setTimer).catch((err: Error) => err);
+        await waitFor(() => updating);
+        side.clock.advance(MOVE_BUNDLE_PHASE_DEADLINE_MS);
+        expect(await pushed).toEqual(new PeerErrorReply(
+          `The update of ${incomingCommitsRef("worker-1")} had not finished within ${MOVE_BUNDLE_PHASE_DEADLINE_MS / 1000} s; it may still land`));
+      } finally { await bundle.cleanup(); }
+      // The receiver's slot is free while git still runs: a fetch is answered, not refused as busy.
+      await expect(requestMoveBundleFetch(side.link.a, { repo: "app", id: "worker-2", shared: main[1]! }, async () => {}, "laptop-b", side.clock.setTimer))
+        .rejects.toThrow(new PeerErrorReply("Agent not found: worker-2"));
+      // Not stopped: once the hook lets it, the update lands.
+      release.resolve();
+      await waitFor(async () => (await run(["git", "-C", target, "rev-parse", "--verify", "--quiet", incomingCommitsRef("worker-1")])).stdout.trim() === head);
+    } finally {
+      release.resolve();
+      side.link.a.close(PEER_CLOSE.done, "done");
+      await side.done;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a pull whose wait for the ref update ends on a disconnect says the ref may still land", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    const { source, target, main, head } = await machines(dir);
     const release = Promise.withResolvers<void>();
     let updating = false;
     const hung: RunCommand = async (cmd, signal) => {
@@ -489,15 +522,15 @@ describe("carrying commits over the trusted link", () => {
       const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
       const body = new Uint8Array(await Bun.file(bundle.file!).arrayBuffer());
       await bundle.cleanup();
+      const disconnect = new AbortController();
       const pulled = pullAgentBundle("app", "worker-1", main[1]!, { ...depsFor(target), run: hung }, async sink => {
         await sink(body);
         return { head, size: body.length };
-      }, { setTimer: clock.setTimer }).catch((err: Error) => err);
+      }, { signal: disconnect.signal }).catch((err: Error) => err);
       await waitFor(() => updating);
-      clock.advance(MOVE_BUNDLE_PHASE_DEADLINE_MS);
+      disconnect.abort(new Error("laptop-b is disconnected"));
       expect(((await pulled) as Error).message)
-        .toBe(`The update of ${incomingCommitsRef("worker-1")} did not finish within ${MOVE_BUNDLE_PHASE_DEADLINE_MS / 1000} s; it may still land`);
-      // Not stopped: once the hook lets it, the update lands.
+        .toBe(`The update of ${incomingCommitsRef("worker-1")} had not finished when the carry stopped (laptop-b is disconnected); it may still land`);
       release.resolve();
       await waitFor(async () => (await run(["git", "-C", target, "rev-parse", "--verify", "--quiet", incomingCommitsRef("worker-1")])).stdout.trim() === head);
     } finally {

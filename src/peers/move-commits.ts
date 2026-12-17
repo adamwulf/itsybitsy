@@ -94,13 +94,15 @@ const BUNDLE_SIZE_POLL_MS = 100;
  * (`remote.<name>.promisor`), or, in older clones, `extensions.partialClone`.
  */
 export async function isPartialClone(run: RunCommand, repoPath: string, signal?: AbortSignal): Promise<boolean> {
-  const listed = await run(["git", "-C", repoPath, "config", "--get-regexp", PARTIAL_CLONE_KEYS], signal);
-  return listed.stdout.split("\n").some(line => {
-    const [key, value = ""] = line.trim().split(/\s+/, 2);
-    return key === "extensions.partialclone" ? value !== "" : key !== undefined && key.endsWith(".promisor") && value === "true";
-  });
+  // Git reads `promisor` as a boolean (`yes`, `on`, `1` too): let it say which are true.
+  const promisors = await run(["git", "-C", repoPath, "config", "--type=bool", "--get-regexp", PROMISOR_KEYS], signal);
+  if (promisors.stdout.split("\n").some(line => line.trim().endsWith(" true"))) return true;
+  return (await run(["git", "-C", repoPath, "config", "--get", "extensions.partialClone"], signal)).stdout.trim() !== "";
 }
-export const PARTIAL_CLONE_KEYS = "^(remote\\..*\\.promisor|extensions\\.partialclone)$";
+export const PROMISOR_KEYS = "^remote\\..*\\.promisor$";
+
+/** Git's word that an object is not here (missing, or one a partial clone would have to fetch). */
+const MISSING_OBJECT = /missing|bad (tree|blob|commit|tag) object|could not fetch|promisor|lazy fetch/i;
 
 /** Why a partial clone could not take part: it lacks objects the agent's commits need, which it never fetched. */
 export const partialCloneLacks = (id: string): string =>
@@ -149,8 +151,10 @@ export async function createAgentBundle(run: RunCommand, repoPath: string, id: s
   } finally { clearInterval(measure); }
   if (tooLarge.signal.aborted) throw tooLarge.signal.reason;
   if (made.exitCode !== 0) {
-    // A partial clone can lack objects in the range it must send: it never fetched them.
-    throw new Error(await isPartialClone(run, repoPath, signal) ? partialCloneLacks(id) : `Could not bundle the commits of ${id}`);
+    // A partial clone can lack objects in the range it must send: it never
+    // fetched them. Said only when git says an object is missing.
+    const lacks = MISSING_OBJECT.test(made.stderr) && await isPartialClone(run, repoPath, signal);
+    throw new Error(lacks ? partialCloneLacks(id) : `Could not bundle the commits of ${id}`);
   }
   const head = await bundleHead(run, repoPath, id, file, signal);
   if (head !== tip && await isAncestor(run, repoPath, shared, head, signal) !== 0) {
@@ -223,9 +227,11 @@ export async function storeAgentBundle(run: RunCommand, repoPath: string, id: st
     throw new Error(`Could not store the commits of ${id} from the bundle`);
   }
   if (!await hasCommit(run, repoPath, head, signal)) throw new Error(whole);
-  if ((await run(["git", "-C", repoPath, "rev-list", "--objects", "--quiet", head, "--not", "--all"], signal)).exitCode !== 0) {
+  const connected = await run(["git", "-C", repoPath, "rev-list", "--objects", "--quiet", head, "--not", "--all"], signal);
+  if (connected.exitCode !== 0) {
     // A partial clone can lack objects of its own history that the commits reuse (a tree a treeless clone never fetched).
-    throw new Error(await isPartialClone(run, repoPath, signal) ? partialCloneLacks(id) : whole);
+    const lacks = MISSING_OBJECT.test(connected.stderr) && await isPartialClone(run, repoPath, signal);
+    throw new Error(lacks ? partialCloneLacks(id) : whole);
   }
   if (options.shared !== undefined && await isAncestor(run, repoPath, options.shared, head, signal) !== 0) {
     throw new Error(`The commits of ${id} do not follow from ${options.shared.slice(0, 10)}`);
@@ -238,10 +244,10 @@ export async function storeAgentBundle(run: RunCommand, repoPath: string, id: st
  * carry's one write. No hook from the hooks directory runs
  * (`core.hooksPath=/dev/null`); a hook defined in the repo's config (Git
  * 2.54's `hook.<name>.*`) still does, as for any ref update there: it is the
- * receiving user's own configuration, and can refuse the update. Not stopped once begun (it takes milliseconds):
- * a kill mid-update would leave the ref's lock file behind and refuse the
- * next carry. The caller runs it outside any phase deadline, so a carry
- * never reports a failure while it may still land.
+ * receiving user's own configuration, and can refuse the update. Not
+ * stopped once begun (it takes milliseconds): a kill mid-update would leave
+ * the ref's lock file behind and refuse the next carry. A caller that stops
+ * waiting for it reports an unknown outcome, since it may still land.
  */
 export async function keepIncomingRef(run: RunCommand, repoPath: string, id: string, head: string): Promise<void> {
   const target = incomingCommitsRef(id);

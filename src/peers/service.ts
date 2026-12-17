@@ -75,8 +75,12 @@ import { finishRecovery, sweepDiffCopies, sweepOutgoingDirectories } from "./tra
 
 import { createPeerOutboxPoll, type pollPeerOutbox } from "./peer-outbox";
 import type { AttachmentEntry, SendHeader } from "./send-frame";
-import { PEER_CLOSE, cleanRemoteText, closeQuietly, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestMergePush, requestMoveCheck, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
-import { acceptMoveCheck, localMoveCheckDeps, type MoveCheckDeps, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
+import { PEER_CLOSE, cleanRemoteText, closeQuietly, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestMergePush, requestMoveBundle, requestMoveBundleFetch, requestMoveCheck, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
+import { acceptMoveCheck, localMoveCheckDeps, MOVE_COMMITS_INTERRUPTED, type MoveCheckDeps, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
+import {
+  bundleAgentCommits, MOVE_BUNDLE_FETCH_OP, MOVE_BUNDLE_OP, pullAgentBundle, receiveMoveBundle,
+  type CarriedCommits, type MoveBundleDeps, type MoveBundleRequest, type MoveCommitsRequest,
+} from "./move-bundle";
 import type { RemoteSnapshotReply } from "./remote-snapshot";
 import { createMessageReceiver, targetLabel } from "./receive-message";
 import { createAttachmentReceiver, totalBytes } from "./receive-attachments";
@@ -211,6 +215,8 @@ export interface PeerServiceDeps {
   remoteLifecycle?: RemoteLifecycleDeps;
   /** This machine's half of a paired machine's move check (move-check.ts), made per request. Without it the request is refused. */
   moveCheck?: () => Promise<MoveCheckDeps>;
+  /** Carrying an agent's commits as a bundle (move-bundle.ts), made per request. Without it both bundle ops are refused. */
+  moveBundles?: () => Promise<MoveBundleDeps>;
   remoteQuestions?: RemoteQuestionDeps;
   remotePermissions?: RemotePermissionDeps;
   /** [Send Esc] from a paired dashboard on this machine's agents (SPEC §20.4 "Remote Esc"). */
@@ -278,6 +284,7 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
       readRepoAgents, detectAgentStates, machine, notice,
     },
     moveCheck: localMoveCheckDeps,
+    moveBundles: localMoveCheckDeps,
     remoteQuestions: { listRepos, acknowledgeQuestion, notice },
     remotePermissions: { listRepos, effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, notice },
     remoteEsc: { listRepos, sendTmuxEscape, prepareCoordinatorEscape: () => prepareCoordinatorEscape(IB_COORDINATOR_SESSION, machine, log), notice },
@@ -416,6 +423,30 @@ export function describePaths(paths: readonly IrohPath[]): { key: string; text: 
 }
 
 /** `transfer` with `progress` also told of each of its progress reports. */
+/** One signal per connection that aborts when it closes: carries on it share it, so none adds a wait of its own. */
+const connectionSignals = new WeakMap<PairConnection, AbortSignal>();
+function connectionGone(conn: PairConnection, machine: string): AbortSignal {
+  let signal = connectionSignals.get(conn);
+  if (!signal) {
+    const controller = new AbortController();
+    void conn.closed().then(() => controller.abort(new Error(`${machine} is disconnected`)), () => {});
+    connectionSignals.set(conn, signal = controller.signal);
+  }
+  return signal;
+}
+
+/**
+ * Whether `err`, or an error it was raised for (an unknown outcome after FIN
+ * keeps the failure as its cause), is this watch's own endpoint or shutdown
+ * stopping the work.
+ */
+function stoppedHere(err: unknown): boolean {
+  for (let at = err, depth = 0; at instanceof Error && depth < 4; at = at.cause, depth++) {
+    if (at.message === "Endpoint stopped" || at.message === "Watcher shutting down") return true;
+  }
+  return false;
+}
+
 function reportingTo(progress: (bytes: number) => void, transfer: OutgoingTransfer = {}): OutgoingTransfer {
   return {
     ...transfer,
@@ -532,6 +563,7 @@ export class PeerService {
 
   private readonly headerReaders = new Set<import("./pairing").PairStream>();
   private readonly agentTypePublishSlot = { busy: false };
+  private readonly moveBundleSlot = { busy: false };
   /** The `ib peer attach` socket, from a successful bind until closeEndpoint. */
   private terminalRelay: Promise<TerminalRelay | null> | null = null;
   private readonly paneReaders = new Set<string>();
@@ -1213,6 +1245,83 @@ export class PeerService {
     return requestMoveCheck(conn, request, machine, this.deps.setTimer, transfer);
   }
 
+  /**
+   * Carry an agent's commits to or from paired machine `peerId`, for the CLI's
+   * handoff (SPEC §20.4 "Carrying commits"): push a bundle of this machine's
+   * agent, or pull one of the paired machine's agent into this machine's repo.
+   */
+  async carryMoveCommits(peerId: string, request: MoveCommitsRequest,
+    transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<CarriedCommits> {
+    const name = await this.peerName(peerId);
+    transfer?.signal?.throwIfAborted();
+    if (name === null) throw new Error("Machine is no longer paired");
+    const machine = cleanPeerName({ id: peerId, name });
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error(`${machine} is disconnected`);
+    if (!this.deps.moveBundles) throw new Error("Move bundles are unavailable");
+    // One bundle at a time in this ib watch, in or out, so two carries never
+    // update the same hidden ref at once.
+    const slot = this.moveBundleSlot;
+    if (slot.busy) throw new Error("Another carry of commits is running in this ib watch; try again");
+    slot.busy = true;
+    // The work before the transfer (packing here, preparing here) ends with
+    // the connection it is for, so a dropped link frees the slot at once.
+    const dropped = connectionGone(conn, machine);
+    const carrying = { ...transfer, signal: transfer?.signal ? AbortSignal.any([transfer.signal, dropped]) : dropped };
+    try {
+      const deps = await this.deps.moveBundles();
+      const { direction, ...wanted } = request;
+      if (direction === "pull") return await this.pullMoveCommits(peerId, name, machine, conn, wanted, deps, carrying);
+      const bundle = await bundleAgentCommits(wanted, deps, carrying.signal, this.deps.setTimer);
+      try {
+        if (bundle.file === null || bundle.sha256 === null) return { head: bundle.head, ref: null };
+        const header = { op: MOVE_BUNDLE_OP, repo: wanted.repo, id: wanted.id, shared: wanted.shared, size: bundle.size, sha256: bundle.sha256 } as const;
+        return await this.transfers.track({ peerId, peerName: name, op: MOVE_BUNDLE_OP, direction: "to", files: 1, bytes: bundle.size },
+          progress => requestMoveBundle(conn, header, bundle.head, bundle.dir, machine, this.deps.setTimer, reportingTo(progress, carrying)));
+      } finally {
+        // Not awaited: removing it must not hold the bundle slot.
+        void bundle.cleanup();
+      }
+    } catch (err) {
+      // This ib watch stopping, or its endpoint, is its own failure, not the paired machine's.
+      if (this.shuttingDown || stoppedHere(err)) throw new Error(MOVE_COMMITS_INTERRUPTED, { cause: err });
+      throw err;
+    } finally { slot.busy = false; }
+  }
+
+  /** The pull half of {@link carryMoveCommits}: the paired machine's bundle, stored here once the CLI, the claim and the pairing still hold. */
+  private async pullMoveCommits(peerId: string, name: string, machine: string, conn: PairConnection, wanted: MoveBundleRequest,
+    deps: MoveBundleDeps, transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<CarriedCommits> {
+    await transfer?.verifyClient?.();
+    let active: ActiveTransfer | undefined;
+    try {
+      const carried = await pullAgentBundle(wanted.repo, wanted.id, wanted.shared, deps, sink => requestMoveBundleFetch(conn, wanted, sink, machine, this.deps.setTimer, {
+        signal: transfer?.signal, verifyClient: transfer?.verifyClient,
+        onHeader: bytes => {
+          active = this.transfers.begin({ peerId, peerName: name, op: MOVE_BUNDLE_FETCH_OP, direction: "from", files: 1, bytes });
+          transfer?.onProgress?.(0);
+        },
+        onProgress: bytes => { active?.progress(bytes); transfer?.onProgress?.(bytes); },
+      }), {
+        signal: transfer?.signal, setTimer: this.deps.setTimer,
+        // Each phase (preparing here, building there, storing here) has its own
+        // 45 s; the CLI's 60 s wait starts again between them.
+        onPhase: () => transfer?.onProgress?.(0),
+        allowed: async () => {
+          if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
+          // After the pairing lookup, so a cancel the CLI recorded meanwhile still counts.
+          await transfer?.verifyClient?.();
+          transfer?.signal?.throwIfAborted();
+        },
+      });
+      active?.ok();
+      return carried;
+    } catch (err) {
+      active?.failed(err);
+      throw err;
+    }
+  }
+
   private acceptMergePush(peerId: string, { token, repo, id, ...result }: MergePushNotification): void {
     const pending = this.pendingMergePushes.get(token);
     if (pending?.peerId !== peerId || pending.repo !== repo || pending.id !== id) return;
@@ -1623,7 +1732,10 @@ export class PeerService {
           }).then(freshness => JSON.stringify(freshness)),
           (peer, request, transfer) => this.runMoveCheck(peer, request, {
             ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
-          }).then(reply => JSON.stringify(reply))));
+          }).then(reply => JSON.stringify(reply)),
+          (peer, request, transfer) => this.carryMoveCommits(peer, request, {
+            ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
+          }).then(carried => JSON.stringify(carried))));
         const scanPoll = poll.pollUsageScans;
         if (scanPoll) dispatch(scanDispatches, 1, finished => scanPoll(
           (peer, transfer) => this.scanPeerUsage(peer, {
@@ -1691,9 +1803,14 @@ export class PeerService {
           peerName: (id) => this.peerName(id),
           replaceAgentTypePublishSnapshot: this.deps.replaceAgentTypePublishSnapshot,
           agentTypePublishSlot: this.agentTypePublishSlot,
+          moveBundleSlot: this.moveBundleSlot,
           lifecycle: this.deps.remoteLifecycle && ((request, readPeerName) =>
             acceptRemoteLifecycle(request, readPeerName, this.deps.remoteLifecycle!, this.deps.log)),
           moveCheck: this.deps.moveCheck && (async (request, signal) => acceptMoveCheck(request, await this.deps.moveCheck!(), signal)),
+          receiveMoveBundle: this.deps.moveBundles && (async (header, body, options, stillPaired, received, phaseDone) =>
+            receiveMoveBundle(header, body, options, stillPaired, await this.deps.moveBundles!(), received, phaseDone)),
+          bundleAgentCommits: this.deps.moveBundles && (async (request, signal) =>
+            bundleAgentCommits(request, await this.deps.moveBundles!(), signal, this.deps.setTimer)),
           notifyMergePush: (peerId, result, signal) => this.notifyMergePush(peerId, result, signal),
           receiveMergePush: (peerId, result) => this.acceptMergePush(peerId, result),
           acknowledgeQuestion: this.deps.remoteQuestions && ((repo, id, readPeerName) =>

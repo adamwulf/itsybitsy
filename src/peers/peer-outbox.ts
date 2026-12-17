@@ -1,6 +1,9 @@
 import { parseHandoffLifecycleRequest, lifecycleTimeout, lifecyclePast, type HandoffLifecycleAction, type RemoteLifecycleRequest } from "./remote-lifecycle";
-import { MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, MOVE_CHECK_TIMEOUT_MS, parseMoveCheckRequest, type MoveCheckRequest } from "./move-check";
+import { MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, MOVE_CHECK_TIMEOUT_MS, MOVE_COMMITS_INTERRUPTED, parseMoveCheckRequest, type MoveCheckRequest } from "./move-check";
+import { parseMoveCommitsRequest, type MoveCommitsRequest } from "./move-bundle";
+import { incomingCommitsRef } from "./move-commits";
 import { requestLookup } from "../request-lookup";
+import { isPidAliveCtx } from "../agents";
 import { transferOwnerState, type TransferOwner, finishRecovery, inspectTransferDirectory, reclaimTransfer, safeTransferParent, sweepEntries, sweepTransferDirectory, transferDirectoryBatch, writeTransferOwner, stagingOwnerStart } from "./transfer-owner";
 import { cancellationPoll, cancellationMarkerExists, trackSendCleanup, warnSendCleanup } from "../send-cleanup";
 import type { StageRemoteFiles } from "./remote-attachments";
@@ -12,7 +15,7 @@ import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { IDLE_TIMEOUT_MS, MAX_HEADER_BYTES } from "./transfer-limits";
 import { access, mkdir, open, opendir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { IbCommandResult } from "../ib-commands";
 import { readMachineName } from "../machine-name";
 import { registeredQueueRepo } from "../outbox";
@@ -138,6 +141,32 @@ export function handoffMoveCheck(peer: string, machine: string, request: MoveChe
   });
 }
 
+/**
+ * Ask the endpoint-owning `ib watch` to carry an agent's commits to or from
+ * paired machine `peer` (SPEC §20.4 "Carrying commits"). The wait is renewed
+ * by the transfer's progress, as a usage snapshot's is. On success the result's
+ * stdout is the carried commits as JSON (`parseCarriedCommits`). A carry that
+ * ends without a result names the machine that may have the commits anyway:
+ * `machine` for a push, this machine for a pull.
+ */
+export function handoffMoveCommits(peer: string, machine: string, request: MoveCommitsRequest, signal: AbortSignal): Promise<IbCommandResult> {
+  const receiver = request.direction === "push" ? machine : "this machine";
+  const where = `${incomingCommitsRef(request.id)} on ${receiver}`;
+  return handoffPeerRequest({
+    signal, id: randomUUID(),
+    success: output => ({ stdout: output, stderr: "" }),
+    overall: {
+      machine: where, timeout: IDLE_TIMEOUT_MS, idle: true, unknown: `outcome unknown — check ${where}`,
+      timedOut: `the commit transfer made no progress for ${IDLE_TIMEOUT_MS / 1000} s; ${receiver} may already have the commits (check ${incomingCommitsRef(request.id)})`,
+      unclaimed: "ib watch did not take the request within 10 s",
+      notRunning: MOVE_CHECK_NOT_RUNNING,
+    },
+    prepare: async () => ({ peer, moveCommits: request }),
+    keepResultOnCancel: true,
+    claimOwnerGone: MOVE_COMMITS_INTERRUPTED,
+  });
+}
+
 /** Long enough for about 3 MB over a slow relay (tens of KB/s). */
 export const WATCH_LOG_TIMEOUT_MS = 120_000;
 /** How long a published request waits for `ib watch` to claim it (M2). */
@@ -200,10 +229,22 @@ interface OverallDeadline { machine: string; timeout: number; idle?: boolean; un
 async function handoffPeerRequest(options: {
   id: string; success(output: string): Pick<IbCommandResult, "stdout" | "stderr">; validate?(): void; prepare(staging: string): Promise<object>;
   signal?: AbortSignal; onProgress?: () => void; beforePublish?: () => Promise<void>;
+  /**
+   * A result that came back is the outcome even when Ctrl-C comes with it: a
+   * claimed request read one last time on cancel, and an outcome kept, not
+   * replaced by "outcome unknown" (a carry of commits, which writes).
+   */
+  keepResultOnCancel?: boolean;
+  /**
+   * What to report, at once, when the ib watch that claimed the request is
+   * gone (its pid, recorded in the claim's name, is not alive) and no result
+   * was left: rather than waiting out the deadline for a timeout.
+   */
+  claimOwnerGone?: string;
   overall?: OverallDeadline;
   baseDir?: () => string;
 }): Promise<IbCommandResult> {
-  const { id, success, signal, onProgress, beforePublish, overall } = options;
+  const { id, success, signal, onProgress, beforePublish, overall, keepResultOnCancel, claimOwnerGone } = options;
   const unknown = overall ? overall.unknown : SEND_UNKNOWN;
   let published = false;
   try {
@@ -280,13 +321,22 @@ async function handoffPeerRequest(options: {
     }
     while (!signal?.aborted) {
       const result = await readResult.poll(deadline - performance.now(), signal);
-      if (result && !signal?.aborted) return consume(result);
+      if (result && (!signal?.aborted || keepResultOnCancel)) return consume(result);
       if (signal?.aborted) break;
       if (!claimedSeen && claimed) {
         claimedSeen = true;
         deadline = overall && !overall.idle ? publishedAt + overall.timeout : performance.now() + IDLE_TIMEOUT_MS;
       }
       progressRead ??= readProgress().finally(() => { progressRead = undefined; });
+      if (claimOwnerGone && claimed) {
+        const owner = parseClaim(basename(claimed))?.owner;
+        if (owner && !isPidAliveCtx.fn(owner.pid)) {
+          const last = await readResult.final(150, signal);
+          if (last && !signal?.aborted) return consume(last);
+          polling = false;
+          return fail(claimOwnerGone);
+        }
+      }
       if (performance.now() >= deadline) break;
       await Bun.sleep(50);
     }
@@ -295,9 +345,9 @@ async function handoffPeerRequest(options: {
     if (!withdrawn) {
       // Reuse an outstanding lookup through the final check. A hung lookup
       // cannot hold Ctrl-C or extend an ordinary timeout indefinitely.
-      if (!claimed || !signal?.aborted) {
+      if (!claimed || !signal?.aborted || keepResultOnCancel) {
         const result = await readResult.final(150, signal?.aborted ? undefined : signal);
-        if (result && !signal?.aborted) return consume(result);
+        if (result && (!signal?.aborted || keepResultOnCancel)) return consume(result);
       }
       if (claimed) await writeFile(join(claimed, signal?.aborted ? "cancel" : "timeout"), "", { mode: 0o600 })
         .catch(err => { if (!missing(err)) warnSendCleanup(`Could not signal claimed send cancellation: ${err}`); });
@@ -321,6 +371,8 @@ async function handoffPeerRequest(options: {
 type Lifecycle = (peer: string, request: RemoteLifecycleRequest, transfer: OutgoingTransfer) => Promise<string>;
 /** One half of a move check on `peer`; resolves to the reply as JSON. A read, so it changes nothing. */
 type MoveCheck = (peer: string, request: MoveCheckRequest, transfer: Pick<OutgoingTransfer, "signal" | "verifyClient">) => Promise<string>;
+/** Carry an agent's commits to or from `peer`; resolves to the carried commits as JSON. */
+type CarryCommits = (peer: string, request: MoveCommitsRequest, transfer: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">) => Promise<string>;
 
 /** Copy the peer's watch log; resolves to `encodeWatchLogOutput`'s JSON. A read changes nothing, so it has no client check. */
 type WatchLogFetch = (peer: string, options: { signal: AbortSignal; includeCoordinatorStatus: boolean }) => Promise<string>;
@@ -406,8 +458,11 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
       // A claim can survive a crash on either side of FIN. Never re-dispatch it.
       await rm(join(dir, "files"), { recursive: true, force: true });
       // A move check changes nothing, so its outcome is no result, not an unknown one.
-      const moveCheck = await readRequest(join(dir, "request.json")).then(request => request?.moveCheck !== undefined, () => false);
-      await writeJson(dir, "result.json", { ok: false, error: moveCheck ? MOVE_CHECK_INTERRUPTED : "outcome unknown — check the recipient" });
+      const kind = await readRequest(join(dir, "request.json")).then(
+        request => request?.moveCheck !== undefined ? "check" : request?.moveCommits !== undefined ? "commits" : null, () => null);
+      await writeJson(dir, "result.json", {
+        ok: false, error: kind === "check" ? MOVE_CHECK_INTERRUPTED : kind === "commits" ? MOVE_COMMITS_INTERRUPTED : "outcome unknown — check the recipient",
+      });
     }
   }
 
@@ -424,7 +479,7 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
   // delay scan claims. The claim and recovery rules are the same in both queues.
   async function poll(send: Send | undefined, log: (line: string) => void, ownsEndpoint = () => true, dispatchFinished?: () => void,
     runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch, checkMove?: MoveCheck,
-    scanUsage?: UsageScan): Promise<void> {
+    carryCommits?: CarryCommits, scanUsage?: UsageScan): Promise<void> {
     const lane = scanUsage ? scans : ordinary;
     const base = lane.path();
     const claimed = join(base, ".claimed");
@@ -461,12 +516,13 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
             const submitter = await inspectTransferDirectory(dir);
             if (submitter.state !== "verified-live") throw new Error("Cannot verify the peer-outbox client");
             const request = await readRequest(join(dir, "request.json"));
-            const { peer, header: raw, origin, lifecycle, watchLog, includeCoordinatorStatus, usageSnapshot, usageScan, moveCheck } = request;
-            const operationCount = [raw, lifecycle, watchLog, usageSnapshot, usageScan, moveCheck].filter(value => value !== undefined).length;
+            const { peer, header: raw, origin, lifecycle, watchLog, includeCoordinatorStatus, usageSnapshot, usageScan, moveCheck, moveCommits } = request;
+            const operationCount = [raw, lifecycle, watchLog, usageSnapshot, usageScan, moveCheck, moveCommits].filter(value => value !== undefined).length;
             const header = raw === undefined ? undefined : parseSendHeader(raw);
             if (operationCount !== 1 || (header && header.id !== id) || typeof peer !== "string" ||
                 (watchLog !== undefined && watchLog !== true) || (usageSnapshot !== undefined && usageSnapshot !== true) ||
                 (moveCheck !== undefined && (typeof moveCheck !== "object" || moveCheck === null || Array.isArray(moveCheck))) ||
+                (moveCommits !== undefined && (typeof moveCommits !== "object" || moveCommits === null || Array.isArray(moveCommits))) ||
                 (usageScan !== undefined && (usageScan !== true || Object.keys(request).length !== 2)) ||
                 Boolean(scanUsage) !== (usageScan === true)) {
               throw new Error("Invalid peer-outbox request");
@@ -495,6 +551,11 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
             const onProgress = (n: number) => { bytes = n; sequence++; };
             const tick = () => {
               if (!ownsEndpoint()) controller.abort(new Error("Send cancelled"));
+              // A carry whose CLI is gone without a cancel (its terminal closed)
+              // stops: it holds this watch's one bundle slot while it runs.
+              if (moveCommits !== undefined && submitter.owner && !isPidAliveCtx.fn(submitter.owner.pid)) {
+                controller.abort(new Error("Carry interrupted"));
+              }
               checkCancel();
               if (writing || sequence === recorded) return;
               const next = sequence;
@@ -525,6 +586,20 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
                     verifyClient();
                     if (!ownsEndpoint() || existsSync(join(dir, "cancel")) || existsSync(join(dir, "timeout"))) {
                       throw new Error("Usage snapshot transfer interrupted");
+                    }
+                  },
+                });
+                result = { ok: true, id, output };
+              } else if (moveCommits !== undefined) {
+                if (!carryCommits) throw new Error("Carrying commits is unavailable in this ib watch");
+                const output = await carryCommits(peer, parseMoveCommitsRequest(moveCommits), {
+                  signal: controller.signal, onProgress,
+                  // Asked right before a pull writes the hidden ref: a cancel or
+                  // timeout the CLI recorded counts at once, not at the next tick.
+                  verifyClient: () => {
+                    verifyClient();
+                    if (!ownsEndpoint() || existsSync(join(dir, "cancel")) || existsSync(join(dir, "timeout"))) {
+                      throw new Error("Carry interrupted");
                     }
                   },
                 });
@@ -582,7 +657,7 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
     await finalize(dir, result, log);
   }
   const pollUsageScans: UsageScanPoll = (scan, log, ownsEndpoint, dispatchFinished) =>
-    poll(undefined, log, ownsEndpoint, dispatchFinished, undefined, undefined, undefined, undefined, scan);
+    poll(undefined, log, ownsEndpoint, dispatchFinished, undefined, undefined, undefined, undefined, undefined, scan);
   return Object.assign(poll, { recover, pollUsageScans });
 }
 
@@ -590,5 +665,6 @@ type UsageScanPoll = (scan: UsageScan, log: (line: string) => void, ownsEndpoint
 export type PeerOutboxPoll = ((
   send: Send, log: (line: string) => void, ownsEndpoint?: () => boolean, dispatchFinished?: () => void,
   runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch, checkMove?: MoveCheck,
+  carryCommits?: CarryCommits,
 ) => Promise<void>) & { pollUsageScans?: UsageScanPoll };
 export const pollPeerOutbox: PeerOutboxPoll = createPeerOutboxPoll();

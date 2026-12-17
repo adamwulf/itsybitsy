@@ -7,6 +7,8 @@ import { isStoredRepoName, repoDisplayName, type RepoEntry } from "../registry";
 import { sameRepoPath } from "../repo-identity";
 import * as runtimeNames from "../runtime-names";
 import { isValidAgentId, isValidModel, tmuxSessionTarget } from "../validation";
+import { killProcessGroup, processGroupGone } from "../process-group";
+import { agentBranchRef, isPartialClone, MAX_SAMPLED_COMMITS, newestSharedCommit, OBJECT_ID, sampleBaseHistory } from "./move-commits";
 import { singleLine } from "./single-line";
 
 /**
@@ -32,9 +34,10 @@ export const MAX_MOVE_CHECK_LINE_CHARS = 300;
 export const MOVE_CHECK_NOT_RUNNING = "Moving agents needs ib watch running on this machine";
 /** A move check whose ib watch here stopped after taking it (recovery, or a shutdown). */
 export const MOVE_CHECK_INTERRUPTED = "ib watch stopped during the move check";
+/** This machine's ib watch stopped while it carried commits: the receiving machine may have them already. */
+export const MOVE_COMMITS_INTERRUPTED = "ib watch stopped while carrying commits; the receiving machine may already have them";
 /** Ids, nicknames and type names are file and directory names here: at most 255 characters. */
 const MAX_ID_CHARS = 255;
-const OBJECT_ID = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /**
  * The environment of the check's git: it asks what is here and changes
@@ -44,10 +47,42 @@ const OBJECT_ID = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
 export const MOVE_CHECK_GIT_ENV = {
   GIT_NO_LAZY_FETCH: "1",
   GIT_OPTIONAL_LOCKS: "0",
-  GIT_CONFIG_COUNT: "1",
+  // The objects themselves: a replacement (`git replace --graft`) would give
+  // ancestry that exists only on this machine.
+  GIT_NO_REPLACE_OBJECTS: "1",
+  GIT_CONFIG_COUNT: "2",
   GIT_CONFIG_KEY_0: "core.fsmonitor",
   GIT_CONFIG_VALUE_0: "false",
+  // No transport at all: some git versions fetch missing objects (index-pack
+  // prefetching delta bases) by a path GIT_NO_LAZY_FETCH does not cover. An
+  // empty allowlist also overrides any `protocol.<name>.allow` setting.
+  GIT_CONFIG_KEY_1: "protocol.allow",
+  GIT_CONFIG_VALUE_1: "never",
+  GIT_ALLOW_PROTOCOL: "",
+  // Git's messages in English: a carry reads some of them (a missing object).
+  LC_ALL: "C",
+  LANGUAGE: "",
 } as const;
+
+/**
+ * Variables that make git use another repository, object store or config
+ * than the one `-C` names (`git rev-parse --local-env-vars`): an `ib watch`
+ * started from a shell that set one must still read and write the repo it
+ * names.
+ */
+const GIT_REPO_ENV = [
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY",
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS",
+  "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_INTERNAL_SUPER_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+];
+
+/** This process's environment for the move's git: its repo-selecting variables dropped, {@link MOVE_CHECK_GIT_ENV} set. */
+export function moveGitEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const name of GIT_REPO_ENV) delete env[name];
+  for (const name of Object.keys(env)) if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(name)) delete env[name];
+  return { ...env, ...MOVE_CHECK_GIT_ENV };
+}
 
 /** What the machine that has the agent tells the machine that would receive it. */
 export interface MoveAgentFacts {
@@ -57,8 +92,16 @@ export interface MoveAgentFacts {
   agentType: string | null;
   /** The repo's registry name: the receiving machine must have it registered too. */
   repo: string;
-  /** The agent's merge base with main, which the receiving machine needs; null when it could not be found. */
+  /** The agent's merge base with main; null when it could not be found. */
   base: string | null;
+  /**
+   * Commits on the merge base's first-parent line at growing distances behind
+   * it (`sampleBaseHistory`), newest first; empty without a base. The
+   * receiving machine finds the newest of the base and these that it has: a
+   * move carries every commit after it. Absent from an ib before bundles (or
+   * relayed by an ib watch from before them), which sends the base alone.
+   */
+  history?: string[];
 }
 
 /** Why the move cannot happen (`problems`), and what would change if it did (`warnings`). */
@@ -76,8 +119,18 @@ export type MoveCheckRequest =
   | { role: "source"; repo: string; id: string }
   | { role: "target"; agent: MoveAgentFacts };
 
+/**
+ * The receiving half's findings, and `shared`: the newest of the merge base
+ * and its sampled history that the repo has, from which a bundle of the
+ * agent's commits starts; null when there is none (or no merge base).
+ * Absent from the reply of an ib before bundles.
+ */
+export interface MoveTargetFindings extends MoveCheckFindings {
+  shared?: string | null;
+}
+
 export type MoveCheckReply<R extends MoveCheckRequest["role"] = MoveCheckRequest["role"]> =
-  R extends "source" ? MoveSourceFindings : MoveCheckFindings;
+  R extends "source" ? MoveSourceFindings : MoveTargetFindings;
 
 export type PathState = "missing" | "present" | "unreadable";
 
@@ -124,18 +177,24 @@ function registeredRepos(repos: RepoEntry[], name: string): RepoEntry[] {
   return repos.filter(repo => repo.name.toLowerCase() === name.toLowerCase());
 }
 
+/** How long a stopped git's helpers get to be gone once git itself is. */
+const MOVE_GIT_GROUP_EXIT_WAIT_MS = 2_000;
+
 /**
- * The merge base of `worktree`'s HEAD with the repo's main branch: `main`,
- * or `master` only when git lists no `main`. Null when the branches cannot be
- * listed, neither exists, or they share no history.
+ * The merge base of agent `id`'s branch with the repo's main branch: `main`,
+ * or `master` only when git lists no `main`. The branch, not the worktree's
+ * HEAD, since the branch is what a move carries (an agent mid-rebase has
+ * another HEAD), asked in the registered checkout, where a carry builds its
+ * bundle. Null when the branches cannot be listed, neither exists, or they
+ * share no history.
  */
-async function mergeBase(worktree: string, deps: Pick<MoveCheckDeps, "run">, signal?: AbortSignal): Promise<string | null> {
-  const listed = await deps.run(["git", "-C", worktree, "for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/heads/master"], signal);
+async function mergeBase(repoPath: string, id: string, deps: Pick<MoveCheckDeps, "run">, signal?: AbortSignal): Promise<string | null> {
+  const listed = await deps.run(["git", "-C", repoPath, "for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/heads/master"], signal);
   if (listed.exitCode !== 0) return null;
   const refs = listed.stdout.split("\n");
   const ref = ["refs/heads/main", "refs/heads/master"].find(name => refs.includes(name));
   if (!ref) return null;
-  const result = await deps.run(["git", "-C", worktree, "merge-base", "HEAD", ref], signal);
+  const result = await deps.run(["git", "-C", repoPath, "merge-base", agentBranchRef(id), ref], signal);
   const base = result.stdout.trim();
   return result.exitCode === 0 && OBJECT_ID.test(base) ? base : null;
 }
@@ -197,9 +256,15 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
     problems.push(`${agent.id} manages ${managed.join(", ")}: merge, retire or reassign ${managed.length === 1 ? "it" : "them"} first`);
   }
   signal?.throwIfAborted();
-  const base = meta.worktree === false ? null : await mergeBase(worktree, deps, signal);
+  const base = meta.worktree === false ? null : await mergeBase(agent.repoPath, agent.id, deps, signal);
+  signal?.throwIfAborted();
+  const history = base === null ? [] : await sampleBaseHistory(deps.run, agent.repoPath, base, signal);
   signal?.throwIfAborted();
   if (base === null && meta.worktree !== false) problems.push("Could not find the agent's merge base with main");
+  // A carry sends every object in the commits after the shared one, which a partial clone may never have fetched.
+  if (base !== null && await isPartialClone(deps.run, agent.repoPath, signal)) {
+    warnings.push(`${agent.repoRegistryName} here is a partial clone: a carry needs every object in the commits it sends (fetch them, then carry)`);
+  }
   if (meta.manager) warnings.push(`${agent.id} would no longer be managed by ${meta.manager}`);
   return {
     problems, warnings,
@@ -209,6 +274,7 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
       agentType,
       repo: agent.repoRegistryName,
       base,
+      history,
     },
   };
 }
@@ -229,14 +295,14 @@ const NO_TMUX_SESSION = /^(?:can't find session:.*|no sessions|no server running
  * merge base. The tmux session and the queue are the ones the agent would get
  * here: a move gives it this repo's session name and this machine's queue key.
  */
-export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps, signal?: AbortSignal): Promise<MoveCheckFindings> {
+export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps, signal?: AbortSignal): Promise<MoveTargetFindings> {
   const problems: string[] = [];
   const warnings: string[] = [];
   const repos = await deps.listRepos();
   const matching = registeredRepos(repos, facts.repo);
   if (matching.length !== 1) {
     problems.push(matching.length ? `Repo ${facts.repo} is registered more than once` : `Repo ${facts.repo} is not registered`);
-    return { problems, warnings };
+    return { problems, warnings, shared: null };
   }
   const repo = matching[0]!;
   // The type gives the agent its sandbox policy here (a move derives it again),
@@ -299,9 +365,25 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
     problems.push(`Could not find the message queue ${facts.id} would get here`);
   }
   signal?.throwIfAborted();
+  // A move carries the commits this repo lacks (a git bundle over the link),
+  // starting from the newest of the merge base and its sampled history here.
+  let shared: string | null = null;
   if (facts.base !== null) {
-    const found = await deps.run(["git", "-C", repo.path, "cat-file", "-e", `${facts.base}^{commit}`], signal);
-    if (found.exitCode !== 0) problems.push(`Commit ${facts.base.slice(0, 10)} (the agent's merge base) is not in ${repo.name}: pull ${repo.name} first`);
+    shared = await newestSharedCommit(deps.run, repo.path, facts.base, facts.history ?? [], signal);
+    if (shared === null) {
+      problems.push(`${repo.name} here has none of the agent's recent history (its merge base ${facts.base.slice(0, 10)} and the commits sampled behind it): pull ${repo.name} first`);
+    } else if (shared !== facts.base) {
+      warnings.push(`${repo.name} here lacks the agent's merge base ${facts.base.slice(0, 10)}: a move carries it, with the commits after ${shared.slice(0, 10)}`);
+    }
+    // A partial clone can lack objects of its own history that the agent's commits reuse.
+    if (await isPartialClone(deps.run, repo.path, signal)) {
+      warnings.push(`${repo.name} here is a partial clone: a carry can need objects it never fetched (fetch them, then carry)`);
+    }
+    // A bundle can also start from older commits, such as the fork point of a
+    // branch the agent merged, which a shallow clone may not have.
+    if ((await deps.run(["git", "-C", repo.path, "rev-parse", "--is-shallow-repository"], signal)).stdout.trim() === "true") {
+      warnings.push(`${repo.name} here is a shallow clone: a move can need commits older than its history (deepen it with git fetch --unshallow)`);
+    }
   }
   signal?.throwIfAborted();
   if (facts.nickname !== null) {
@@ -310,7 +392,7 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
   }
   // The agent's launch finds claude on its tmux shell's PATH, which can differ from this one.
   if (!deps.onPath("claude")) warnings.push("claude was not found on this machine's PATH");
-  return { problems, warnings };
+  return { problems, warnings, shared };
 }
 
 /**
@@ -347,12 +429,16 @@ const isRepoName = (value: unknown): value is string => isStoredRepoName(value) 
 
 function parseFacts(raw: unknown): MoveAgentFacts | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const { id, nickname, agentType, repo, base } = raw as Record<string, unknown>;
+  const { id, nickname, agentType, repo, base, history } = raw as Record<string, unknown>;
   if (!isAgentId(id) || !isRepoName(repo)) return null;
   if (nickname !== null && !isLineText(nickname, MAX_ID_CHARS)) return null;
   if (agentType !== null && (!isLineText(agentType, MAX_ID_CHARS) || agentType.includes("/"))) return null;
   if (base !== null && (typeof base !== "string" || !OBJECT_ID.test(base))) return null;
-  return { id, nickname, agentType, repo, base };
+  // An ib from before bundles sends no history: the merge base alone, then, and the absence is kept.
+  if (history === undefined) return { id, nickname, agentType, repo, base };
+  if (!Array.isArray(history) || history.length > MAX_SAMPLED_COMMITS || (base === null && history.length) ||
+      !history.every(commit => typeof commit === "string" && OBJECT_ID.test(commit))) return null;
+  return { id, nickname, agentType, repo, base, history: [...history] };
 }
 
 /** A `move-check` request, from the trusted link or the peer outbox. Every field is checked before anything is read. */
@@ -387,7 +473,11 @@ function lines(value: unknown): string[] | null {
 /** The reply's fields, cleaned and capped: what the receiver writes and what the dialer accepts. */
 export function encodeMoveCheckReply(reply: MoveCheckReply): Record<string, unknown> {
   const cap = (list: string[]) => list.map(moveCheckLine).filter(Boolean).slice(0, MAX_MOVE_CHECK_LINES);
-  return { problems: cap(reply.problems), warnings: cap(reply.warnings), ...("agent" in reply && { agent: reply.agent }) };
+  return {
+    problems: cap(reply.problems), warnings: cap(reply.warnings),
+    ...("agent" in reply && { agent: reply.agent }),
+    ...("shared" in reply && { shared: reply.shared }),
+  };
 }
 
 /**
@@ -399,7 +489,12 @@ export function parseMoveCheckReply<R extends MoveCheckRequest>(raw: Record<stri
   const problems = lines(raw.problems);
   const warnings = lines(raw.warnings);
   if (!problems || !warnings) return null;
-  if (request.role === "target") return raw.agent === undefined ? { problems, warnings } as MoveCheckReply<R["role"]> : null;
+  if (request.role === "target") {
+    // An ib from before bundles sends no `shared`, which stays absent.
+    const { shared } = raw;
+    if (raw.agent !== undefined || (shared !== undefined && shared !== null && !(typeof shared === "string" && OBJECT_ID.test(shared)))) return null;
+    return { problems, warnings, ...(shared !== undefined && { shared }) } as MoveCheckReply<R["role"]>;
+  }
   if (raw.agent === null) return problems.length ? { problems, warnings, agent: null } as MoveCheckReply<R["role"]> : null;
   const agent = parseFacts(raw.agent);
   if (!agent || agent.id !== request.id || agent.repo.toLowerCase() !== request.repo.toLowerCase()) return null;
@@ -431,7 +526,7 @@ async function localRetirementProblem(agentDir: string, worktree: string, signal
       if (!info.isFile()) throw new Error(`unsupported untracked file type: ${relativePath}`);
       try { await (await open(source, "r")).close(); }
       catch { throw new Error(`untracked file cannot be read: ${relativePath}`); }
-    }, { signal, env: { ...process.env, ...MOVE_CHECK_GIT_ENV } });
+    }, { signal, env: moveGitEnv() });
     return null;
   } catch (err) {
     signal?.throwIfAborted();
@@ -472,12 +567,22 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
       signal?.throwIfAborted();
       try {
         // The check asks what is here: see MOVE_CHECK_GIT_ENV.
-        const env = cmd[0] === "git" ? { ...process.env, ...MOVE_CHECK_GIT_ENV } : undefined;
-        const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore", env });
-        const stop = () => proc.kill("SIGKILL");
+        const env = cmd[0] === "git" ? moveGitEnv() : undefined;
+        // Its own process group: a stop takes git's helpers (pack-objects,
+        // index-pack) with it, which could otherwise run on and hold the pipes.
+        const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore", env, detached: true });
+        let stopped: Promise<void> | undefined;
+        const stop = () => {
+          stopped ??= (async () => {
+            killProcessGroup(proc);
+            await proc.exited;
+            await processGroupGone(proc.pid, MOVE_GIT_GROUP_EXIT_WAIT_MS);
+          })();
+        };
         signal?.addEventListener("abort", stop, { once: true });
         try {
           const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+          await stopped;
           return { stdout, stderr, exitCode };
         } finally { signal?.removeEventListener("abort", stop); }
       } catch (err) {

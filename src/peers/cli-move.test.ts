@@ -146,6 +146,13 @@ describe("runMove", () => {
     expect(pulled.moves).toEqual([{ peer: LAPTOP_B.id, machine: "laptop-b", request: { direction: "pull", repo: "app", id: "worker-9", shared: BASE } }]);
   });
 
+  test("a paused agent moves paused, and says what starts it", async () => {
+    const paused = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: BASE }) },
+      moved: ok({ message: "Reconstructed paused agent 'worker-1' from x", resumed: false, paused: true, warnings: [] }) });
+    expect((await runMove(["worker-1", "laptop-b"], paused.deps)).stdout)
+      .toBe("Moved worker-1 from laptop-a to laptop-b, paused as it was: ib resume worker-1 on laptop-b starts it");
+  });
+
   test("a move the check refuses is not handed over; one that left the agent stopped says what starts it", async () => {
     const refused = fixture({ replies: { "laptop-b": ok({ problems: ["An agent worker-1 is already active in app"], warnings: [], shared: BASE }) } });
     expect((await runMove(["worker-1", "laptop-b"], refused.deps)).stderr)
@@ -175,7 +182,7 @@ describe("runMove", () => {
     expect(await runMove(["worker-1", "laptop-b"], cancelled.deps, stopping.signal)).toEqual({
       ok: false, exitCode: 130, stdout: "",
       stderr: "Move cancelled: worker-1 may be on laptop-b (or still landing there), or on laptop-a, running or retired. Check both machines " +
-        "(ib list shows both; a stopped agent counts), and let the move finish, before you rehire it on laptop-a",
+        "(ib list on each; a stopped agent counts), and let the move finish, before you rehire it on laptop-a",
     });
   });
 

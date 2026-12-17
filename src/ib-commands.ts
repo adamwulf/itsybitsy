@@ -792,9 +792,12 @@ export async function rehireAgent(
   /**
    * `archiveKey` names the exact archive to rehire from, rather than the
    * newest: a move (src/peers/move-agent.ts) rehires the archive it just
-   * placed, or the one its retirement just made, and no other.
+   * placed, or the one its retirement just made, and no other. `resume`
+   * false reconstructs and seals the agent without starting it (a move of
+   * an agent that was paused keeps it paused); the result is then ok, with
+   * `Reconstructed paused agent '<id>' from <key>`.
    */
-  opts: { repoPath?: string; archiveKey?: string } = {},
+  opts: { repoPath?: string; archiveKey?: string; resume?: boolean } = {},
 ): Promise<IbCommandResult> {
   if (!isValidAgentId(agentId)) {
     return {
@@ -1015,6 +1018,7 @@ export async function rehireAgent(
     }
   }
 
+  let restoredMeta: AgentMeta | undefined;
   let agentDirCreated = false;
   let worktreeAttempted = false;
   let worktreeCreated = false;
@@ -1153,7 +1157,7 @@ export async function rehireAgent(
       );
     }
 
-    const restoredMeta: AgentMeta = {
+    restoredMeta = {
       ...archived.meta,
       id: agentId,
       tmux_session: expectedTmuxSession,
@@ -1190,7 +1194,9 @@ export async function rehireAgent(
     repoPath,
     repoName: restoredRepo ? repoDisplayName(restoredRepo) : basename(repoPath),
     repoRegistryName: restoredRepo ? restoredRepo.name : basename(repoPath),
-    meta: (await Bun.file(join(agentDir, "meta.json")).json()) as AgentMeta,
+    // The metadata just written: once it is there the agent exists, and
+    // nothing after this may fail before saying it was reconstructed.
+    meta: restoredMeta!,
     state: "stopped",
     age: "",
     archived: false,
@@ -1230,6 +1236,11 @@ export async function rehireAgent(
     } catch (err) {
       return { ok: false, exitCode: 1, stdout: `Reconstructed stopped agent '${agentId}' from ${archived.archiveKey}`, stderr: `Could not remove stale disabled-agent seal: ${err instanceof Error ? err.message : String(err)}` };
     }
+  }
+
+  if (opts.resume === false) {
+    await logAgent(agentDir, `[rehire] Reconstructed paused from ${archived.archiveKey}`);
+    return { ok: true, exitCode: 0, stdout: `Reconstructed paused agent '${agentId}' from ${archived.archiveKey}`, stderr: warnings.join("\n") };
   }
 
   let resumed: IbCommandResult;

@@ -71,7 +71,7 @@ import {
 import { incomingCommitsRef, MAX_MOVE_BUNDLE_BYTES, OBJECT_ID as COMMIT_ID } from "./move-commits";
 import { restoredText,
   MAX_MOVE_PACK_BYTES, MOVE_EXPORT_OP, MOVE_IMPORT_OP, MOVE_RESTORE_OP, parseImportedAgent, parseMoveExportRequest, parseMoveImportHeader,
-  parseMoveRestoreRequest,
+  MOVE_SETTLED_OP, parseMoveRestoreRequest, parseMoveSettledRequest,
   type ExportedAgent, type ExportOptions, type ImportedAgent, type MoveExportRequest, type MoveImportHeader, type MoveRestoreRequest,
   type RestoreOutcome,
 } from "./move-agent";
@@ -1454,7 +1454,7 @@ export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader
     onReplyStart: () => { receiptAfterFin = finAttempted; },
     setTimer, filesDir, files: [{ size: header.size } as AttachmentEntry],
     // The receiver's markers while the body arrives (at most one per KiB received), and its spaces between the store's phases.
-    replyProgress: { byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 4, idleTimeoutMs: IDLE_TIMEOUT_MS },
+    replyProgress: { byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 1, afterReceipt: 4, idleTimeoutMs: IDLE_TIMEOUT_MS },
     // Unknown after FIN, keeping the receiver's word when it said its update was still running.
     unknownAfterFin: cause => cause instanceof RefUpdateUnfinished
       ? new Error(`outcome unknown — check ${machine}: ${cause.message}`, { cause })
@@ -1555,8 +1555,11 @@ export function requestMoveImport(conn: PairConnection, header: MoveImportHeader
     onFinAttempt: () => { finAttempted = true; },
     onReplyStart: () => { receiptAfterFin = finAttempted; },
     setTimer, filesDir, files: [{ size: header.size } as AttachmentEntry],
-    // The import's heartbeat adds a space every 10 s while it runs.
-    replyProgress: { byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 4 + MOVE_EXPORT_MAX_MARKS, idleTimeoutMs: IDLE_TIMEOUT_MS },
+    // Body markers (at most one per KiB received), then, after the receipt, the
+    // phase spaces and the import's heartbeat (a space every 10 s while it runs).
+    replyProgress: {
+      byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 1, afterReceipt: 4 + MOVE_EXPORT_MAX_MARKS, idleTimeoutMs: IDLE_TIMEOUT_MS,
+    },
     unknownAfterFin: `outcome unknown — check ${machine}`,
     onAbortedStream: abandonBundleStream(conn),
   });
@@ -1573,8 +1576,8 @@ const MOVE_EXPORT_MAX_MARKS = 720;
 export function requestMoveExport(conn: PairConnection, request: MoveExportRequest, sink: (chunk: Uint8Array) => Promise<void>,
   machine: string, setTimer: Timer,
   transfer?: Pick<OutgoingTransfer, "signal" | "onProgress" | "verifyClient"> & {
-    /** The pack's size and archive key, once its frame is read: the archive a restore names. */
-    onHeader?: (bytes: number, archiveKey: string) => void;
+    /** The pack's size, archive key and whether the agent was running, once its frame is read: what a restore names. */
+    onHeader?: (bytes: number, archiveKey: string, running: boolean) => void;
     onBeat?: () => void;
   }): Promise<{ archiveKey: string; size: number }> {
   if (closingBundleStreams.has(conn)) return Promise.reject(new Error(`A cancelled move with ${machine} is still closing; try again`));
@@ -1599,13 +1602,13 @@ export function requestMoveExport(conn: PairConnection, request: MoveExportReque
       }
       const header = await decodeFrameHeader(stream, prefix, options);
       if (!isObject(header) || header.op !== MOVE_EXPORT_OP) throw new PeerProtocolError("Malformed move-export header");
-      const { archiveKey, size, sha256 } = header;
+      const { archiveKey, size, sha256, running } = header;
       if (typeof archiveKey !== "string" || !archiveKey.endsWith(`-${request.id}`) || !/^\d{8}-\d{6}-[a-zA-Z0-9_-]+$/.test(archiveKey) ||
           typeof size !== "number" || !Number.isSafeInteger(size) || size < 1 || size > MAX_MOVE_PACK_BYTES ||
-          typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
+          typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256) || typeof running !== "boolean") {
         throw new PeerProtocolError("Malformed move-export header");
       }
-      transfer?.onHeader?.(size, archiveKey);
+      transfer?.onHeader?.(size, archiveKey, running);
       const digest = await streamFileBody(stream, size, sink, { ...options, onProgress: transfer?.onProgress });
       if (digest !== sha256) throw new PeerProtocolError("The pack arrived damaged (SHA-256 mismatch)");
       await requireSendFin(stream, options);
@@ -1646,7 +1649,7 @@ export function requestMoveRestore(conn: PairConnection, request: MoveRestoreReq
         success: reply => {
           const { state, detail } = reply;
           if (reply.op !== MOVE_RESTORE_OP || reply.ok !== true || typeof detail !== "string" ||
-              (state !== "resumed" && state !== "stopped" && state !== "active" && state !== "retired")) return NOT_SUCCESS;
+              (state !== "resumed" && state !== "paused" && state !== "stopped" && state !== "active" && state !== "retired")) return NOT_SUCCESS;
           return { state, detail: sendDiagnostic(detail) };
         },
         refusal: reason => reason === `unknown op "${MOVE_RESTORE_OP}"` ? `${machine} runs an ib without moves; update ib there` : sendDiagnostic(reason),
@@ -1654,6 +1657,15 @@ export function requestMoveRestore(conn: PairConnection, request: MoveRestoreReq
       });
     },
   }, { setTimer, signal: transfer?.signal });
+}
+
+/** Tell `machine` that a pull of the archive `archiveKey` landed here, so its export is settled. Best effort. */
+export function requestMoveSettled(conn: PairConnection, request: Omit<MoveRestoreRequest, "resume">, setTimer: Timer): Promise<void> {
+  return clientExchange(conn, encodeJson({ op: MOVE_SETTLED_OP, ...request }), payload => decodeReply(payload, {
+    success: reply => reply.op === MOVE_SETTLED_OP && reply.ok === true ? undefined : NOT_SUCCESS,
+    refusal: cleanRemoteText,
+    malformed: "Malformed move-settled reply",
+  }), { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("move-settled request timed out")] });
 }
 
 /** Deliver one push result on the trusted link. The recipient matches it to its own request. */
@@ -1878,8 +1890,12 @@ interface ClientOptions extends OutgoingTransfer {
   timeoutAfterBodyReceived?: boolean;
   /** Take ownership of a pending stream teardown after the caller cancels. */
   onAbortedStream?: (stopped: Promise<unknown>) => void;
-  /** Optional rate-limited progress prefix before the final reply or body receipt. */
-  replyProgress?: { byte: number; maxCount: number; idleTimeoutMs: number };
+  /**
+   * Optional rate-limited progress prefix before the final reply or body
+   * receipt; `afterReceipt` caps the markers after the receipt on their own
+   * (a move's heartbeat while it rehires), rather than sharing `maxCount`.
+   */
+  replyProgress?: { byte: number; maxCount: number; idleTimeoutMs: number; afterReceipt?: number };
   /**
    * Asked once `timeout` has fired and this exchange's stream could not be torn
    * down within the grace. True leaves the connection open instead of closing
@@ -1972,6 +1988,7 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [head
     const parts: Uint8Array[] = [];
     let length = 0;
     let progressCount = 0;
+    let afterReceiptCount = 0;
     for (;;) {
       let chunk = await active.read(Math.min(CHUNK_BYTES, PEER_MAX_REPLY_BYTES + 1 - length));
       if (!chunk.length) return decode(Buffer.concat(parts, length));
@@ -1990,7 +2007,16 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [head
           }
           break;
         }
-        progressCount += offset - (kept ? 1 : 0);
+        const markers = offset - (kept ? 1 : 0);
+        if (length === 0 && !kept) progressCount += markers;
+        else if (replyProgress.afterReceipt === undefined) progressCount += markers;
+        else {
+          // Before the receipt in this chunk, then after it.
+          const before = kept ? chunk.indexOf(BODY_RECEIVED[0]!) : 0;
+          if (length === 0) progressCount += before;
+          afterReceiptCount += markers - (length === 0 ? before : 0);
+          if (afterReceiptCount > replyProgress.afterReceipt) throw new Error("Too many progress markers in the reply");
+        }
         if (progressCount > replyProgress.maxCount) throw new Error("Too many progress markers in the reply");
         const rest = chunk.subarray(offset);
         if (kept) {
@@ -2243,9 +2269,18 @@ export interface PeerResponderDeps {
   /**
    * Hold one served move (`move-import`, `move-export`, `move-restore`) until
    * the returned function is called, once its reply is written: quitting ib
-   * watch waits for it. Null refuses the move: ib watch is quitting.
+   * watch waits for it. Null refuses the move: ib watch is quitting. A
+   * rollback (`move-restore`) is held even then.
    */
-  holdMove?(): (() => void) | null;
+  holdMove?(rollback?: boolean): (() => void) | null;
+  /**
+   * Keep a sent export's hold (`release`) until the machine that took it says
+   * how its import ended (`move-settled`, or a `move-restore`), or until a
+   * while has passed: a rollback can still come for it.
+   */
+  awaitSettle?(archiveKey: string, release: () => void): void;
+  /** The machine that took the export of `archiveKey` says how its import ended: let its hold go. */
+  settleMove?(archiveKey: string): void;
   /** The right-pane reads' slots, shared by all connections served by this ib watch. Without it each connection counts its own. */
   rightPaneReads?: RightPaneReadSlots;
   setTimer(ms: number, fn: () => void): () => void;
@@ -2641,6 +2676,16 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
   // this machine sent from exactly the archive its export made.
   [MOVE_RESTORE_OP]: {
     serve: (request, context) => serveMoveRestore(request, context),
+  },
+  // A pull that landed: the export of that archive is settled.
+  [MOVE_SETTLED_OP]: {
+    answer: async (request, { deps }) => {
+      const { archiveKey } = parseMoveSettledRequest(request);
+      (deps as ServedDeps).settleMove?.(archiveKey);
+      return encodeJson({ op: MOVE_SETTLED_OP, ok: true });
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
   },
   [USAGE_SCAN_OP]: {
     answer: async (request, { deps, signal }) => {
@@ -3357,12 +3402,8 @@ async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from,
   let writing = false;
   let held = false;
   let releaseMove: (() => void) | undefined;
-  // A progress space under way: the frame or a refusal follows it, never inside it.
-  let beating: Promise<void> | undefined;
-  let beatFailed = false;
-  const settleBeat = async () => {
-    if (beating && !await settledWithinGrace(beating, deps, IDLE_TIMEOUT_MS)) throw new Error("The reply stream stalled");
-  };
+  // Spaces before the frame while the agent is stopped, retired and packed.
+  const heartbeat = moveHeartbeat(conn, stream, deps, "move export");
   const slot = (deps as ServedDeps).moveBundleSlot;
   try {
     const parsed = parseMoveExportRequest(request);
@@ -3377,31 +3418,29 @@ async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from,
     exported = await deps.exportForMove(parsed, {
       signal, setTimer: deps.setTimer,
       allowed: async () => { if (await stillPaired() === null) throw new Error("Machine is no longer paired"); },
-      // A space every 10 s (before the reply's frame) while the agent is stopped, retired and packed.
-      onBeat: () => {
-        if (beating || beatFailed) return;
-        const write: Promise<void> = stream.writeAll(MOVE_BUNDLE_PROGRESS).then(() => {}, () => { beatFailed = true; })
-          .finally(() => { if (beating === write) beating = undefined; stopWatch(); });
-        beating = write;
-        // A space that does not go out within the idle timeout: no more are sent.
-        const stopWatch = deps.setTimer(IDLE_TIMEOUT_MS, () => { if (beating === write) beatFailed = true; });
-      },
+      onBeat: heartbeat.beat,
     });
     const body = { handle: handle = await open(exported.file, "r"), size: exported.size };
     if (await stillPaired() === null) throw new Error("Machine is no longer paired");
     writing = true;
-    await settleBeat();
+    if (!await heartbeat.settle()) throw new Error("The reply stream stalled");
     const options = { signal, setTimer: deps.setTimer };
     await waitForIO(options, () => stream.setPriority(ATTACHMENT_BODY_PRIORITY));
     transfer = deps.transfers?.begin({
       peerId: conn.remoteId, peerName: peerName || null, op: MOVE_EXPORT_OP, direction: "to", files: 1, bytes: exported.size, endsAtLastWrite: true,
     });
-    await writeWithProgress(stream, encodeFrameHeader({ op: MOVE_EXPORT_OP, archiveKey: exported.archiveKey, size: exported.size, sha256: exported.sha256 }),
-      deps.setTimer, signal);
+    await writeWithProgress(stream, encodeFrameHeader({
+      op: MOVE_EXPORT_OP, archiveKey: exported.archiveKey, size: exported.size, sha256: exported.sha256, running: exported.running,
+    }), deps.setTimer, signal);
     await sendFileBody(body, stream, { ...options, onProgress: bytes => transfer?.progress(bytes) });
     await waitForIO(options, () => stream.finish());
     transfer?.ok();
     deps.log(`peer link: ${singleLine(peerName)} took ${parsed.id} from ${parsed.repo} (archive ${exported.archiveKey})`);
+    // Sent, as far as this side can tell: held until the requester says how its import ended.
+    if (releaseMove && deps.awaitSettle) {
+      deps.awaitSettle(exported.archiveKey, releaseMove);
+      releaseMove = undefined;
+    }
   } catch (err) {
     // Retired here, but the pack did not go out whole: the agent stays here.
     if (exported) {
@@ -3409,7 +3448,7 @@ async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from,
       deps.log(`peer link: move-export of ${exported.archiveKey} to ${from} failed; ${restoredText(await exported.restore(), id, "here", `ib rehire ${id} restores it`)}`);
     }
     // A refusal follows a space still under way; a stalled one ends the stream instead.
-    if (!writing && !await settleBeat().then(() => true, () => false)) writing = true;
+    if (!writing && !await heartbeat.settle()) return;
     if (writing) {
       transfer?.failed(err);
       if (!await settledWithinGrace(stream.cancel(), deps)) closeQuietly(conn, PEER_CLOSE.error, "move export reply stalled");
@@ -3426,6 +3465,42 @@ async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from,
   }
 }
 
+/**
+ * Heartbeat spaces on a move's reply stream before its reply (`move-export`,
+ * `move-restore`): one write at a time. A space that does not go out within
+ * the idle timeout gives the stream up (a reset, then the connection when
+ * the reset does not settle), and none follows. `settle` waits for one under
+ * way; it says false when the stream was given up.
+ */
+function moveHeartbeat(conn: PairConnection, stream: PairStream, deps: Pick<PeerResponderDeps, "setTimer">, label: string) {
+  let beating: Promise<void> | undefined;
+  let stalled = false;
+  let closed = false;
+  const giveUp = () => {
+    if (stalled) return;
+    stalled = true;
+    void settledWithinGrace(stream.cancel(), deps).then(settled => { if (!settled) closeQuietly(conn, PEER_CLOSE.error, `${label} reply stalled`); });
+  };
+  return {
+    beat: () => {
+      if (beating || stalled || closed) return;
+      const write: Promise<void> = stream.writeAll(MOVE_BUNDLE_PROGRESS).then(() => {}, () => giveUp())
+        .finally(() => { if (beating === write) beating = undefined; stopWatch(); });
+      beating = write;
+      const stopWatch = deps.setTimer(IDLE_TIMEOUT_MS, () => { if (beating === write) giveUp(); });
+    },
+    /** No more spaces; a space under way settles first. False: the stream was given up. */
+    settle: async (): Promise<boolean> => {
+      closed = true;
+      // A stream already given up: the write behind it may never settle.
+      if (stalled) return false;
+      if (beating && !await settledWithinGrace(beating, deps, IDLE_TIMEOUT_MS)) giveUp();
+      return !stalled;
+    },
+    get stalled() { return stalled; },
+  };
+}
+
 /** How long a `move-restore` waits for the one bundle slot: an export of the agent may be restoring it itself. */
 const MOVE_RESTORE_SLOT_WAIT_MS = 300_000;
 
@@ -3440,55 +3515,43 @@ async function serveMoveRestore(request: PeerRequest, { conn, stream, deps, from
   const slot = (deps as ServedDeps).moveBundleSlot;
   let held = false;
   let releaseMove: (() => void) | undefined;
-  // A space every 10 s, one write at a time; one that does not go out within the idle timeout ends them.
-  let beating: Promise<void> | undefined;
-  let beatFailed = false;
+  // A space every 10 s from the start, while it waits for the slot and rehires.
+  const heartbeat = moveHeartbeat(conn, stream, deps, "move restore");
   let stopBeats: (() => void) | undefined;
-  const beat = () => {
-    if (beating || beatFailed) return;
-    const write: Promise<void> = stream.writeAll(MOVE_BUNDLE_PROGRESS).then(() => {}, () => { beatFailed = true; })
-      .finally(() => { if (beating === write) beating = undefined; stopWatch(); });
-    beating = write;
-    const stopWatch = deps.setTimer(IDLE_TIMEOUT_MS, () => { if (beating === write) beatFailed = true; });
-  };
-  const tick = () => { beat(); stopBeats = deps.setTimer(MOVE_BUNDLE_PROGRESS_INTERVAL_MS, tick); };
-  let reply: Uint8Array | null = null;
+  const tick = () => { heartbeat.beat(); stopBeats = deps.setTimer(MOVE_BUNDLE_PROGRESS_INTERVAL_MS, tick); };
   try {
-    const parsed = parseMoveRestoreRequest(request);
-    if (!deps.restoreMove) throw new Error("Moving agents is unavailable");
-    const hold = deps.holdMove?.();
-    if (hold === null) throw new Error("ib watch is quitting on this machine; try again");
-    releaseMove = hold;
-    stopBeats = deps.setTimer(MOVE_BUNDLE_PROGRESS_INTERVAL_MS, tick);
-    const now = deps.now ?? Date.now;
-    const until = now() + MOVE_RESTORE_SLOT_WAIT_MS;
-    while (slot.busy) {
-      if (now() > until) throw new Error("busy, try again");
-      await new Promise<void>(resolve => { deps.setTimer(250, resolve); });
-      signal.throwIfAborted();
+    let reply: Uint8Array | null = null;
+    try {
+      const parsed = parseMoveRestoreRequest(request);
+      if (!deps.restoreMove) throw new Error("Moving agents is unavailable");
+      // A rollback: held even while ib watch is quitting.
+      const hold = deps.holdMove?.(true);
+      if (hold === null) throw new Error("ib watch is quitting on this machine; try again");
+      releaseMove = hold;
+      stopBeats = deps.setTimer(MOVE_BUNDLE_PROGRESS_INTERVAL_MS, tick);
+      const now = deps.now ?? Date.now;
+      const until = now() + MOVE_RESTORE_SLOT_WAIT_MS;
+      while (slot.busy) {
+        if (now() > until) throw new Error("busy, try again");
+        await new Promise<void>(resolve => { deps.setTimer(250, resolve); });
+        signal.throwIfAborted();
+      }
+      slot.busy = held = true;
+      if (await stillPaired() === null) return;
+      const outcome = await deps.restoreMove(parsed);
+      (deps as ServedDeps).settleMove?.(parsed.archiveKey);
+      deps.log(`peer link: ${singleLine(peerName)} had ${parsed.id} rehired here from ${parsed.archiveKey}: ${outcome.state}`);
+      reply = encodeJson({ op: MOVE_RESTORE_OP, ok: true, state: outcome.state, detail: sendDiagnostic(outcome.detail) });
+    } catch (err) {
+      const reason = sendDiagnostic(errorDetail(err));
+      deps.log(`peer link: move-restore from ${from} failed: ${reason}`);
+      reply = encodeErrorReply(reason);
+    } finally {
+      if (held) slot.busy = false;
+      stopBeats?.();
     }
-    slot.busy = held = true;
-    if (await stillPaired() === null) return;
-    const outcome = await deps.restoreMove(parsed);
-    deps.log(`peer link: ${singleLine(peerName)} had ${parsed.id} rehired here from ${parsed.archiveKey}: ${outcome.state}`);
-    reply = encodeJson({ op: MOVE_RESTORE_OP, ok: true, state: outcome.state, detail: sendDiagnostic(outcome.detail) });
-  } catch (err) {
-    const reason = sendDiagnostic(errorDetail(err));
-    deps.log(`peer link: move-restore from ${from} failed: ${reason}`);
-    reply = encodeErrorReply(reason);
-  } finally {
-    if (held) slot.busy = false;
-    stopBeats?.();
-  }
-  try {
-    if (reply === null) return;
     // The reply follows a space still under way, never inside it.
-    if (beating && !await settledWithinGrace(beating, deps, IDLE_TIMEOUT_MS)) beatFailed = true;
-    if (beatFailed) {
-      if (!await settledWithinGrace(stream.cancel(), deps)) closeQuietly(conn, PEER_CLOSE.error, "move restore reply stalled");
-      return;
-    }
-    await sendReply(conn, stream, deps, reply);
+    if (await heartbeat.settle()) await sendReply(conn, stream, deps, reply);
   } finally {
     stopBeats?.();
     releaseMove?.();

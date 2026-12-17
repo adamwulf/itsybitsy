@@ -573,13 +573,14 @@ const COMMAND_HELP: Record<string, string> = {
     "  active sub-agents, a merge base with main); the other checks it can take\n" +
     "  it (the same registered repo, the agent type, the id free, history it\n" +
     "  shares with the agent's). Any problem stops the move, and every one is\n" +
-    "  printed. A move stops and retires the agent where it is, carries its\n" +
-    "  archive, Claude session and commits over the peer link (no push or\n" +
-    "  pull), and rehires it on the other machine. A move that fails for\n" +
-    "  certain rehires it where it was; when the outcome is unknown, the\n" +
-    "  message says what to check before you rehire it. Git-ignored files\n" +
-    "  do not travel, and work a retirement would lose (a rebase under way,\n" +
-    "  submodule changes, ...) stops the move. Needs ib watch running here.\n" +
+    "  printed. A move pauses the agent where it is, carries a snapshot of\n" +
+    "  it, its Claude session and commits over the peer link (no push or\n" +
+    "  pull), rehires it on the other machine, and only then retires the\n" +
+    "  paused copy. A move that does not land leaves the agent paused where\n" +
+    "  it was: ib resume starts it, or move it again; when the outcome is\n" +
+    "  unknown, the message says what to check. Git-ignored files do not\n" +
+    "  travel, and work a retirement would lose (a rebase under way, submodule\n" +
+    "  changes, ...) stops the move. Needs ib watch running here.\n" +
     "  --check         Check only, and change nothing\n" +
     "  --commits       Check, then carry the agent's commits to the machine that\n" +
     "                  would receive it, as a git bundle over the peer link (no\n" +

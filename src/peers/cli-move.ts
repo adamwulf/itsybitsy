@@ -197,8 +197,8 @@ type CarryState = { started?: { kind: "carry" | "move"; id: string; from: string
 const carryCancelled = ({ kind, id, from, to, notes }: NonNullable<CarryState["started"]>): IbCommandResult => ({
   ok: false, exitCode: 130, stdout: "",
   stderr: [kind === "move"
-    ? `Move cancelled: ${id} may be on ${to} (or still landing there), or on ${from}, running or retired. Check both machines ` +
-      `(ib list on each; a stopped agent counts), and let the move finish, before you rehire it on ${from}`
+    ? `Move cancelled: ${id} may have landed on ${to} (or still be landing there), and is paused on ${from}. Check ${to} ` +
+      `(ib list on ${to}): if it is there, ib retire ${id} on ${from}; if not, ib resume ${id} on ${from} starts it, or move it again`
     : `Carry cancelled: ${to} may already have the commits of ${id} (check ${incomingCommitsRef(id)} there)`, ...notes].join("\n"),
 });
 

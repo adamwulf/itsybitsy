@@ -33,6 +33,7 @@ import {
   requestAgentEsc,
   requestAgents,
   requestMergePush,
+  requestMoveImport,
   requestPermissions,
   requestPublishAgentTypes,
   requestUsageScan,
@@ -66,7 +67,8 @@ import type { RemoteSpawnDeps } from "./new-agent";
 import { createAttachmentReceiver } from "./receive-attachments";
 import { encodeSnapshotReply } from "./remote-snapshot";
 import { encodeFrameHeader } from "./send-frame";
-import { packArchive, type MoveAgentDeps } from "./move-agent";
+import { MOVE_IMPORT_OP, packArchive, type MoveAgentDeps } from "./move-agent";
+import type { Agent } from "../agents";
 import { findRetiredAgentArchives } from "../agent-lifecycle";
 import type { IbCommandResult } from "../ib-commands";
 import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
@@ -4126,7 +4128,7 @@ describe("PeerService moving agents", () => {
         const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
         return { stdout, stderr, exitCode };
       },
-      checkSource: unused, isRunning: unused, capturePane: unused, pause: unused, resume: unused, findTranscript: unused, retire: unused,
+      checkSource: unused, isRunning: unused, capturePane: unused, pause: unused, resume: unused, findTranscript: unused, retire: unused, snapshot: unused,
       worktreeProblems: unused,
       rehire: async id => ({ ok: true, exitCode: 0, stdout: `Rehired agent: ${id}`, stderr: "" }),
       findArchives: findRetiredAgentArchives,
@@ -4165,8 +4167,109 @@ describe("PeerService moving agents", () => {
       await stream.writeAll(pack.bytes);
       await stream.finish();
     };
-    return { ...rig, far, sendPack };
+    /** Answer the word that the pull landed: whether the paused copy there was retired. */
+    const answerLanded = async (copy: { retired: boolean; detail: string }) => {
+      const stream = await far.acceptBi();
+      expect(JSON.parse(new TextDecoder().decode(await stream.readToEnd(4096)))).toEqual({ op: "move-landed", repo: "app", id: "worker-1", archiveKey: KEY });
+      await stream.writeAll(new TextEncoder().encode(JSON.stringify({ op: "move-landed", ok: true, ...copy })));
+      await stream.finish();
+    };
+    return { ...rig, far, sendPack, answerLanded };
   }
+
+  /**
+   * This machine's deps with worker-1 here, running, for a push: its snapshot
+   * a small archive (no bundle). `steps` records the stop, the snapshot and the
+   * retirement; `retire` is what retiring the paused copy says.
+   */
+  async function pushDeps(repo: string, steps: string[], retire: IbCommandResult = { ok: true, exitCode: 0, stdout: "Retired agent: worker-1", stderr: "" }) {
+    const transcript = join(repo, "session.jsonl");
+    await writeFile(transcript, "{}\n");
+    let paused = false;
+    const agent = { id: "worker-1", repoPath: repo, repoName: "app", repoRegistryName: "app", state: "running",
+      meta: { id: "worker-1", model: "claude:opus", session_id: SESSION, tmux_session: "x", worktree: true } } as unknown as Agent;
+    return moveDeps(repo, {
+      resolveAgent: async id => ({ agent: id === "worker-1" ? agent : null }),
+      checkSource: async () => ({ problems: [], warnings: [] }),
+      isRunning: async () => !paused,
+      capturePane: async () => {},
+      pause: async () => { steps.push("pause"); paused = true; return { ok: true, exitCode: 0, stdout: "", stderr: "" }; },
+      resume: async () => { steps.push("resume"); paused = false; return { ok: true, exitCode: 0, stdout: "", stderr: "" }; },
+      findTranscript: async () => transcript,
+      worktreeProblems: async () => [],
+      snapshot: async (_agent, folder) => {
+        steps.push("snapshot");
+        await mkdir(folder, { recursive: true });
+        const manifest = { version: 1 as const, agentId: "worker-1", retiredAt: "2026-12-17T10:15:00Z", repoPath: repo, archiveKey: KEY, worktree: true,
+          gitHead: null, headRef: null, untrackedFiles: [], prunedTeams: [] };
+        await writeFile(join(folder, "meta.json"), JSON.stringify(agent.meta));
+        await writeFile(join(folder, "retirement.json"), JSON.stringify(manifest));
+        await writeFile(join(folder, "worktree.patch"), "");
+        return { archiveKey: KEY, manifest, release: async () => { steps.push("release"); } };
+      },
+      retire: async () => { steps.push("retire"); return { result: retire, archiveKey: null }; },
+    });
+  }
+
+  /** The far side of a push: the pack read whole, then the receipt and `reply`. */
+  async function answerPush(far: MemoryConnection, reply: Record<string, unknown>, receipt = true) {
+    const stream = await far.acceptBi();
+    await stream.readToEnd(64 * 1024 * 1024);
+    if (receipt) await stream.writeAll(Uint8Array.of(0x0a));
+    await stream.writeAll(new TextEncoder().encode(JSON.stringify(reply)));
+    await stream.finish();
+  }
+
+  test("a push that landed retires the paused copy here; one that could not be retired is a warning", async () => {
+    const pack = await packed();
+    const steps: string[] = [];
+    const { service, far } = await connected(await pushDeps(pack.repo, steps));
+    try {
+      const moving = service.moveAgent(ID_REMOTE, { direction: "push", repo: "app", id: "worker-1", shared: pack.head });
+      await answerPush(far, { op: "move-import", ok: true, message: "Rehired agent: worker-1", resumed: true, warnings: [] });
+      expect(await moving).toEqual({ message: "Rehired agent: worker-1", resumed: true, warnings: [] });
+      // Paused, packed, sent; retired only once it landed there.
+      expect(steps).toEqual(["pause", "snapshot", "release", "retire"]);
+    } finally { await service.shutdown(); }
+    const failing: string[] = [];
+    const again = await connected(await pushDeps(pack.repo, failing, { ok: false, exitCode: 1, stdout: "", stderr: "seal cleanup failed" }));
+    try {
+      const moving = again.service.moveAgent(ID_REMOTE, { direction: "push", repo: "app", id: "worker-1", shared: pack.head });
+      await answerPush(again.far, { op: "move-import", ok: true, message: "Rehired agent: worker-1", resumed: true, warnings: [] });
+      expect((await moving).warnings).toEqual(["worker-1's paused copy here was not retired: seal cleanup failed; ib retire worker-1 removes it"]);
+    } finally { await again.service.shutdown(); }
+  });
+
+  test("a push the receiving machine refuses leaves the agent paused here, retiring nothing", async () => {
+    const pack = await packed();
+    const steps: string[] = [];
+    const { service, far } = await connected(await pushDeps(pack.repo, steps));
+    try {
+      const moving = service.moveAgent(ID_REMOTE, { direction: "push", repo: "app", id: "worker-1", shared: pack.head }).catch((err: Error) => err);
+      await answerPush(far, { op: "error", reason: "An agent worker-1 is already active in app" }, false);
+      expect(((await moving) as Error).message).toBe("An agent worker-1 is already active in app; worker-1 is paused here: " +
+        "ib resume worker-1 starts it, or move it again");
+      expect(steps).toEqual(["pause", "snapshot", "release"]);
+    } finally { await service.shutdown(); }
+  });
+
+  test("the word that a pull landed retires nothing unless this ib watch sent that pack", async () => {
+    const pack = await packed();
+    const steps: string[] = [];
+    const { service, endpoint } = await connected(await pushDeps(pack.repo, steps));
+    const inbound = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    try {
+      const stream = await inbound.openBi();
+      await stream.writeAll(new TextEncoder().encode(JSON.stringify({ op: "move-landed", repo: "app", id: "worker-1", archiveKey: KEY })));
+      await stream.finish();
+      expect(JSON.parse(new TextDecoder().decode(await stream.readToEnd(4096)))).toEqual({ op: "move-landed", ok: true, retired: false,
+        detail: `this machine's ib watch did not send archive ${KEY} (restarted since?)` });
+      expect(steps).toEqual([]);
+    } finally {
+      inbound.close(PEER_CLOSE.done, "done");
+      await service.shutdown();
+    }
+  });
 
   test("a pull whose link drops once the whole pack is here still imports and rehires the agent here", async () => {
     const pack = await packed();
@@ -4190,33 +4293,42 @@ describe("PeerService moving agents", () => {
       far.close(PEER_CLOSE.done, "gone");
       await waitFor(() => service.view().links[0]?.connected === false, { message: "disconnected" });
       policy.resolve();
-      expect(await moving).toEqual({ message: "Rehired agent: worker-1", resumed: true, warnings: [] });
+      // Landed, but the paired machine could not be told to retire its paused copy.
+      expect(await moving).toEqual({ message: "Rehired agent: worker-1", resumed: true, warnings: [
+        "worker-1's paused copy on laptop-c was not retired: laptop-c is disconnected; ib retire worker-1 on laptop-c removes it",
+      ] });
       expect(rehired).toEqual([expect.stringMatching(/^\d{8}-\d{6}-worker-1$/)]);
     } finally { await service.shutdown(); }
   });
 
-  test("a pull whose import fails asks the paired machine to rehire the agent from exactly the archive it just made", async () => {
+  test("a pull that landed tells the paired machine, which retires its paused copy; one it did not retire is a warning", async () => {
+    const pack = await packed();
+    const { service, sendPack, answerLanded } = await connected(moveDeps(pack.repo, {}));
+    try {
+      const moving = service.moveAgent(ID_REMOTE, { direction: "pull", repo: "app", id: "worker-1", shared: pack.head });
+      await sendPack(pack);
+      await answerLanded({ retired: false, detail: "worker-1 is running here again" });
+      expect(await moving).toEqual({ message: "Rehired agent: worker-1", resumed: true, warnings: [
+        "worker-1's paused copy on laptop-c was not retired: worker-1 is running here again; ib retire worker-1 on laptop-c removes it",
+      ] });
+    } finally { await service.shutdown(); }
+  });
+
+  test("a pull whose import fails leaves the agent paused on the paired machine, and asks nothing of it", async () => {
     const pack = await packed();
     const deps = moveDeps(pack.repo, { rehire: async () => ({ ok: false, exitCode: 1, stdout: "", stderr: "tmux is gone" }) });
-    const { service, far, sendPack } = await connected(deps);
+    const { service, sendPack } = await connected(deps);
     try {
       const moving = service.moveAgent(ID_REMOTE, { direction: "pull", repo: "app", id: "worker-1", shared: pack.head }).catch((err: Error) => err);
       await sendPack(pack);
-      const restore = await far.acceptBi();
-      expect(JSON.parse(new TextDecoder().decode(await restore.readToEnd(4096)))).toEqual({ op: "move-restore", repo: "app", id: "worker-1", archiveKey: KEY, resume: true });
-      // A space while it works, then its outcome: reconstructed, but stopped.
-      await restore.writeAll(new TextEncoder().encode(" " + JSON.stringify({ op: "move-restore", ok: true, state: "stopped", detail: "Resume failed: tmux (ib resume worker-1 starts it)" })));
-      await restore.finish();
-      const failed = await moving;
-      expect(failed).toBeInstanceOf(Error);
-      expect((failed as Error).message)
-        .toBe("Could not rehire worker-1 here: tmux is gone; worker-1 was rehired on laptop-c but is stopped: Resume failed: tmux (ib resume worker-1 starts it)");
+      expect(((await moving) as Error).message).toBe("Could not rehire worker-1 here: tmux is gone; nothing landed here, and worker-1 is paused on laptop-c: " +
+        "ib resume worker-1 on laptop-c starts it, or move it again");
       // Nothing of it stays here.
       expect(await readdir(join(pack.repo, ".itsybitsy", "archive")).catch(() => [])).toEqual([]);
     } finally { await service.shutdown(); }
   });
 
-  test("a pull that fails before the pack's frame asks for nothing: the paired machine rehires its agent itself", async () => {
+  test("a pull that fails before the pack's frame says the agent may be paused on the paired machine", async () => {
     const pack = await packed();
     const { service, far } = await connected(moveDeps(pack.repo, {}));
     try {
@@ -4225,13 +4337,12 @@ describe("PeerService moving agents", () => {
       await stream.readToEnd(4096);
       far.close(PEER_CLOSE.done, "gone");
       const failed = await moving;
-      expect((failed as Error).message).toEndWith("; worker-1 may be retired on laptop-c: laptop-c rehires it itself when its reply failed " +
-        "before the end, but keeps it retired once that reply may have gone out whole; if it is retired there (ib list on laptop-c), " +
-        "ib rehire worker-1 there restores it");
+      expect((failed as Error).message).toEndWith("; worker-1 may be paused on laptop-c: check it there (ib list on laptop-c); " +
+        "ib resume worker-1 on laptop-c starts it, or move it again");
     } finally { await service.shutdown(); }
   });
 
-  test("a Ctrl-C once the pack is here still has the paired machine rehire the agent from its archive", async () => {
+  test("a Ctrl-C once the pack is here stops the import: the agent stays paused on the paired machine", async () => {
     const pack = await packed();
     const reached = Promise.withResolvers<void>();
     const policy = Promise.withResolvers<void>();
@@ -4242,7 +4353,7 @@ describe("PeerService moving agents", () => {
         return { sandbox: { enabled: false } as never, paths: { allowRead: [], allowWrite: [], deny: [] }, warnings: [] };
       },
     });
-    const { service, far, sendPack } = await connected(deps);
+    const { service, sendPack } = await connected(deps);
     try {
       const cli = new AbortController();
       const moving = service.moveAgent(ID_REMOTE, { direction: "pull", repo: "app", id: "worker-1", shared: pack.head }, { signal: cli.signal })
@@ -4251,11 +4362,8 @@ describe("PeerService moving agents", () => {
       await reached.promise;
       cli.abort(new Error("cancelled"));
       policy.resolve();
-      const restore = await far.acceptBi();
-      expect(JSON.parse(new TextDecoder().decode(await restore.readToEnd(4096)))).toMatchObject({ op: "move-restore", archiveKey: KEY });
-      await restore.writeAll(new TextEncoder().encode(JSON.stringify({ op: "move-restore", ok: true, state: "resumed", detail: "Rehired agent: worker-1" })));
-      await restore.finish();
-      expect(((await moving) as Error).message).toEndWith("; worker-1 was rehired on laptop-c");
+      expect(((await moving) as Error).message).toEndWith("; nothing landed here, and worker-1 is paused on laptop-c: " +
+        "ib resume worker-1 on laptop-c starts it, or move it again");
       // Nothing of it stays here.
       expect(await readdir(join(pack.repo, ".itsybitsy", "archive")).catch(() => [])).toEqual([]);
     } finally { await service.shutdown(); }
@@ -4270,17 +4378,20 @@ describe("PeerService moving agents", () => {
     await service.shutdown();
   });
 
-  test("quitting ib watch waits for a move it serves, a rollback the paired machine asked for included", async () => {
+  test("quitting ib watch waits for a move it serves", async () => {
     const pack = await packed();
     const rehiring = Promise.withResolvers<IbCommandResult>();
     const started = Promise.withResolvers<void>();
     const deps = moveDeps(pack.repo, { rehire: async () => { started.resolve(); return rehiring.promise; } });
     const { service, endpoint, logs } = await connected(deps);
     const inbound = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    const staged = await mkdtemp(join(tmpdir(), "ib-served-move-"));
     try {
-      const stream = await inbound.openBi();
-      await stream.writeAll(new TextEncoder().encode(JSON.stringify({ op: "move-restore", repo: "app", id: "worker-1", archiveKey: KEY, resume: true })));
-      await stream.finish();
+      // The paired machine pushes its agent here.
+      await writeFile(join(staged, "0"), pack.bytes);
+      const pushing = requestMoveImport(inbound, { op: MOVE_IMPORT_OP, repo: "app", id: "worker-1", shared: pack.head, archiveKey: KEY,
+        size: pack.bytes.length, sha256: pack.sha256 }, staged, "laptop-a", (ms, fn) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); })
+        .catch((err: Error) => err);
       await started.promise;
       let stopped = false;
       const stopping = service.shutdown().then(() => { stopped = true; });
@@ -4289,8 +4400,11 @@ describe("PeerService moving agents", () => {
       expect(stopped).toBe(false);
       rehiring.resolve({ ok: true, exitCode: 0, stdout: "Rehired agent: worker-1", stderr: "" });
       await stopping;
-      expect(logs.some(line => line.includes("had worker-1 rehired here from") && line.endsWith(": resumed"))).toBe(true);
-    } finally { inbound.close(PEER_CLOSE.done, "done"); }
+      await pushing;
+    } finally {
+      inbound.close(PEER_CLOSE.done, "done");
+      await rm(staged, { recursive: true, force: true });
+    }
   });
 
   test("quitting ib watch waits for a move under way to finish", async () => {
@@ -4298,7 +4412,7 @@ describe("PeerService moving agents", () => {
     const rehiring = Promise.withResolvers<IbCommandResult>();
     const started = Promise.withResolvers<void>();
     const deps = moveDeps(pack.repo, { rehire: async () => { started.resolve(); return rehiring.promise; } });
-    const { service, logs, sendPack } = await connected(deps);
+    const { service, logs, sendPack, answerLanded } = await connected(deps);
     const moving = service.moveAgent(ID_REMOTE, { direction: "pull", repo: "app", id: "worker-1", shared: pack.head });
     await sendPack(pack);
     await started.promise;
@@ -4310,7 +4424,8 @@ describe("PeerService moving agents", () => {
     await Bun.sleep(20);
     expect(stopped).toBe(false);
     rehiring.resolve({ ok: true, exitCode: 0, stdout: "Rehired agent: worker-1", stderr: "" });
-    expect((await moving).resumed).toBe(true);
+    await answerLanded({ retired: true, detail: "Retired agent: worker-1" });
+    expect(await moving).toEqual({ message: "Rehired agent: worker-1", resumed: true, warnings: [] });
     await draining;
     await stopping;
     expect(logs.filter(line => line.startsWith("peering: waiting up to")).length).toBe(1);

@@ -2054,7 +2054,7 @@ export interface PeerResponderDeps {
    * (`stillPaired`), kept under the hidden ref. Without it the frame is refused.
    */
   receiveMoveBundle?(header: MoveBundleHeader, body: Pick<PairStream, "read">, options: FileBodyOptions,
-    stillPaired: () => Promise<boolean>, received: () => Promise<void>): Promise<CarriedCommits>;
+    stillPaired: () => Promise<boolean>, received: () => Promise<void>, phaseDone: () => Promise<void>): Promise<CarriedCommits>;
   /** A bundle of one of this machine's agents for a `move-bundle-fetch` (`bundleAgentCommits`). Without it the request is refused. */
   bundleAgentCommits?(request: MoveBundleRequest, signal: AbortSignal): Promise<BuiltBundle>;
   /** One bundle carried at a time, pushed in or fetched out, shared by all connections. */
@@ -2823,6 +2823,15 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
               async () => {
                 await afterMarker();
                 try { await writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal); }
+                catch (err) {
+                  await giveUp();
+                  throw err;
+                }
+              },
+              // Between the store's phases, a space (JSON whitespace before the
+              // reply) starts the sender's wait again: each phase has its own 45 s.
+              async () => {
+                try { await writeWithProgress(stream, MOVE_BUNDLE_PROGRESS, deps.setTimer, signal); }
                 catch (err) {
                   await giveUp();
                   throw err;

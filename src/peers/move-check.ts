@@ -59,6 +59,9 @@ export const MOVE_CHECK_GIT_ENV = {
   GIT_CONFIG_KEY_1: "protocol.allow",
   GIT_CONFIG_VALUE_1: "never",
   GIT_ALLOW_PROTOCOL: "",
+  // Git's messages in English: a carry reads some of them (a missing object).
+  LC_ALL: "C",
+  LANGUAGE: "",
 } as const;
 
 /**

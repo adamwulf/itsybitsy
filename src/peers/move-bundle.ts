@@ -267,12 +267,16 @@ function prepareScratch(deps: MoveBundleDeps, name: string, id: string, signal?:
  * disconnect, a shutdown) while it still runs reports an unknown outcome.
  */
 async function storeAndKeep(deps: MoveBundleDeps, repo: RepoEntry, id: string, file: string, options: Omit<ImportOptions, "allowed">,
-  allowed: () => Promise<void>, signal?: AbortSignal, setTimer?: Timer): Promise<string> {
+  allowed: () => Promise<void>, signal?: AbortSignal, setTimer?: Timer, onPhase?: () => unknown): Promise<string> {
   const head = await withinPhaseDeadline(`Storing the commits of ${id}`,
     stopping => storeAgentBundle(deps.run, repo.path, id, file, { ...options, allowed }, stopping), signal, setTimer);
+  // Each phase has its own 45 s, and the requester one wait for them all:
+  // each boundary starts that wait again (`onPhase`).
+  await onPhase?.();
   // The last check has its own deadline: a stalled pairing read must not hold the slot.
   await withinPhaseDeadline(`Checking before keeping the commits of ${id}`, () => allowed(), signal, setTimer);
   signal?.throwIfAborted();
+  await onPhase?.();
   // The update itself is not stopped once begun (a kill could leave its lock
   // behind), but neither does it hold the slot past the deadline: a hook in
   // the repo's config that hangs leaves the outcome unknown.
@@ -300,12 +304,13 @@ type FileBodyStream = { read(limit: number): Promise<Uint8Array> };
  * and the hidden ref updated only while the pairing still holds.
  */
 export async function receiveMoveBundle(header: MoveBundleHeader, body: FileBodyStream, options: FileBodyOptions,
-  stillPaired: () => Promise<boolean>, deps: MoveBundleDeps, received?: () => Promise<void>): Promise<CarriedCommits> {
+  stillPaired: () => Promise<boolean>, deps: MoveBundleDeps, received?: () => Promise<void>,
+  phaseDone?: () => Promise<void>): Promise<CarriedCommits> {
   const scratch = await prepareScratch(deps, header.repo, header.id, options.signal, options.setTimer);
   return receiveBundleFile(scratch, header.size, header.sha256, body, options, async file => {
     await received?.();
     const head = await storeAndKeep(deps, scratch.repo, header.id, file, { shared: header.shared },
-      async () => { if (!await stillPaired()) throw new Error("Machine is no longer paired"); }, options.signal, options.setTimer);
+      async () => { if (!await stillPaired()) throw new Error("Machine is no longer paired"); }, options.signal, options.setTimer, phaseDone);
     return { head, ref: incomingCommitsRef(header.id) };
   });
 }
@@ -343,7 +348,7 @@ export async function pullAgentBundle(repoName: string, id: string, shared: stri
       return { head: announced.head, ref: null };
     }
     const head = await storeAndKeep(deps, repo, id, file, { expectedHead: announced.head, shared },
-      options.allowed ?? (async () => {}), signal, options.setTimer);
+      options.allowed ?? (async () => {}), signal, options.setTimer, options.onPhase);
     return { head, ref: incomingCommitsRef(id) };
   } finally {
     // Not awaited: removing it must not hold the bundle slot.

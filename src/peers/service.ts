@@ -1807,8 +1807,8 @@ export class PeerService {
           lifecycle: this.deps.remoteLifecycle && ((request, readPeerName) =>
             acceptRemoteLifecycle(request, readPeerName, this.deps.remoteLifecycle!, this.deps.log)),
           moveCheck: this.deps.moveCheck && (async (request, signal) => acceptMoveCheck(request, await this.deps.moveCheck!(), signal)),
-          receiveMoveBundle: this.deps.moveBundles && (async (header, body, options, stillPaired, received) =>
-            receiveMoveBundle(header, body, options, stillPaired, await this.deps.moveBundles!(), received)),
+          receiveMoveBundle: this.deps.moveBundles && (async (header, body, options, stillPaired, received, phaseDone) =>
+            receiveMoveBundle(header, body, options, stillPaired, await this.deps.moveBundles!(), received, phaseDone)),
           bundleAgentCommits: this.deps.moveBundles && (async (request, signal) =>
             bundleAgentCommits(request, await this.deps.moveBundles!(), signal, this.deps.setTimer)),
           notifyMergePush: (peerId, result, signal) => this.notifyMergePush(peerId, result, signal),

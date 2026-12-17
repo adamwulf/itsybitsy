@@ -85,8 +85,8 @@ function serve(repoPath: string, deps = depsFor(repoPath)) {
     now: clock.now,
     peerName: async () => "Alice",
     snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
-    receiveMoveBundle: (header, body, options, stillPaired, bodyIn) => receiveMoveBundle(header, body,
-      { ...options, onProgress: bytes => { received.bytes = bytes; options.onProgress?.(bytes); } }, stillPaired, deps, bodyIn),
+    receiveMoveBundle: (header, body, options, stillPaired, bodyIn, phaseDone) => receiveMoveBundle(header, body,
+      { ...options, onProgress: bytes => { received.bytes = bytes; options.onProgress?.(bytes); } }, stillPaired, deps, bodyIn, phaseDone),
     bundleAgentCommits: (request, signal) => bundleAgentCommits(request, deps, signal),
     log: line => logs.push(line),
   });
@@ -470,6 +470,44 @@ describe("carrying commits over the trusted link", () => {
     } finally {
       link.a.close(PEER_CLOSE.done, "done");
       await done;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("each of the store's phases gets the sender's whole wait: together they can take longer than it", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    const { source, target, main } = await machines(dir);
+    const storeGate = Promise.withResolvers<void>();
+    const updateGate = Promise.withResolvers<void>();
+    let storing = false;
+    let updating = false;
+    const slow: RunCommand = async (cmd, signal) => {
+      if (cmd.includes("unbundle")) { storing = true; await storeGate.promise; }
+      if (cmd.includes("update-ref")) { updating = true; await updateGate.promise; }
+      return run(cmd, signal);
+    };
+    const side = serve(target, { ...depsFor(target), run: slow });
+    try {
+      const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
+      try {
+        let progress = 0;
+        const pushed = requestMoveBundle(side.link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: main[1]!, size: bundle.size, sha256: bundle.sha256! },
+          bundle.head, bundle.dir, "laptop-b", side.clock.setTimer, { onProgress: () => { progress++; } }).catch((err: Error) => err);
+        // A 35 s store, then a 30 s ref update: 65 s after the receipt, each phase within its 45 s.
+        await waitFor(() => storing);
+        side.clock.advance(35_000);
+        const before = progress;
+        storeGate.resolve();
+        await waitFor(() => updating && progress > before);
+        side.clock.advance(30_000);
+        updateGate.resolve();
+        expect(await pushed).toEqual({ head: bundle.head, ref: incomingCommitsRef("worker-1") });
+      } finally { await bundle.cleanup(); }
+    } finally {
+      storeGate.resolve();
+      updateGate.resolve();
+      side.link.a.close(PEER_CLOSE.done, "done");
+      await side.done;
       await rm(dir, { recursive: true, force: true });
     }
   });

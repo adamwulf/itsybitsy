@@ -3732,6 +3732,7 @@ describe("DashboardComponent right pane and navigation features", () => {
           lastLiveTmuxSessions: new Set<string>(),
           lastTmuxPanePids: new Map(),
           healthReports: new Map(),
+          repoSync: new Map(),
           refresh: () => {},
           updateRepos: () => {},
           recheckHealth: () => {},

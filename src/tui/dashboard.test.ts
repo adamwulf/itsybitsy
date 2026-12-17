@@ -102,6 +102,27 @@ setDefaultTimeout(30_000);
 const WAIT_TIMEOUT_MS = 20_000;
 
 /**
+ * Run `body` with stdout reporting a `columns`×`rows` terminal, then restore
+ * the real size. Focus code reads the terminal size (Shift-Tab never arms a
+ * [Send] under the too-small warning), so a test must not depend on the
+ * terminal it happens to run in: piped, stdout has no size; in an 80-column
+ * TTY it is too small.
+ */
+function withTerminalSize<T>(columns: number, rows: number, body: () => T): T {
+  const original = { columns: process.stdout.columns, rows: process.stdout.rows };
+  const set = (size: { columns: number | undefined; rows: number | undefined }) => {
+    Object.defineProperty(process.stdout, "columns", { value: size.columns, writable: true, configurable: true });
+    Object.defineProperty(process.stdout, "rows", { value: size.rows, writable: true, configurable: true });
+  };
+  set({ columns, rows });
+  try {
+    return body();
+  } finally {
+    set(original);
+  }
+}
+
+/**
  * Helper: create a mock send spawn runner that records calls as {args, cwd}-style entries.
  *
  * Note the shape: the runner closes over the ARRAY INSTANCE it was handed, so
@@ -3699,6 +3720,44 @@ describe("DashboardComponent right pane and navigation features", () => {
     }
   });
 
+  test("REPO draws the coordinator's [Send] from the current focus, on the same frame", () => {
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult(1));
+    try {
+      withTerminalSize(160, 30, () => {
+        dashboard = makeDashboard();
+        const coord = _makeAgent({ id: "app", repoPath: "/x/app", repoName: "app" });
+        coord.meta.agentType = "repo-coordinator";
+        dashboard.watcher = {
+          lastDetectedAgents: [coord],
+          lastLiveTmuxSessions: new Set<string>(),
+          lastTmuxPanePids: new Map(),
+          healthReports: new Map(),
+          repoSync: new Map(),
+          refresh: () => {},
+          updateRepos: () => {},
+          recheckHealth: () => {},
+        } as unknown as DashboardComponent["watcher"];
+        dashboard.onUpdate([coord], [makeFlatRepoHeader("app", "/x/app")], []);
+        dashboard.agentTree.selectByRepoPath("/x/app");
+        dashboard.syncSelectedAgent();
+        expect(dashboard.rightPane.mode).toBe("REPO");
+        expect(dashboard.focus).toBe("agent-tree");
+        const highlighted = `${BOLD}${GREEN}[Send]`;
+
+        dashboard.handleInput("\x1b[Z"); // agent-tree → repo-coordinator (wrap), at [Send]
+        expect(dashboard.focus).toBe("repo-coordinator");
+        expect(dashboard.subFocus).toBe("send");
+        expect(dashboard.render(160).join("\n")).toContain(highlighted);
+
+        dashboard.handleInput("\t"); // [Send] → agent-tree
+        expect(dashboard.focus).toBe("agent-tree");
+        expect(dashboard.render(160).join("\n")).not.toContain(highlighted);
+      });
+    } finally {
+      tmuxPollerSpawnCtx.reset();
+    }
+  });
+
   test("the per-repo coordinator field sends to its coordinator and resolves whether the send was accepted", async () => {
     const sends: Array<[string, string]> = [];
     let accept = true;
@@ -6751,6 +6810,112 @@ describe("input field integration", () => {
     expect(dashboard.focus).toBe("info");
   });
 
+  test("[Send] is highlighted only while active-agent holds focus on it", () => {
+    const dashboard = makeDashboard();
+    const agent = makeAgent("agent-a", "/repos/test");
+    dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+    const highlighted = `${BOLD}${GREEN}[Send]`;
+
+    withTerminalSize(160, 30, () => {
+      dashboard.handleInput("\t"); // info
+      dashboard.handleInput("\t"); // active-agent (pane)
+      dashboard.handleInput("\t"); // pane → input
+      dashboard.handleInput("\t"); // input → send
+      expect(dashboard.render(160).join("\n")).toContain(highlighted);
+
+      dashboard.handleInput("\t"); // send → right-pane
+      expect(dashboard.focus).toBe("right-pane");
+      const screen = dashboard.render(160).join("\n");
+      expect(stripAnsi(screen)).toContain("[Send]");
+      expect(screen).not.toContain(highlighted);
+    });
+  });
+
+  test("Shift-Tab from the next panel enters active-agent at [Send], retracing Tab", () => {
+    const dashboard = makeDashboard();
+    const agent = makeAgent("agent-a", "/repos/test");
+    dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+
+    withTerminalSize(160, 30, () => {
+      dashboard.handleInput("\t"); // info
+      dashboard.handleInput("\t"); // active-agent (pane)
+      dashboard.handleInput("\t"); // pane → input
+      dashboard.handleInput("\t"); // input → send
+      dashboard.handleInput("\t"); // send → right-pane
+      expect(dashboard.focus).toBe("right-pane");
+      dashboard.render(160);
+
+      dashboard.handleInput("\x1b[Z"); // right-pane → active-agent [Send]
+      expect(dashboard.focus).toBe("active-agent");
+      expect(dashboard.subFocus).toBe("send");
+      expect(dashboard.render(160).join("\n")).toContain(`${BOLD}${GREEN}[Send]`);
+
+      dashboard.handleInput("\x1b[Z"); // send → input
+      expect(dashboard.subFocus).toBe("input");
+      dashboard.handleInput("\x1b[Z"); // input → pane
+      expect(dashboard.subFocus).toBe("pane");
+      dashboard.handleInput("\x1b[Z"); // pane → info
+      expect(dashboard.focus).toBe("info");
+    });
+  });
+
+  for (const mode of ["TREE", "DENIALS"] as const) {
+    test(`Tab and Shift-Tab skip a local agent's editor that ${mode} hides`, () => {
+      const dashboard = makeDashboard();
+      const agent = makeAgent("agent-a", "/repos/test");
+      dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+      withTerminalSize(160, 30, () => {
+        dashboard.handleInput("\t"); // info
+        dashboard.handleInput("\t"); // active-agent (pane)
+        dashboard.handleInput("\t"); // pane → input
+        dashboard.handleInput("h");
+        dashboard.handleInput("\t"); // input → send
+        dashboard.handleInput("\t"); // send → right-pane
+        dashboard.jumpToMode(mode);
+
+        // The draft is off screen: Shift-Tab must not arm its [Send].
+        dashboard.handleInput("\x1b[Z");
+        expect(dashboard.focus).toBe("active-agent");
+        expect(dashboard.subFocus).toBe("pane");
+        // Nor does Tab stop at the hidden input.
+        dashboard.handleInput("\t");
+        expect(dashboard.focus).toBe("right-pane");
+        expect(dashboard.inputField.getText()).toBe("h");
+      });
+    });
+  }
+
+  test("Shift-Tab enters active-agent at pane, not [Send], under the too-small warning", () => {
+    const dashboard = makeDashboard();
+    const agent = makeAgent("agent-a", "/repos/test");
+    dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+    withTerminalSize(160, 30, () => {
+      dashboard.handleInput("\t"); // info
+      dashboard.handleInput("\t"); // active-agent (pane)
+      dashboard.handleInput("\t"); // pane → input
+      dashboard.handleInput("h");
+      dashboard.handleInput("\t"); // input → send
+      dashboard.handleInput("\t"); // send → right-pane
+    });
+
+    withTerminalSize(MIN_TERMINAL_WIDTH - 10, 30, () => {
+      expect(stripAnsi(dashboard.render(MIN_TERMINAL_WIDTH - 10).join("\n"))).toContain("Terminal too small");
+      dashboard.handleInput("\x1b[Z"); // right-pane → active-agent
+      expect(dashboard.focus).toBe("active-agent");
+      expect(dashboard.subFocus).toBe("pane");
+      expect(dashboard.inputField.getText()).toBe("h");
+    });
+  });
+
+  test("Shift-Tab into active-agent with no agent selected stays at pane sub-focus", () => {
+    const dashboard = makeDashboard();
+    dashboard.handleInput("\x1b[Z"); // agent-tree → right-pane (wrap)
+    expect(dashboard.focus).toBe("right-pane");
+    dashboard.handleInput("\x1b[Z"); // right-pane → active-agent
+    expect(dashboard.focus).toBe("active-agent");
+    expect(dashboard.subFocus).toBe("pane");
+  });
+
   test("[/] keys work in send sub-focus (resize, not captured)", () => {
     const dashboard = makeDashboard();
     const agent = makeAgent("agent-a", "/repos/test");
@@ -7136,6 +7301,68 @@ describe("coordinator input field (Phase 49)", () => {
     // Shift-Tab from pane sub-focus — cycles backward to info
     dashboard.handleInput("\x1b[Z");
     expect(dashboard.focus).toBe("info");
+  });
+
+  test("Shift-Tab from agent-tree wraps into the coordinator at [Send]", () => {
+    const dashboard = setupCoordinatorDashboard();
+    expect(dashboard.focus).toBe("agent-tree");
+
+    withTerminalSize(160, 30, () => {
+      // Tab leaves the coordinator from [Send] to agent-tree; Shift-Tab returns there.
+      dashboard.handleInput("\x1b[Z");
+      expect(dashboard.focus).toBe("coordinator");
+      expect(dashboard.subFocus).toBe("send");
+      dashboard.handleInput("\x1b[Z");
+      expect(dashboard.subFocus).toBe("input");
+    });
+  });
+
+  test("Tab and Shift-Tab skip the coordinator's editor in its DASHBOARD view", () => {
+    const dashboard = setupCoordinatorDashboard();
+    dashboard.handleInput("p"); // TMUX → DASHBOARD: the input field is not drawn
+    expect(dashboard.coordinatorViewMode).toBe("DASHBOARD");
+
+    withTerminalSize(160, 30, () => {
+      dashboard.handleInput("\x1b[Z"); // agent-tree → coordinator (wrap)
+      expect(dashboard.focus).toBe("coordinator");
+      expect(dashboard.subFocus).toBe("pane");
+      dashboard.handleInput("\t"); // no hidden input stop
+      expect(dashboard.focus).toBe("agent-tree");
+    });
+  });
+
+  test("a coordinator restart (hasPolled reset) keeps the user in its input", () => {
+    const dashboard = setupCoordinatorDashboard();
+    tabToCoordinator(dashboard);
+    dashboard.handleInput("\t"); // pane → input
+    dashboard.handleInput("a");
+
+    // `/restart` resets the pane until its next capture; the field stays on screen.
+    dashboard.coordinatorPane.hasPolled = false;
+    dashboard.handleInput("\x1b[24~"); // an unbound key (F12) while it waits
+    dashboard.coordinatorPane.hasPolled = true;
+    dashboard.handleInput("b");
+
+    expect(dashboard.subFocus).toBe("input");
+    expect(dashboard.coordinatorInputField.getText()).toBe("ab");
+  });
+
+  test("[Send] left armed when the DASHBOARD view hides it is disarmed, keeping the draft", () => {
+    const dashboard = setupCoordinatorDashboard();
+    tabToCoordinator(dashboard);
+    dashboard.handleInput("\t"); // pane → input
+    for (const ch of "draft") dashboard.handleInput(ch);
+    dashboard.handleInput("\t"); // input → send
+    expect(dashboard.subFocus).toBe("send");
+
+    dashboard.handleInput("p"); // send falls through: TMUX → DASHBOARD
+    expect(dashboard.coordinatorViewMode).toBe("DASHBOARD");
+    dashboard.handleInput("\x1b");
+    dashboard.handleInput("p"); // DASHBOARD → TMUX
+    expect(dashboard.coordinatorViewMode).toBe("TMUX");
+    expect(dashboard.focus).toBe("coordinator");
+    expect(dashboard.subFocus).toBe("pane");
+    expect(dashboard.coordinatorInputField.getText()).toBe("draft");
   });
 
   test("coordinator input field renders in main area when in input sub-focus", () => {

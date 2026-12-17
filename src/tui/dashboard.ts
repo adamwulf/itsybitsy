@@ -2704,10 +2704,15 @@ export class DashboardComponent implements Component {
     this.tui?.requestRender();
   }
 
+  /** Below the minimum terminal size render() draws only its resize warning. */
+  private get terminalTooSmall(): boolean {
+    return (process.stdout.rows || MIN_TERMINAL_HEIGHT) < MIN_TERMINAL_HEIGHT
+      || (process.stdout.columns || MIN_TERMINAL_WIDTH) < MIN_TERMINAL_WIDTH;
+  }
+
   private get visibleCapture(): "agent" | "system" | "repo" | "remote" | null {
     if (this._dialog || this.teamChannelVisible || this.expandedAgentsTreeVisible) return null;
-    if ((process.stdout.rows || MIN_TERMINAL_HEIGHT) < MIN_TERMINAL_HEIGHT
-      || (process.stdout.columns || MIN_TERMINAL_WIDTH) < MIN_TERMINAL_WIDTH) return null;
+    if (this.terminalTooSmall) return null;
     if (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected) {
       return this.coordinatorViewMode === "TMUX" && this.coordinatorPane.displayHeight > 0 ? "system" : null;
     }
@@ -3895,25 +3900,33 @@ export class DashboardComponent implements Component {
       }
     }
 
+    // In a view that cannot show the focused panel's editor, the panel has only
+    // its pane stop (§13.4). Drop an input/send sub-focus left from before the
+    // view changed (`p` from [Send] to the coordinator's DASHBOARD, `d` to
+    // DIFF), so going back to that view never finds the hidden draft armed.
+    // The draft itself is kept.
+    if (this.focusManager.subFocus !== "pane" && !this.editorInView(this.focusManager.current())) {
+      this.focusManager.setSubFocus("pane");
+    }
+
     // When active-agent panel is focused, use three-level sub-focus: pane → input → send.
     // In 'pane' sub-focus, dashboard shortcuts work normally. In 'input', the input field
     // captures all input. In 'send', Enter submits and other keys fall through. (SPEC §13.4)
-    const editingRemote = this.rightPane.mode !== "TREE" && !!remoteMessageTarget(this.remoteSelection);
-    if (this.focusManager.current() === "active-agent" && (editingRemote || (!this.remoteSelection && this.agentTree.selectedAgent))) {
+    if (this.focusManager.current() === "active-agent" && this.hasSubFocusEditor("active-agent")) {
       const sf = this.focusManager.subFocus;
 
       // Tab navigation through sub-focus states
       if (data === "\t" || matchesKey(data, Key.tab)) {
         if (sf === "pane") { this.focusManager.setSubFocus("input"); }
         else if (sf === "input") { this.focusManager.setSubFocus("send"); }
-        else { this.focusManager.cycle(1); } // send → next panel
+        else { this.movePanelFocus(1); } // send → next panel
         this.tui?.requestRender();
         return;
       }
       if (data === "\x1b[Z" || matchesKey(data, Key.shift("tab"))) {
         if (sf === "send") { this.focusManager.setSubFocus("input"); }
         else if (sf === "input") { this.focusManager.setSubFocus("pane"); }
-        else { this.focusManager.cycle(-1); } // pane → prev panel
+        else { this.movePanelFocus(-1); } // pane → prev panel
         this.tui?.requestRender();
         return;
       }
@@ -3968,22 +3981,21 @@ export class DashboardComponent implements Component {
     if (this.refuseAction(action)) return;
 
     // The coordinator editor belongs only to the effective local coordinator selection.
-    if (this.focusManager.current() === "coordinator" && this.activeSelectionSource === "agents"
-        && this.agentTree.isSystemCoordinatorSelected && this.coordinatorPane.hasPolled) {
+    if (this.focusManager.current() === "coordinator" && this.hasSubFocusEditor("coordinator")) {
       const sf = this.focusManager.subFocus;
 
       // Tab navigation through sub-focus states
       if (data === "\t" || matchesKey(data, Key.tab)) {
         if (sf === "pane") { this.focusManager.setSubFocus("input"); }
         else if (sf === "input") { this.focusManager.setSubFocus("send"); }
-        else { this.focusManager.cycle(1); } // send → next panel
+        else { this.movePanelFocus(1); } // send → next panel
         this.tui?.requestRender();
         return;
       }
       if (data === "\x1b[Z" || matchesKey(data, Key.shift("tab"))) {
         if (sf === "send") { this.focusManager.setSubFocus("input"); }
         else if (sf === "input") { this.focusManager.setSubFocus("pane"); }
-        else { this.focusManager.cycle(-1); } // pane → prev panel
+        else { this.movePanelFocus(-1); } // pane → prev panel
         this.tui?.requestRender();
         return;
       }
@@ -4032,21 +4044,21 @@ export class DashboardComponent implements Component {
 
     // When repo-coordinator panel is focused, use same three-level sub-focus as coordinator.
     // Only active when in REPO mode with a coordinator agent.
-    if (this.focusManager.current() === "repo-coordinator" && this.rightPane.repoCoordinatorAgent) {
+    if (this.focusManager.current() === "repo-coordinator" && this.hasSubFocusEditor("repo-coordinator")) {
       const sf = this.focusManager.subFocus;
 
       // Tab navigation through sub-focus states
       if (data === "\t" || matchesKey(data, Key.tab)) {
         if (sf === "pane") { this.focusManager.setSubFocus("input"); }
         else if (sf === "input") { this.focusManager.setSubFocus("send"); }
-        else { this.focusManager.cycle(1); } // send → next panel
+        else { this.movePanelFocus(1); } // send → next panel
         this.tui?.requestRender();
         return;
       }
       if (data === "\x1b[Z" || matchesKey(data, Key.shift("tab"))) {
         if (sf === "send") { this.focusManager.setSubFocus("input"); }
         else if (sf === "input") { this.focusManager.setSubFocus("pane"); }
-        else { this.focusManager.cycle(-1); } // pane → prev panel
+        else { this.movePanelFocus(-1); } // pane → prev panel
         this.tui?.requestRender();
         return;
       }
@@ -4105,7 +4117,7 @@ export class DashboardComponent implements Component {
         // notes → leave panel: save then cycle to next panel
         this.commitNotesIfChanged();
         this.infoPanel.subField = "default-type";
-        this.focusManager.cycle(1);
+        this.movePanelFocus(1);
         this.tui?.requestRender();
         return;
       }
@@ -4117,7 +4129,7 @@ export class DashboardComponent implements Component {
           return;
         }
         // default-type → leave panel backwards
-        this.focusManager.cycle(-1);
+        this.movePanelFocus(-1);
         this.tui?.requestRender();
         return;
       }
@@ -4241,8 +4253,63 @@ export class DashboardComponent implements Component {
 
   /** Tab / Shift-Tab: cycle focus between panels (the sub-focus editors in handleInput take it first). */
   cycleFocus(delta: 1 | -1): void {
-    this.focusManager.cycle(delta);
+    this.movePanelFocus(delta);
     this.tui?.requestRender();
+  }
+
+  /**
+   * Move focus to the next (+1) or previous (-1) panel. Tab walks a panel with
+   * an editor pane → input → [Send] → next panel, so Shift-Tab into such a panel
+   * lands on its last stop, [Send], and retraces that path exactly (§13.4).
+   * Never under the too-small warning, which hides every editor: Enter must
+   * not submit a draft the user cannot see. That check stays out of
+   * hasSubFocusEditor, so typing on through a resize still fills the draft
+   * instead of firing dashboard shortcuts.
+   */
+  private movePanelFocus(delta: 1 | -1): void {
+    this.focusManager.cycle(delta);
+    if (delta === -1 && !this.terminalTooSmall && this.hasSubFocusEditor(this.focusManager.current())) {
+      this.focusManager.setSubFocus("send");
+    }
+  }
+
+  /**
+   * Whether `target`'s pane → input → [Send] sub-focus editor (§13.4) takes
+   * keys: the current view can show it (editorInView) and, for the system
+   * coordinator, its session has polled. handleInput routes keys to an editor
+   * only while this holds, and movePanelFocus enters a panel backward at
+   * [Send] only then.
+   */
+  private hasSubFocusEditor(target: FocusTarget): boolean {
+    return this.editorInView(target) && (target !== "coordinator" || this.coordinatorPane.hasPolled);
+  }
+
+  /**
+   * Whether the current view can show `target`'s input field and it accepts
+   * text. (The coordinators draw their field only past pane sub-focus; the
+   * view still counts as showing it.) Mirrors render(): a local agent's field
+   * is hidden in TREE, in the full-width modes and under a team channel; a
+   * peer agent's in TREE and its full-width modes; the system coordinator's
+   * outside its TMUX view; the repo coordinator's outside REPO. In such a view
+   * handleInput drops a leftover input/send sub-focus to pane, so returning
+   * finds no hidden draft armed. A not-yet-polled coordinator session is not
+   * a view change: `/restart` resets it while the field stays on screen, and
+   * the user stays in the input.
+   */
+  private editorInView(target: FocusTarget): boolean {
+    switch (target) {
+      case "active-agent":
+        if (this.teamChannelVisible || this.expandedAgentsTreeVisible) return false;
+        if (this.remoteSelection) return !!remoteMessageTarget(this.remoteSelection) && !this.remoteFullWidthVisible;
+        return !!this.agentTree.selectedAgent && !FULL_WIDTH_MODES.has(this.rightPane.mode);
+      case "coordinator":
+        return this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected
+          && this.coordinatorViewMode === "TMUX";
+      case "repo-coordinator":
+        return this.rightPane.mode === "REPO" && !!this.rightPane.repoCoordinatorAgent;
+      default:
+        return false;
+    }
   }
 
   /**
@@ -4537,6 +4604,14 @@ export class DashboardComponent implements Component {
     let mainLines: string[];
     // Reset agentless before branching; only the TMUX branch sets it true
     this.coordinatorPane.agentless = false;
+    // The repo coordinator's input field draws inside the right pane (REPO
+    // mode), so its state must be set before any branch below renders it.
+    const isRepoCoordFocused = this.focusManager.current() === "repo-coordinator";
+    const repoCoordSf = this.focusManager.subFocus;
+    this.repoCoordinatorInputField.active = isRepoCoordFocused && repoCoordSf !== "pane";
+    this.repoCoordinatorInputField.setFocusState(isRepoCoordFocused && repoCoordSf === "send" ? "send" : "text");
+    this.rightPane.repoCoordinatorInputField = this.repoCoordinatorInputField;
+    this.rightPane.repoCoordinatorFocused = isRepoCoordFocused;
     // §17.3 / §17.4: when a team anchor is the EFFECTIVE selection (Teams panel
     // focused + a team header selected), the main area renders the team CHAT on
     // the left and the team LOG on the right — using the existing split-pane
@@ -4595,9 +4670,7 @@ export class DashboardComponent implements Component {
 
       // Set coordinator input field state for main area rendering
       this.coordinatorInputField.active = showCoordInput;
-      if (isCoordFocused) {
-        this.coordinatorInputField.setFocusState(coordSf === "send" ? "send" : "text");
-      }
+      this.coordinatorInputField.setFocusState(isCoordFocused && coordSf === "send" ? "send" : "text");
 
       // Configure coordinatorPane for main area rendering
       this.coordinatorPane.agentless = true;
@@ -4633,7 +4706,7 @@ export class DashboardComponent implements Component {
       const acceptsText = remote.kind !== "remote-repo-header";
       const focused = this.focusManager.current() === "active-agent";
       this.inputField.active = acceptsText && focused && this.focusManager.subFocus !== "pane";
-      this.inputField.setFocusState(this.focusManager.subFocus === "send" ? "send" : "text");
+      this.inputField.setFocusState(focused && this.focusManager.subFocus === "send" ? "send" : "text");
       // The geometry syncRemotePane sizes the reads from.
       const captureSize = this.remoteCaptureSize(remote, width);
       if (remoteCoordinator) {
@@ -4675,13 +4748,12 @@ export class DashboardComponent implements Component {
       // Compute leftW early — needed for input field height calculation
       const leftW = getLiveLeftPaneWidth(renderLayout);
 
-      // Set active state on input field based on focus and sub-focus
+      // Set active state on input field based on focus and sub-focus. [Send]
+      // stays highlighted only while this panel holds focus on it.
       const isAgentFocused = this.focusManager.current() === "active-agent";
       const agentSf = this.focusManager.subFocus;
       this.inputField.active = isAgentFocused && agentSf !== "pane";
-      if (isAgentFocused) {
-        this.inputField.setFocusState(agentSf === "send" ? "send" : "text");
-      }
+      this.inputField.setFocusState(isAgentFocused && agentSf === "send" ? "send" : "text");
 
       // Pre-compute status lines from tmux output before rendering
       this.tmuxPane.trimInputSeparator = showInputField;
@@ -4786,20 +4858,9 @@ export class DashboardComponent implements Component {
       const isCoordFocused = this.focusManager.current() === "coordinator";
       const coordSf = this.focusManager.subFocus;
       this.coordinatorInputField.active = isCoordFocused && coordSf !== "pane";
-      if (isCoordFocused) {
-        this.coordinatorInputField.setFocusState(coordSf === "send" ? "send" : "text");
-      }
+      this.coordinatorInputField.setFocusState(isCoordFocused && coordSf === "send" ? "send" : "text");
     }
 
-    // Set repo coordinator input field state
-    const isRepoCoordFocused = this.focusManager.current() === "repo-coordinator";
-    const repoCoordSf = this.focusManager.subFocus;
-    this.repoCoordinatorInputField.active = isRepoCoordFocused && repoCoordSf !== "pane";
-    if (isRepoCoordFocused) {
-      this.repoCoordinatorInputField.setFocusState(repoCoordSf === "send" ? "send" : "text");
-    }
-    this.rightPane.repoCoordinatorInputField = this.repoCoordinatorInputField;
-    this.rightPane.repoCoordinatorFocused = isRepoCoordFocused;
     const sidebarLines = this.sidebar.render(sidebarW);
     lines.push(...mergeSidebarAndMain(sidebarLines, mainLines, availableHeight + 1, mainWidth, sidebarW));
 

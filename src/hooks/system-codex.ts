@@ -5,7 +5,7 @@ import { userHome } from "../home";
 import { isValidSessionId } from "../validation";
 import { writeSystemTurnState } from "../system-coordinator-state";
 import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
-import { checkIbCommandAccess, checkPathAccess, checkSystemFileOperand, checkSystemTelegramFilePath, literalIbWords, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
+import { checkIbCommandAccess, checkPathAccess, checkSystemFileOperand, checkSystemTelegramFilePath, deniesLiteralIbCommand, isReadOnlyPeerShellCommand, literalIbWords, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
 import type { CodexDispatcherEvent } from "./codex-dispatcher";
 import { buildSystemHookPolicy } from "./paths-table";
 import { buildSystemSessionStartContext } from "./session-start";
@@ -31,8 +31,8 @@ async function systemContext(source: unknown, home: string): Promise<string> {
   return await buildSystemSessionStartContext(source, home) + "\n\n" + CHECK_IN;
 }
 
-async function loadSystemPolicy(home: string): Promise<PathCheckContext> {
-  const { permissions } = await buildSystemCoordinatorSettings();
+async function loadSystemPolicy(home: string, strictPermissions = false): Promise<PathCheckContext> {
+  const { permissions } = await buildSystemCoordinatorSettings({ initialize: false, strictPermissions });
   const { access, toolsIgnoringPaths } = await buildSystemHookPolicy(userHome());
   return {
     agentId: SYSTEM_AGENT_ID,
@@ -54,7 +54,7 @@ const SYSTEM_SHELL_TOOLS = new Set(["Bash", "exec_command", "shell_command"]);
 // protect the operator's registry, access settings, local usage data and
 // dashboard, plus commands that can act as another agent.
 const SYSTEM_CODEX_OPERATOR_COMMANDS = new Set([
-  "add", "clone", "remove", "peer", "tgallow", "tgdeny",
+  "add", "clone", "remove", "tgallow", "tgdeny",
   "init-types", "init-agent-types", "usage", "watch", "ask", "acknowledge",
 ]);
 const SYSTEM_CODEX_INTERNAL_COMMANDS = new Set([
@@ -69,24 +69,11 @@ function systemCodexProtectedOperationDenial(verb: string): string | null {
   return null;
 }
 
-/** Apply literal Bash denies to both shell words and the CLI's expanded argv. */
-function deniesSystemCodexIb(words: readonly (string | undefined)[], denyList: readonly string[]): boolean {
-  return denyList.some(pattern => {
-    if (pattern === "Bash") return true;
-    const prefix = /^Bash\(([^:]+):\*\)$/.exec(pattern);
-    const command = prefix?.[1] ?? /^Bash\((.+)\)$/.exec(pattern)?.[1];
-    if (!command) return false;
-    const denied = literalIbWords(command);
-    if (denied[0] !== "ib" || (!prefix && denied.length !== words.length)) return false;
-    return denied.every((word, index) => word !== undefined && word === words[index]);
-  });
-}
-
 export async function assertSystemCodexCommand(verb: string, args: readonly string[]): Promise<void> {
   const protectedOperation = systemCodexProtectedOperationDenial(verb);
   if (protectedOperation) throw new Error(protectedOperation);
-  const { permissions } = await buildSystemCoordinatorSettings();
-  if (deniesSystemCodexIb(["ib", ...args], permissions.deny)) {
+  const { permissions } = await buildSystemCoordinatorSettings({ initialize: false });
+  if (deniesLiteralIbCommand(["ib", ...args], permissions.deny)) {
     throw new Error("Tool denied by system coordinator permissions");
   }
 }
@@ -125,7 +112,7 @@ async function checkSystemCodexTool(
       ?? checkSystemTelegramFilePath(command, ctx);
     if (ibDecision) return ibDecision;
     const words = literalIbWords(command);
-    if (deniesSystemCodexIb(words, ctx.denyList ?? [])) return deny("Tool denied by system coordinator permissions");
+    if (deniesLiteralIbCommand(words, ctx.denyList ?? [])) return deny("Tool denied by system coordinator permissions");
     if (command.trim() !== "ib") {
       const verb = words[1];
       if (verb === undefined) return deny("ib requires a literal command");
@@ -240,7 +227,9 @@ async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, o
     if (typeof data.tool_name !== "string" || !toolInput) {
       return deny("Invalid system Codex tool input");
     }
-    const decision = await checkSystemCodexTool(data.tool_name, toolInput, await loadSystemPolicy(home));
+    const strictPermissions = SYSTEM_SHELL_TOOLS.has(data.tool_name) &&
+      typeof toolInput.command === "string" && isReadOnlyPeerShellCommand(toolInput.command);
+    const decision = await checkSystemCodexTool(data.tool_name, toolInput, await loadSystemPolicy(home, strictPermissions));
     if (decision.decision === "deny") return deny(decision.reason);
     return buildCodexAllowOutput(toolInput);
   } catch (error) {

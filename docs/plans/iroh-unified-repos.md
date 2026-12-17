@@ -301,7 +301,7 @@ Open question 2 is built as recommended: any paired peer may start agents here, 
 - a real-endpoint loopback test starts an agent through a stubbed `newAgent`;
 - the form is tested with zero, one and two connected peers;
 - the full suite and `bunx tsc` pass;
-- agents still cannot reach the op. No CLI path exists, `ib peer` stays human-only, and the hook gates are unchanged.
+- agents still cannot reach the op. No CLI path exists. See SPEC.md §12.1.3 for `ib peer` access.
 
 ### Phase 8 checklist (Adam, two laptops)
 

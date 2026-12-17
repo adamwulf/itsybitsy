@@ -256,11 +256,11 @@ export function protectedConfigWriteDenyReason(path: string): string {
  * Deny reason for a WRITE under @system's `~/.itsybitsy/peer/` (the iroh secret
  * key and the trusted-peer list). Unlike the configuration paths, agents may
  * not read all of it (`_all.md` denies secret.key) and no agent can change it
- * through `ib` (`ib peer` is human-only), so it tells the agent to ask the user.
+ * through `ib`, so it tells the agent to ask the user.
  * Names the path for the Denials tab. Exported so tests can assert against it.
  */
 export function peerDirWriteDenyReason(path: string): string {
-  return `Access denied: ${path} is managed by the human-only 'ib peer' command and ib watch; agents cannot modify it. Ask the user`;
+  return `Access denied: ${path} is managed by the user's peering commands and ib watch; agents cannot modify it. Ask the user`;
 }
 
 /**
@@ -472,6 +472,11 @@ export function checkPathAccess(
     if (toolMatchesPattern(toolName, toolInput, pattern)) {
       return { decision: "deny", reason: "Tool in deny list" };
     }
+  }
+  if (ctx.agentId === SYSTEM_AGENT_ID && toolName === "Bash" &&
+      typeof toolInput.command === "string" && isReadOnlyPeerShellCommand(toolInput.command) &&
+      deniesLiteralIbCommand(["ib", "peer", "list"], ctx.denyList ?? [])) {
+    return { decision: "deny", reason: "Tool in deny list" };
   }
 
   if (typeof cwd !== "string") {
@@ -1417,6 +1422,19 @@ export function literalIbWords(command: string): (string | undefined)[] {
   return tokenizeIbOperands(command.replace(/\\\r?\n/g, ""))?.map(literalWord) ?? [];
 }
 
+/** Match an ib deny against shell words or the CLI's expanded argv. */
+export function deniesLiteralIbCommand(words: readonly (string | undefined)[], denyList: readonly string[]): boolean {
+  return denyList.some(pattern => {
+    if (pattern === "Bash") return true;
+    const prefix = /^Bash\(([^:]+):\*\)$/.exec(pattern);
+    const command = prefix?.[1] ?? /^Bash\((.+)\)$/.exec(pattern)?.[1];
+    if (!command) return false;
+    const denied = literalIbWords(command);
+    if (denied[0] !== "ib" || (!prefix && denied.length !== words.length)) return false;
+    return denied.every((word, index) => word !== undefined && word === words[index]);
+  });
+}
+
 /** Accept only literal shell words in positions used to authorize an action. */
 function literalWord(raw: string): string | undefined {
   if (!/^(?:[\w@./:=+%-]|\\[^\r\n]|'[^']*'|"(?:[^"\\$`]|\\["\\$`])*")+$/.test(raw)) return undefined;
@@ -1534,12 +1552,17 @@ const IB_BOUNCE_COMMANDS = new Set(["bounce"]);
  */
 const IB_EXPORT_LOGS_COMMANDS = new Set(["export-logs"]);
 
-/**
- * `ib peer` reads and changes this install's peering identity and its trusted
- * peers (docs/plans/iroh-peering.md). Every subcommand is human-only: no agent,
- * not even @system, may run it.
- */
 const IB_PEER_COMMANDS = new Set(["peer"]);
+
+/** Only the pairing list reads the peer store without managing identity or trust. */
+export function isReadOnlyPeerCommand(args: readonly (string | undefined)[]): boolean {
+  return args.length === 1 && args[0] === "list";
+}
+
+export function isReadOnlyPeerShellCommand(command: string): boolean {
+  const [executable, verb, ...args] = literalIbWords(command);
+  return basename(executable ?? "") === "ib" && verb === "peer" && isReadOnlyPeerCommand(args);
+}
 /**
  * `ib move --check` checks whether an agent can move between this machine
  * and a paired one (SPEC §20.4 "Moving agents"); moving itself is still to
@@ -1774,15 +1797,16 @@ export async function checkIbCommandAccess(
     return { decision: "deny", reason: "Access denied: ib lifecycle dispatch is an internal operation" };
   }
 
-  // `ib peer` is user-only, like nuke, so this sits ahead of the @system
-  // early-return. Same shell-word scan as the Telegram gate below: a quoted
-  // message or heredoc body that only mentions `ib peer` is not denied. The
-  // scan's limits, and the metacharacter gates it relies on, are listed on
-  // containsIbSubcommandInvocation.
-  if (containsIbSubcommandInvocation(normalizedCommand, IB_PEER_COMMANDS)) {
+  // Require the complete literal command for the coordinator's exception.
+  // The invocation scan also catches peer commands in larger shell segments.
+  const system = callingAgentId === SYSTEM_AGENT_ID;
+  if (containsIbSubcommandInvocation(normalizedCommand, IB_PEER_COMMANDS) &&
+      !(system && isReadOnlyPeerShellCommand(normalizedCommand))) {
     return {
       decision: "deny",
-      reason: "Access denied: 'ib peer' is a user-only command — it manages this install's peering identity and trusted peers. Ask the user to run it",
+      reason: system
+        ? "Access denied: only the user can run this form of 'ib peer'. The system coordinator may run exactly 'ib peer list'"
+        : "Access denied: 'ib peer' is a user-only command for this agent. Ask the system coordinator to list peers or the user to manage peering",
     };
   }
   if (containsIbSubcommandInvocation(normalizedCommand, IB_MOVE_COMMANDS)) {
@@ -1795,7 +1819,6 @@ export async function checkIbCommandAccess(
   // @system has system-wide relationship authority, but cannot invoke the
   // internal lifecycle entry points above through its Bash tool. Legitimate
   // launch helpers call those commands directly and never enter PreToolUse.
-  const system = callingAgentId === SYSTEM_AGENT_ID;
   if (system && containsIbSubcommandInvocation(normalizedCommand, IB_CONFIG_COMMANDS)) {
     return { decision: "deny", reason: "Access denied: ib config is for the user. Ask the user to inspect or change configuration" };
   }

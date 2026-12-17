@@ -61,18 +61,21 @@ describe("ib peer (CLI)", () => {
     const result = await cli.run(["peer", "list"]);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe("No paired peers.\n");
+    expect(await Bun.file(peerSecretKeyFile()).exists()).toBe(false);
   });
 
-  test("ib peer list prints each peer's name, full id and pairedAt", async () => {
+  test("ib peer list prints each peer's name, machine name, full id and pairedAt", async () => {
     await seedPeers();
+    await addPeer({ id: ID_A, name: "Laptop B", pairedAt: "2026-11-15T01:00:00.000Z" });
     const result = await cli.run(["peer", "list"]);
     expect(result.exitCode).toBe(0);
     const lines = result.stdout.trimEnd().split("\n");
     expect(lines.length).toBe(4);
-    expect(lines[0]).toMatch(/^NAME\s+ID\s+PAIRED AT$/);
-    expect(lines[1]).toBe(`alpha  ${ID_A}  2026-11-15T01:00:00.000Z`);
-    expect(lines[2]).toBe(`twin   ${ID_B}  2026-11-15T02:00:00.000Z`);
-    expect(lines[3]).toBe(`twin   ${ID_C}  2026-11-15T03:00:00.000Z`);
+    expect(lines[0]).toMatch(/^NAME\s+MACHINE\s+ID\s+PAIRED AT$/);
+    expect(lines).toContain(`Laptop B  laptop-b  ${ID_A}  2026-11-15T01:00:00.000Z`);
+    expect(lines).toContain(`twin      twin      ${ID_B}  2026-11-15T02:00:00.000Z`);
+    expect(lines).toContain(`twin      twin      ${ID_C}  2026-11-15T03:00:00.000Z`);
+    expect(await Bun.file(peerSecretKeyFile()).exists()).toBe(false);
   });
 
   test("ib peer list reports a malformed peers.json instead of listing nothing", async () => {
@@ -81,6 +84,60 @@ describe("ib peer (CLI)", () => {
     const result = await cli.run(["peer", "list"]);
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("peers.json: not valid JSON");
+  });
+
+  test("a stored reserved name has no command address in the peer list", async () => {
+    await Bun.write(peersFile(), JSON.stringify([{ id: ID_A, name: "@Studio", pairedAt: "2026-11-15T01:00:00.000Z" }]));
+    const result = await cli.run(["peer", "list"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain(`@Studio  —        ${ID_A}`);
+  });
+
+  test("the peer CLI checks agent callers independently of the shell hook", async () => {
+    const cwd = join(cli.home, ".itsybitsy");
+    const ancestry = { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], systemPanePid: 200, identityCurrent: true };
+    const repo = await cli.addRepo("agent-peer-access");
+    const { sessionCwd } = await cli.addAgent(repo, "peer-worker");
+    for (const [args, options] of [
+      [["list"], { cwd: sessionCwd, ancestry: { ...ancestry, systemPanePid: undefined, terminal: "agent" as const } }],
+      [["id"], { cwd, ancestry }],
+      [["list", "--unknown"], { cwd, ancestry }],
+    ] as const) {
+      const result = await cli.run(["peer", ...args], options);
+      expect(result.exitCode, args.join(" ")).toBe(1);
+      expect(result.stderr).toContain("Only the user can run");
+    }
+    expect(await Bun.file(peerSecretKeyFile()).exists()).toBe(false);
+  });
+
+  test("headless operators and detached tmux panes can reach the peer CLI", async () => {
+    const repo = await cli.addRepo("operator-peer-access");
+    const { sessionCwd } = await cli.addAgent(repo, "operator-peer-worker");
+    const result = await cli.run(["peer", "list"], { cwd: sessionCwd });
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout).toBe("No paired peers.\n");
+    const attach = await cli.run(["peer", "attach", `${ID_A}/remote/worker`], {
+      ancestry: { pid: 300, parents: [[300, 1]], identityCurrent: true, terminal: "tmux" },
+    });
+    expect(attach.exitCode).toBe(1);
+    expect(attach.stderr.trim()).toBe("Error: ib peer attach needs an interactive terminal");
+  });
+
+  test("listing peers does not create a watch log during caller verification", async () => {
+    await cli.writeRegistry({ version: 1, repos: [{ name: "empty-repo", path: cli.cwd }] });
+    const log = Bun.file(join(cli.home, ".itsybitsy", "watch.log"));
+    const result = await cli.run(["peer", "list"], { env: { IB_WATCH_LOG_PATH: log.name! } });
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout).toBe("No paired peers.\n");
+    expect(await log.exists()).toBe(false);
+  });
+
+  test("the peer CLI refuses identity creation when caller ancestry cannot be checked", async () => {
+    const ancestry = { pid: 300, parents: [[300, 1]] as [number, number][], identityCurrent: true, denyProcessProbe: true };
+    const result = await cli.run(["peer", "id"], { ancestry });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("Cannot verify operator ancestry for ib peer");
+    expect(await Bun.file(peerSecretKeyFile()).exists()).toBe(false);
   });
 
   test("ib peer remove <name> removes that peer", async () => {

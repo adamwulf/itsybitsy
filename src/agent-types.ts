@@ -549,19 +549,28 @@ export async function agentTypeExists(name: string): Promise<boolean> {
  * when the absence should not be an error.
  */
 async function readRawTypeFile(
-  name: string, home = userHome(),
+  name: string, home = userHome(), parse = parseAgentTypeFile,
 ): Promise<{ frontmatter: Record<string, unknown>; body: string }> {
   const typeFile = join(home, ".itsybitsy", "agent-types", `${name}.md`);
-
-  const file = Bun.file(typeFile);
-  if (!(await file.exists())) {
-    throw new Error(
-      `Unknown agent type '${name}'. Run 'ib init-types' to restore default type files, or create ${typeFile}`,
-    );
+  const content = await Bun.file(typeFile).text();
+  try {
+    return parse(content);
+  } catch (error) {
+    throw new Error(`${typeFile}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
+}
 
-  const content = await file.text();
-  return parseAgentTypeFile(content);
+/** Validate permission values before the ordinary parser can normalize them. */
+function parseStrictAgentTypeFile(content: string): ReturnType<typeof parseAgentTypeFile> {
+  const lines = content.replace(/^\uFEFF/, "").split(/\r?\n/);
+  if (lines[0]?.trimEnd() !== "---") return { frontmatter: {}, body: content };
+  const end = lines.findIndex((line, i) => i > 0 && line.trimEnd() === "---");
+  if (end === -1) throw new Error("Unterminated agent type frontmatter");
+  const frontmatter: unknown = Bun.YAML.parse(lines.slice(1, end).join("\n")) ?? {};
+  if (typeof frontmatter !== "object" || Array.isArray(frontmatter)) {
+    throw new Error("Agent type frontmatter must be an object");
+  }
+  return { frontmatter: frontmatter as Record<string, unknown>, body: lines.slice(end + 1).join("\n") };
 }
 
 /**
@@ -583,7 +592,7 @@ function inheritsParentName(value: unknown): string | null {
  */
 async function resolveChain(
   name: string,
-  visited: string[] = [], home = userHome(),
+  visited: string[] = [], home = userHome(), parse = parseAgentTypeFile,
 ): Promise<Array<{ name: string; frontmatter: Record<string, unknown>; body: string }>> {
   // Cycle check — includes self-inheritance (name === visited[-1])
   if (visited.includes(name)) {
@@ -593,15 +602,17 @@ async function resolveChain(
 
   let raw: { frontmatter: Record<string, unknown>; body: string };
   try {
-    raw = await readRawTypeFile(name, home);
+    raw = await readRawTypeFile(name, home, parse);
   } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    const expectedPath = join(home, ".itsybitsy", "agent-types", `${name}.md`);
     if (visited.length === 0) {
-      // Leaf type doesn't exist — re-throw the clean "unknown agent type" message
-      throw err;
+      throw new Error(
+        `Unknown agent type '${name}'. Run 'ib init-types' to restore default type files, or create ${expectedPath}`,
+      );
     }
     // Missing parent — produce a child-aware error
     const child = visited[visited.length - 1]!;
-    const expectedPath = join(home, ".itsybitsy", "agent-types", `${name}.md`);
     throw new Error(
       `Type '${child}' inherits from unknown type '${name}' (file not found: ${expectedPath})`,
     );
@@ -612,7 +623,7 @@ async function resolveChain(
     return [{ name, frontmatter: raw.frontmatter, body: raw.body }];
   }
 
-  const parentChain = await resolveChain(parent, [...visited, name], home);
+  const parentChain = await resolveChain(parent, [...visited, name], home, parse);
   return [...parentChain, { name, frontmatter: raw.frontmatter, body: raw.body }];
 }
 
@@ -911,8 +922,24 @@ function buildAgentTypeFromFrontmatter(
  * Throws if the file does not exist, if the chain contains a cycle, or if
  * any parent in the chain is missing.
  */
-export async function loadAgentType(name: string, home = userHome()): Promise<AgentType> {
-  const chain = await resolveChain(name, [], home);
+export async function loadAgentType(name: string, home = userHome(), { strictPermissions = false } = {}): Promise<AgentType> {
+  const chain = await resolveChain(name, [], home, strictPermissions ? parseStrictAgentTypeFile : parseAgentTypeFile);
+  if (strictPermissions) {
+    for (const layer of chain) {
+      const permissions = layer.frontmatter.permissions;
+      if (permissions === undefined || permissions === null) continue;
+      if (typeof permissions !== "object" || Array.isArray(permissions)) {
+        throw new Error(`Type '${layer.name}': permissions must be an object with allow and deny lists`);
+      }
+      for (const [key, entries] of Object.entries(permissions)) {
+        // YAML represents a bare key (including a list with only comments) as null.
+        if ((key === "allow" || key === "deny") && entries !== null &&
+            (!Array.isArray(entries) || entries.some(entry => typeof entry !== "string"))) {
+          throw new Error(`Type '${layer.name}': permissions.${key} must be a list of strings`);
+        }
+      }
+    }
+  }
   const leaf = chain[chain.length - 1]!;
   // `spawnable` is read from the leaf file only — see PLAN-INHERITS.md
   // §"Why `spawnable` is not inherited".

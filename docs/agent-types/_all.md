@@ -77,9 +77,8 @@ paths:
     - "~/.itsybitsy/sealed"
     # This install's iroh peering secret key (docs/plans/iroh-peering.md).
     # Whoever reads it can act as this install to every paired peer, so deny
-    # read and write; deny wins over the ~/.itsybitsy read floor above. Only
-    # `ib peer` (human-only) and `ib watch` use it. An installed _all.md gets
-    # this line by hand; there is no migration.
+    # read and write; deny wins over the ~/.itsybitsy read floor above. An
+    # installed _all.md gets this line by hand; there is no migration.
     - "~/.itsybitsy/peer/secret.key"
     # The endpoint owner's `ib peer attach` socket (SPEC §20.4 "Remote
     # terminal"): a connect types into a paired peer's agent sessions. The

@@ -822,14 +822,16 @@ const COMMAND_HELP: Record<string, string> = {
     "  remove <name|id>   Remove a paired peer\n" +
     "  attach <peer>/[<repo>/]<agent>\n" +
     "                     Open a paired peer's agent tmux session in this terminal\n" +
-    "  Pairing happens in ib watch. Agents cannot run ib peer.",
+    "  Pairing happens in ib watch. The system coordinator can run ib peer list.",
   "peer id":
     "Usage: ib peer id\n" +
     "  Print this install's peer id (64 hex characters) on one line. Creates the\n" +
     "  key in ~/.itsybitsy/peer/secret.key if it is missing.",
   "peer list":
     "Usage: ib peer list\n" +
-    "  List paired peers: name, full id, and when the pairing completed.",
+    "  List paired peers with their display name, machine name, public id and\n" +
+    "  pairing time. Use a name from MACHINE in ib send <machine>/@system.\n" +
+    "  Run ib list to see agents on connected peers.",
   "peer remove":
     "Usage: ib peer remove <name|id>\n" +
     "  Remove a paired peer by its exact full id or exact name. A name that\n" +
@@ -1158,6 +1160,11 @@ export async function main() {
         await systemCodexPolicy.assertSystemCodexCommand(command, args);
       }
     }
+  }
+
+  if (command === "peer") {
+    const { assertPeerCommandAccess } = await import("./peers/peer-command");
+    await assertPeerCommandAccess(args.slice(1));
   }
 
   // Per-command help dispatch: `ib <command> --help` (or -h). Handled BEFORE
@@ -1871,8 +1878,9 @@ export async function main() {
       collectSendCleanupDiagnostics();
       // Parse known flags (--attach, --from, -f/--file) at any position. Unknown short
       // flags (e.g. `-x`) and unknown long flags (e.g. `--bogus`) are rejected
-      // BEFORE the target is seen so typos surface immediately. AFTER the
-      // target, raw tokens — including ones that start with `-` — are joined
+      // BEFORE the target is seen so typos surface immediately. A machine
+      // name in a qualified target can start with `-`. AFTER the target,
+      // raw tokens — including ones that start with `-` — are joined
       // as the message body, so users can send messages like "-n hello".
       const sendArgs = args.slice(1);
       // Check the raw tokens before --from or -f can consume an incomplete
@@ -1912,8 +1920,7 @@ export async function main() {
           continue;
         }
         if (!seenTarget) {
-          // Before the target: anything starting with `-` is an unknown flag.
-          if (tok.startsWith("-")) {
+          if (tok.startsWith("-") && !/^[-a-z0-9_]+\/[^/]/i.test(tok)) {
             console.error(`Error: unknown flag '${tok}'`);
             process.exit(1);
           }

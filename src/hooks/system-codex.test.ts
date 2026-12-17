@@ -162,6 +162,9 @@ describe("system Codex hooks", () => {
       "ib send @another-repo/agent-worker 'ib nuke and ib config are user commands'",
       "ib merge @another-repo/agent-worker",
       "ib pull another-repo",
+      "ib peer list",
+      "ib 'peer' 'list'",
+      "ib list",
       "ib tgsend 'check completed'",
       "ib tgreact 120 👍",
       "ib tgsendfile report.txt --document",
@@ -181,12 +184,18 @@ describe("system Codex hooks", () => {
       "ib tgsendfile \"$SECRET_FILE\"",
       "ib tgsendfile config.json",
       "ib peer id",
+      "ib peer remove laptop-b",
+      "ib peer attach laptop-b/worker",
+      "ib peer unknown",
+      "ib peer list --unknown",
+      "ib peer list $EXTRA",
       "ib hooks codex-session-start @system",
       "ib nuke",
       "ib 'nuke'",
       "ib 'config' get channels.telegram.bot_token",
       "ib config set user.name Example",
       "ib tgallow 1234",
+      "ib tgdeny 1234",
       "ib watch",
       "ib sandbox-proxy-stop",
     ]) {
@@ -209,6 +218,25 @@ describe("system Codex hooks", () => {
     expect((await run("pre-tool-use", { ...bash("ib list"), cwd: user })).permissionDecision).toBe("deny");
     expect((await run("pre-tool-use", bash("ib list", { sandbox_permissions: "require_escalated" }))).permissionDecision).toBe("deny");
     expect((await run("pre-tool-use", bash("ib list", { shell: "/usr/bin/fake" }))).permissionDecision).toBe("deny");
+  });
+
+  test("peer discovery applies a CRLF deny and refuses unterminated permission frontmatter", async () => {
+    await run("session-start");
+    await run("user-prompt-submit", startup());
+    const typeFile = join(home, "agent-types", "system-coordinator.md");
+    const deny = '---\nname: system-coordinator\npermissions:\n  deny: ["Bash(ib peer list)"]\n';
+    for (const [content, reason] of [
+      [deny, "Unterminated agent type frontmatter"],
+      [`${deny}---\n`.replaceAll("\n", "\r\n"), "Tool denied by system coordinator permissions"],
+    ] as const) {
+      await Bun.write(typeFile, content);
+      expect(await run("pre-tool-use", bash("ib peer list"))).toMatchObject({
+        permissionDecision: "deny", permissionDecisionReason: expect.stringContaining(reason),
+      });
+      expect((await run("pre-tool-use", bash("ib list"))).permissionDecision).toBe("allow");
+    }
+    await Bun.write(typeFile, '---\r\nname: system-coordinator\r\npermissions:\r\n  deny:\r\n    # Rules disabled by the operator.\r\n---\r\n');
+    expect((await run("pre-tool-use", bash("ib peer list"))).permissionDecision).toBe("allow");
   });
 
   test("keeps old slash commands invalid until a verified Codex prompt observes the conversation", async () => {

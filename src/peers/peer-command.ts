@@ -9,14 +9,14 @@
  * addon loader throw to prove it. Pairing happens only in `ib watch`; there
  * is no `ib peer add`.
  *
- * Every `ib peer` subcommand is human-only: the PreToolUse hook
- * (checkIbCommandAccess in src/hooks/agent-path.ts) denies `ib peer` to every
- * agent session.
+ * The agent hook allows the system coordinator to run exactly `ib peer list`.
+ * The other forms are reserved for the user.
  */
 
 import { ATTACH_USAGE, runAttach } from "./attach-command";
+import { deniesLiteralIbCommand, isReadOnlyPeerCommand } from "../hooks/agent-path";
 import { loadOrCreatePeerId } from "./identity";
-import { readPeers, removePeer, type Peer } from "./store";
+import { cleanPeerName, readPeers, removePeer, type Peer } from "./store";
 
 export const PEER_USAGE =
   "Usage: ib peer <id|list|remove|attach> ...\n" +
@@ -24,6 +24,26 @@ export const PEER_USAGE =
   "  ib peer list\n" +
   "  ib peer remove <name|id>\n" +
   `  ${ATTACH_USAGE.replace("Usage: ", "")}`;
+
+/** Backstop shell hooks when a helper invokes ib with expanded arguments. */
+export async function assertPeerCommandAccess(args: readonly string[]): Promise<void> {
+  const { localCliCaller } = await import("./send-caller");
+  if (!await localCliCaller.isSystem()) {
+    const denial = await localCliCaller.peerOperatorDenial();
+    if (denial !== null) {
+      throw new Error(`Only the user can run ib peer from this caller. ${denial}`);
+    }
+    return;
+  }
+  if (!isReadOnlyPeerCommand(args)) {
+    throw new Error("Only the user can run this form of ib peer. The system coordinator may run exactly ib peer list.");
+  }
+  const { buildSystemCoordinatorSettings } = await import("../coordinator");
+  const { permissions } = await buildSystemCoordinatorSettings({ initialize: false, strictPermissions: true });
+  if (deniesLiteralIbCommand(["ib", "peer", ...args], permissions.deny)) {
+    throw new Error("Tool denied by system coordinator permissions");
+  }
+}
 
 function pad(text: string, width: number): string {
   return text + " ".repeat(Math.max(0, width - Bun.stringWidth(text)));
@@ -34,11 +54,13 @@ function printPeers(peers: Peer[]): void {
     console.log("No paired peers.");
     return;
   }
-  const nameWidth = Math.max(Bun.stringWidth("NAME"), ...peers.map((p) => Bun.stringWidth(p.name)));
+  const rows = peers.map(peer => ({ ...peer, machine: peer.name.startsWith("@") ? "—" : cleanPeerName(peer) }));
+  const nameWidth = Math.max("NAME".length, ...rows.map(peer => Bun.stringWidth(peer.name)));
+  const machineWidth = Math.max("MACHINE".length, ...rows.map(peer => peer.machine.length));
   const idWidth = 64;
-  console.log(`${pad("NAME", nameWidth)}  ${pad("ID", idWidth)}  PAIRED AT`);
-  for (const peer of peers) {
-    console.log(`${pad(peer.name, nameWidth)}  ${pad(peer.id, idWidth)}  ${peer.pairedAt}`);
+  console.log(`${pad("NAME", nameWidth)}  ${pad("MACHINE", machineWidth)}  ${pad("ID", idWidth)}  PAIRED AT`);
+  for (const peer of rows) {
+    console.log(`${pad(peer.name, nameWidth)}  ${pad(peer.machine, machineWidth)}  ${pad(peer.id, idWidth)}  ${peer.pairedAt}`);
   }
 }
 

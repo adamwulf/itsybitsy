@@ -768,11 +768,42 @@ describe("CLI arg parsing", () => {
     const telegramAccess = await runCli(["tgallow", "12345"], { cwd, ancestry });
     expect(telegramAccess.exitCode).toBe(1);
     expect(telegramAccess.stderr).toContain("Only the user can run ib tgallow");
+    const peerList = await runCli(["peer", "list"], { cwd, ancestry });
+    expect(peerList.exitCode).toBe(0);
+    expect(peerList.stdout).toBe("No paired peers.\n");
+    expect(await Bun.file(join(cli.home, ".claude", "commands", "respawn.md")).exists()).toBe(false);
+    for (const args of [["id"], ["remove", "laptop-b"], ["attach", "laptop-b/worker"], ["future"], ["list", "--unknown"]]) {
+      const result = await runCli(["peer", ...args], { cwd, ancestry });
+      expect(result.exitCode, args.join(" ")).toBe(1);
+      expect(result.stderr).toContain("Only the user can run");
+    }
     const hookAdministration = await runCli(["hooks", "uninstall"], { cwd, ancestry });
     expect(hookAdministration.exitCode).toBe(1);
     expect(hookAdministration.stderr).toContain("ib hooks is an internal operation");
-    await Bun.write(join(cwd, "agent-types", "system-coordinator.md"),
-      '---\nname: system-coordinator\nspawnable: false\npermissions:\n  deny: ["Bash(ib export-logs --out=./blocked-logs:*)"]\n---\n');
+    const typeFile = join(cwd, "agent-types", "system-coordinator.md");
+    for (const invalidLayer of [
+      'inherits: missing-type\npermissions:\n  deny: ["Bash(ib peer list)"]',
+      'permissions:\n  deny: "Bash(ib peer list)"',
+      'permissions:\n  deny:\n    "Bash(ib peer list)"',
+      'permissions:\n  deny: [false]',
+    ]) {
+      await Bun.write(typeFile, `---\nname: system-coordinator\n${invalidLayer}\n---\n`);
+      const invalidPolicy = await runCli(["peer", "list"], { cwd, ancestry });
+      expect(invalidPolicy.exitCode).toBe(1);
+      expect(invalidPolicy.stdout).toBe("");
+    }
+    const preflight = await runCli(["hooks", "codex-pre-tool-use", "@system", "--dry-run"], { cwd });
+    expect(preflight.exitCode, preflight.stderr).toBe(0);
+    await Bun.write(typeFile, "---\nname: system-coordinator\ninherits: invalid-parent\n---\n");
+    await Bun.write(join(cwd, "agent-types", "invalid-parent.md"), "---\nname: invalid-parent\n");
+    const invalidParent = await runCli(["peer", "list"], { cwd, ancestry });
+    expect(invalidParent.exitCode).toBe(1);
+    expect(invalidParent.stderr).toContain("invalid-parent.md: Unterminated agent type frontmatter");
+    await Bun.write(typeFile,
+      '---\nname: system-coordinator\nspawnable: false\npermissions:\n  deny: ["Bash(ib export-logs --out=./blocked-logs:*)", "Bash(ib peer list)"]\n---\n');
+    const blockedPeerList = await runCli(["peer", "list"], { cwd, ancestry });
+    expect(blockedPeerList.exitCode).toBe(1);
+    expect(blockedPeerList.stderr).toContain("Tool denied by system coordinator permissions");
     const exportLogs = await runCli(["export-logs", "--out=./blocked-logs"], { cwd, ancestry });
     expect(exportLogs.exitCode).toBe(1);
     expect(exportLogs.stderr).toContain("Tool denied by system coordinator permissions");

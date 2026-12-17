@@ -104,7 +104,25 @@ export interface MoveAgentFacts {
    * relayed by an ib watch from before them), which sends the base alone.
    */
   history?: string[];
+  /**
+   * Whether the volume of the agent's repo tells file names apart by case
+   * ({@link volumeCaseSensitive}). The receiving machine refuses the move when
+   * its own volume differs, or when this is absent (an ib that does not say).
+   */
+  caseSensitive?: boolean;
 }
+
+/**
+ * Whether the volume `repoPath` is on tells file names apart by case: its
+ * `.GIT` is looked up, which only a case-insensitive volume finds (as
+ * `.git`). Null when that could not be read.
+ */
+export async function volumeCaseSensitive(deps: Pick<MoveCheckDeps, "pathState">, repoPath: string): Promise<boolean | null> {
+  const state = await deps.pathState(join(repoPath, ".GIT"));
+  return state === "unreadable" ? null : state === "missing";
+}
+
+const caseKind = (sensitive: boolean) => sensitive ? "case-sensitive" : "case-insensitive";
 
 /** Why the move cannot happen (`problems`), and what would change if it did (`warnings`). */
 export interface MoveCheckFindings {
@@ -285,6 +303,11 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
       `first (git lfs push --all <remote> agent/${agent.id})`);
   }
   if (meta.manager) warnings.push(`${agent.id} would no longer be managed by ${meta.manager}`);
+  // Names that differ only in case, or a rename that changes only case, do
+  // not survive a move between volumes that differ in this: the receiving
+  // machine refuses one.
+  const caseSensitive = await volumeCaseSensitive(deps, agent.repoPath);
+  if (caseSensitive === null) problems.push(`Could not tell whether the volume of ${agent.repoRegistryName} here tells file names apart by case`);
   return {
     problems, warnings,
     agent: {
@@ -294,6 +317,7 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
       repo: agent.repoRegistryName,
       base,
       history,
+      ...caseSensitive !== null && { caseSensitive },
     },
   };
 }
@@ -334,6 +358,17 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
     return { problems, warnings, shared: null };
   }
   const repo = matching[0]!;
+  // Only between volumes alike in telling names apart by case: across them,
+  // files whose names differ only in case could be lost or merged.
+  const caseSensitive = await volumeCaseSensitive(deps, repo.path);
+  if (facts.caseSensitive === undefined) {
+    problems.push("The agent's machine did not say whether its volume tells file names apart by case: update ib there");
+  } else if (caseSensitive === null) {
+    problems.push(`Could not tell whether the volume of ${repo.name} here tells file names apart by case`);
+  } else if (caseSensitive !== facts.caseSensitive) {
+    problems.push(`${repo.name} is on a ${caseKind(caseSensitive)} volume here and a ${caseKind(facts.caseSensitive)} one on the agent's machine: ` +
+      "a move between them could lose files whose names differ only in case");
+  }
   // The type gives the agent its sandbox policy here (a move derives it again),
   // and an enabled sandbox needs Seatbelt on this machine.
   if (facts.agentType !== null && !isMovableTypeName(facts.agentType)) {
@@ -460,16 +495,18 @@ const isRepoName = (value: unknown): value is string => isStoredRepoName(value) 
 
 function parseFacts(raw: unknown): MoveAgentFacts | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const { id, nickname, agentType, repo, base, history } = raw as Record<string, unknown>;
+  const { id, nickname, agentType, repo, base, history, caseSensitive } = raw as Record<string, unknown>;
   if (!isAgentId(id) || !isRepoName(repo)) return null;
+  if (caseSensitive !== undefined && typeof caseSensitive !== "boolean") return null;
+  const volume = caseSensitive === undefined ? {} : { caseSensitive };
   if (nickname !== null && !isLineText(nickname, MAX_ID_CHARS)) return null;
   if (agentType !== null && (!isLineText(agentType, MAX_ID_CHARS) || agentType.includes("/"))) return null;
   if (base !== null && (typeof base !== "string" || !OBJECT_ID.test(base))) return null;
   // An ib from before bundles sends no history: the merge base alone, then, and the absence is kept.
-  if (history === undefined) return { id, nickname, agentType, repo, base };
+  if (history === undefined) return { id, nickname, agentType, repo, base, ...volume };
   if (!Array.isArray(history) || history.length > MAX_SAMPLED_COMMITS || (base === null && history.length) ||
       !history.every(commit => typeof commit === "string" && OBJECT_ID.test(commit))) return null;
-  return { id, nickname, agentType, repo, base, history: [...history] };
+  return { id, nickname, agentType, repo, base, history: [...history], ...volume };
 }
 
 /** A `move-check` request, from the trusted link or the peer outbox. Every field is checked before anything is read. */

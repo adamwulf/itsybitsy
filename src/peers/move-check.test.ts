@@ -10,7 +10,7 @@ import { makeAgent } from "../test-utils";
 import { PROMISOR_KEYS } from "./move-commits";
 import {
   acceptMoveCheck, checkMoveSource, checkMoveTarget, encodeMoveCheckReply, localMoveCheckDeps, MAX_MOVE_CHECK_LINE_CHARS,
-  MAX_MOVE_CHECK_LINES, parseMoveCheckReply, parseMoveCheckRequest, type MoveAgentFacts, type MoveCheckDeps, type PathState,
+  MAX_MOVE_CHECK_LINES, parseMoveCheckReply, parseMoveCheckRequest, volumeCaseSensitive, type MoveAgentFacts, type MoveCheckDeps, type PathState,
 } from "./move-check";
 
 const BASE = "0123456789abcdef0123456789abcdef01234567";
@@ -102,7 +102,7 @@ describe("checkMoveSource", () => {
     const { deps: d } = deps({ agents: [worker], commands: movable("worker-1") });
     expect(await checkMoveSource(worker, d)).toEqual({
       problems: [], warnings: [],
-      agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, history: [] },
+      agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, history: [], caseSensitive: true },
     });
   });
 
@@ -161,7 +161,17 @@ describe("checkMoveSource", () => {
       "Could not find the agent's merge base with main",
     ]);
     expect(found.warnings).toEqual(["worker-1 would no longer be managed by boss"]);
-    expect(found.agent).toEqual({ id: "worker-1", nickname: null, agentType: "worker", repo: "app", base: null, history: [] });
+    expect(found.agent).toEqual({ id: "worker-1", nickname: null, agentType: "worker", repo: "app", base: null, history: [], caseSensitive: true });
+  });
+
+  test("the source says whether its volume tells names apart by case", async () => {
+    const worker = agent("worker-1");
+    const insensitive = deps({ agents: [worker], commands: movable("worker-1"), paths: { [`${REPO.path}/.GIT`]: "present" } });
+    expect((await checkMoveSource(worker, insensitive.deps)).agent?.caseSensitive).toBe(false);
+    const unreadable = deps({ agents: [worker], commands: movable("worker-1"), paths: { [`${REPO.path}/.GIT`]: "unreadable" } });
+    const found = await checkMoveSource(worker, unreadable.deps);
+    expect(found.problems).toEqual(["Could not tell whether the volume of app here tells file names apart by case"]);
+    expect(found.agent && "caseSensitive" in found.agent).toBe(false);
   });
 
   test("a session file that is there but cannot be opened is a problem that names no path", async () => {
@@ -229,7 +239,7 @@ describe("checkMoveSource", () => {
 });
 
 describe("checkMoveTarget", () => {
-  const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE, history: [] };
+  const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE, history: [], caseSensitive: true };
   const revParse = (commit: string) => `git -C ${REPO.path} rev-parse --verify --quiet --end-of-options ${commit}`;
   const shallow = `git -C ${REPO.path} rev-parse --is-shallow-repository`;
   const partial = `git -C ${REPO.path} config --type=bool --get-regexp ${PROMISOR_KEYS}`;
@@ -238,6 +248,20 @@ describe("checkMoveTarget", () => {
   const branch = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads/agent`;
   const tmux = "tmux has-session -t =itsybitsy-rid-worker-1:";
   const ready = { [revParse(BASE)]: { stdout: `${BASE}\n`, exitCode: 0 }, [catFile]: { stdout: "commit\n", exitCode: 0 }, [branch]: { exitCode: 0 } };
+
+  test("volumes that differ in telling names apart by case refuse the move, as does an agent's machine that does not say", async () => {
+    const problem = (here: "missing" | "present", there: boolean | undefined) =>
+      checkMoveTarget({ ...facts, caseSensitive: there }, deps({ commands: ready, paths: { [`${REPO.path}/.GIT`]: here } }).deps)
+        .then(found => found.problems);
+    // `.GIT` found: a case-insensitive volume here.
+    expect(await problem("present", true)).toEqual(["app is on a case-insensitive volume here and a case-sensitive one on the agent's machine: " +
+      "a move between them could lose files whose names differ only in case"]);
+    expect(await problem("missing", false)).toEqual(["app is on a case-sensitive volume here and a case-insensitive one on the agent's machine: " +
+      "a move between them could lose files whose names differ only in case"]);
+    expect(await problem("present", false)).toEqual([]);
+    expect(await problem("missing", true)).toEqual([]);
+    expect(await problem("missing", undefined)).toEqual(["The agent's machine did not say whether its volume tells file names apart by case: update ib there"]);
+  });
 
   test("a free id in the same registered repo with the merge base present is ready, the repo matched ignoring case", async () => {
     const { deps: d, ran } = deps({ commands: ready });
@@ -403,7 +427,7 @@ describe("acceptMoveCheck", () => {
 
   test("a target request runs the receiving half", async () => {
     const { deps: d } = deps();
-    const reply = await acceptMoveCheck({ role: "target", agent: { id: "w", nickname: null, agentType: null, repo: "web", base: null, history: [] } }, d);
+    const reply = await acceptMoveCheck({ role: "target", agent: { id: "w", nickname: null, agentType: null, repo: "web", base: null, history: [], caseSensitive: true } }, d);
     expect(reply).toEqual({ problems: ["Repo web is not registered"], warnings: [], shared: null });
   });
 });
@@ -428,7 +452,7 @@ describe("this machine's dependencies", () => {
     try {
       const real = await localMoveCheckDeps();
       const d: MoveCheckDeps = { ...real, listRepos: async () => [{ path: repo, name: "app" } as RepoEntry], machineName: async () => "laptop-a" };
-      const found = await checkMoveTarget({ id: "worker-1", nickname: null, agentType: null, repo: "app", base: null, history: [] }, d);
+      const found = await checkMoveTarget({ id: "worker-1", nickname: null, agentType: null, repo: "app", base: null, history: [], caseSensitive: await volumeCaseSensitive(d, repo) ?? true }, d);
       expect(found.problems).toEqual([]);
       expect(await Bun.file(join(repo, ".itsybitsy", "repo-id")).exists()).toBe(false);
     } finally { await rm(dir, { recursive: true, force: true }); }
@@ -567,6 +591,11 @@ describe("wire", () => {
   const source = { role: "source", repo: "APP", id: "worker-1" } as const;
   const target = { role: "target", agent: facts } as const;
 
+  test("whether the agent's volume tells names apart by case travels with its facts, checked", () => {
+    expect(parseMoveCheckRequest({ role: "target", agent: { ...facts, caseSensitive: false } }))
+      .toEqual({ role: "target", agent: { ...facts, caseSensitive: false } });
+  });
+
   test("requests: each role carries only its own fields, each checked", () => {
     expect(parseMoveCheckRequest({ role: "source", repo: "app", id: "worker-1" })).toEqual({ role: "source", repo: "app", id: "worker-1" });
     expect(parseMoveCheckRequest({ role: "target", agent: facts })).toEqual({ role: "target", agent: facts });
@@ -583,6 +612,7 @@ describe("wire", () => {
       [{ role: "target", agent: { ...facts, history: ["HEAD"] } }, "Invalid agent description"],
       [{ role: "target", agent: { ...facts, history: Array(12).fill(BASE) } }, "Invalid agent description"],
       [{ role: "target", agent: { ...facts, base: null, history: [BASE] } }, "Invalid agent description"],
+      [{ role: "target", agent: { ...facts, caseSensitive: "no" } }, "Invalid agent description"],
       [{ role: "target", agent: { ...facts, history: {} } }, "Invalid agent description"],
       [{ role: "constructor" }, "Unknown move-check role"],
     ] as const) {

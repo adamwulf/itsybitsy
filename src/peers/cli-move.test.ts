@@ -140,7 +140,7 @@ describe("runMove", () => {
     expect(await runMove(["worker-1", "laptop-b"], deps)).toEqual({ ok: true, exitCode: 0, stdout: "Moved worker-1 from laptop-a to laptop-b", stderr: "" });
     expect(moves).toEqual([{ peer: LAPTOP_B.id, machine: "laptop-b", request: { direction: "push", repo: "app", id: "worker-1", shared: BASE } }]);
     // A paired machine's agent moves here: this machine pulls it.
-    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [] };
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [], caseSensitive: true };
     const pulled = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) } });
     expect((await runMove(["laptop-b/worker-9", "laptop-a"], pulled.deps)).stdout).toBe("Moved worker-9 from laptop-b to laptop-a");
     expect(pulled.moves).toEqual([{ peer: LAPTOP_B.id, machine: "laptop-b", request: { direction: "pull", repo: "app", id: "worker-9", shared: BASE } }]);
@@ -193,12 +193,12 @@ describe("runMove", () => {
     });
     expect(handoffs).toEqual([{
       peer: LAPTOP_B.id, machine: "laptop-b",
-      request: { role: "target", agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, history: [SAMPLED] } },
+      request: { role: "target", agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, history: [SAMPLED], caseSensitive: true } },
     }]);
   });
 
   test("a paired machine's agent moving here: that machine checks the agent, this one checks it can take it", async () => {
-    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [] };
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [], caseSensitive: true };
     const { deps, handoffs } = fixture({
       replies: { "laptop-b": ok({ problems: [], warnings: ["worker-9 would no longer be managed by boss"], agent: facts }) },
       localTarget: { free: false },
@@ -255,7 +255,7 @@ describe("runMove", () => {
 
   test("Ctrl-C while this machine checks its half reports a cancelled check", async () => {
     const controller = new AbortController();
-    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [] };
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [], caseSensitive: true };
     const inbound = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) }, onRun: () => controller.abort() });
     expect(await runMove(["laptop-b/worker-9", "laptop-a", "--check"], inbound.deps, controller.signal))
       .toEqual({ ok: false, exitCode: 130, stdout: "", stderr: "Move check cancelled" });
@@ -306,7 +306,7 @@ describe("runMove", () => {
   });
 
   test("this machine's half ends at its own deadline when a command hangs, as its problem", async () => {
-    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [] };
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [], caseSensitive: true };
     const { deps } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) } });
     const base = await deps.checkDeps();
     deps.checkDeps = async () => ({
@@ -321,7 +321,7 @@ describe("runMove", () => {
   });
 
   test("a reply about another agent, or with no facts and no problem, is malformed", async () => {
-    const facts = { id: "worker-2", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [] };
+    const facts = { id: "worker-2", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [], caseSensitive: true };
     for (const reply of [{ problems: [], warnings: [], agent: facts }, { problems: [], warnings: [], agent: null }]) {
       const { deps } = fixture({ replies: { "laptop-b": ok(reply) } });
       expect((await runMove(["laptop-b/worker-9", "laptop-a", "--check"], deps)).stderr).toBe(
@@ -370,7 +370,7 @@ describe("runMove", () => {
   });
 
   test("--commits pulls a paired machine's agent's commits from the shared commit this machine has", async () => {
-    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [] };
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [], caseSensitive: true };
     const { deps, carries } = fixture({
       replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) },
       carried: ok({ head: HEAD, ref: null }),
@@ -467,7 +467,7 @@ describe("runMove", () => {
   });
 
   test("a pull from an agent's machine that sent no history sample names the ib there, or this machine's ib watch", async () => {
-    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, caseSensitive: true };
     const { deps, carries } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) } });
     expect((await runMove(["laptop-b/worker-9", "laptop-a", "--commits"], deps)).stderr)
       .toBe("laptop-b runs an ib without move bundles, or this machine's ib watch predates them: update ib there, or restart ib watch here");

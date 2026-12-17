@@ -131,6 +131,8 @@ describe("the commits a move carries", () => {
       await commit(repo, "side");
       const side = await git(repo, "rev-parse", "HEAD");
       await git(repo, "checkout", "-q", "main");
+      // The clone has the side commit too: a shared commit it holds, off the agent's history.
+      await git(clone, "fetch", "-q", "origin", "side");
       const refs = async () => (await git(clone, "for-each-ref", "--format=%(refname) %(objectname)")).split("\n").sort();
       const config = () => git(clone, "config", "--local", "--list");
       const [refsBefore, configBefore] = [await refs(), await config()];
@@ -177,6 +179,44 @@ describe("the commits a move carries", () => {
       const filtered = join(dir, "filtered.bundle");
       await Bun.write(filtered, `# v3 git bundle\n@object-format=sha1\n@filter=blob:none\n${head} ${"refs/heads/agent/worker-1"}\n\nPACK`);
       await expect(importAgentBundle(run, clone, "worker-1", filtered)).rejects.toThrow("The bundle of worker-1 leaves objects out");
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("a blobless clone takes a bundle of a file whose older version it never downloaded", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-")));
+    try {
+      const { repo } = await repoWithCommits(dir, 1);
+      const commit = (cwd: string, message: string) =>
+        git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", message);
+      const text = (seed: string) => Array.from({ length: 400 }, (_, n) => `${seed} line ${n}: ${"x".repeat(n % 50)}`).join("\n");
+      // Version 1, then an unrelated version 2 on main; the agent brings back version 1 with one line changed.
+      await Bun.write(join(repo, "file.txt"), text("first"));
+      await git(repo, "add", "file.txt");
+      await commit(repo, "v1");
+      await Bun.write(join(repo, "file.txt"), text("second"));
+      await git(repo, "add", "file.txt");
+      await commit(repo, "v2");
+      const shared = await git(repo, "rev-parse", "HEAD");
+      await git(repo, "config", "uploadpack.allowFilter", "true");
+      // Blobless, and not checked out: it has the commits and trees, and neither version of the file.
+      const clone = join(dir, "blobless");
+      await git(dir, "clone", "-q", "--no-checkout", "--filter=blob:none", `file://${repo}`, clone);
+      await git(repo, "checkout", "-q", "-b", "agent/worker-1");
+      await Bun.write(join(repo, "file.txt"), text("first").replace("first line 7:", "first line 7 (changed):"));
+      await git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-a", "-m", "agent");
+      const head = await git(repo, "rev-parse", "HEAD");
+      await git(repo, "checkout", "-q", "main");
+      const file = join(dir, "worker-1.bundle");
+      expect(await createAgentBundle(run, repo, "worker-1", shared, file)).toEqual({ head, empty: false });
+      // With no fetching (no transport, no lazy fetch), the bundle alone must do.
+      const isolated: RunCommand = async cmd => {
+        const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", env: {
+          ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "protocol.allow", GIT_CONFIG_VALUE_0: "never",
+        } });
+        const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      };
+      expect(await importAgentBundle(isolated, clone, "worker-1", file)).toBe(head);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 

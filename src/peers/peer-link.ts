@@ -1467,8 +1467,16 @@ const abandonBundleStream = (conn: PairConnection) => (stopped: Promise<unknown>
  * no commit after the shared one.
  */
 export function requestMoveBundleFetch(conn: PairConnection, request: MoveBundleRequest, sink: (chunk: Uint8Array) => Promise<void>,
-  machine: string, setTimer: Timer, transfer?: Pick<OutgoingTransfer, "signal" | "onProgress"> & { onHeader?: (bytes: number) => void }): Promise<{ head: string; size: number }> {
+  machine: string, setTimer: Timer,
+  transfer?: Pick<OutgoingTransfer, "signal" | "onProgress" | "verifyClient"> & { onHeader?: (bytes: number) => void }): Promise<{ head: string; size: number }> {
   if (closingBundleStreams.has(conn)) return Promise.reject(new Error(`A cancelled carry of commits with ${machine} is still closing; try again`));
+  // The requester is checked before the stream opens and before FIN, so a
+  // cancel does not set the other machine packing; one that is gone ends
+  // the exchange through its signal, as for a push.
+  const gone = new AbortController();
+  const verifyClient = transfer?.verifyClient && (() => {
+    try { transfer.verifyClient!(); } catch (err) { gone.abort(err); throw err; }
+  });
   return clientExchange(conn, encodeJson({ op: MOVE_BUNDLE_FETCH_OP, ...request }), {
     read: async (stream, options) => {
       const prefix = await readHeaderBytes(stream, 4, options);
@@ -1492,7 +1500,7 @@ export function requestMoveBundleFetch(conn: PairConnection, request: MoveBundle
       return { head, size };
     },
   }, {
-    setTimer, signal: transfer?.signal,
+    setTimer, verifyClient, signal: AbortSignal.any([...transfer?.signal ? [transfer.signal] : [], gone.signal]),
     onAbortedStream: abandonBundleStream(conn),
   });
 }
@@ -2794,11 +2802,15 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           // A marker write under way settles before the receipt or a refusal
           // starts; one that does not within the idle timeout is a reply path
           // that stalled, and the stream is given up rather than written into.
+          // Giving the stream up: a reset that cannot settle behind the stalled
+          // write within its grace closes the connection, so a requester left
+          // waiting for that stream's teardown is not held on it.
+          const giveUp = async () => {
+            markStalled = true;
+            if (!await settledWithinGrace(stream.cancel(), deps)) closeQuietly(conn, PEER_CLOSE.error, "move bundle reply stalled");
+          };
           const afterMarker = async () => {
-            if (!markStalled && marking && !await settledWithinGrace(marking, deps, IDLE_TIMEOUT_MS)) {
-              markStalled = true;
-              void stream.cancel().catch(() => {});
-            }
+            if (!markStalled && marking && !await settledWithinGrace(marking, deps, IDLE_TIMEOUT_MS)) await giveUp();
             if (markStalled) throw new Error("The reply stream stalled");
           };
           try {
@@ -2812,8 +2824,7 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
                 await afterMarker();
                 try { await writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal); }
                 catch (err) {
-                  markStalled = true;
-                  void stream.cancel().catch(() => {});
+                  await giveUp();
                   throw err;
                 }
               });

@@ -220,7 +220,10 @@ async function localHalf<T>(run: (signal: AbortSignal) => Promise<T>, signal: Ab
 async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, carrying: CarryState, id: string, from: Machine, to: Machine,
   facts: MoveAgentFacts, shared: string | null | undefined, halves: { machine: string; findings: MoveCheckFindings }[]): Promise<IbCommandResult> {
   const problems = halves.flatMap(({ machine, findings }) => findings.problems.map(text => `  ${machine}: ${text}`));
-  const refused = problems.length ? ["The move itself would still be refused:", ...problems] : [];
+  // The check's warnings (a shallow clone that a carry can need deepened, a
+  // merge base carried along) follow the carry's result, failed or not.
+  const warnings = halves.flatMap(({ machine, findings }) => findings.warnings.map(text => `Warning: ${machine}: ${text}`));
+  const refused = [...problems.length ? ["The move itself would still be refused:", ...problems] : [], ...warnings];
   // Why the carry stops comes first; the move's other problems follow it.
   const cannot = (reason: string) => fail([`The commits of ${id} cannot be carried from ${from.name} to ${to.name}: ${reason}`, ...refused].join("\n"));
   // A receiving half from an ib before bundles names no shared commit at

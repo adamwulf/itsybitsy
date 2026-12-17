@@ -120,7 +120,9 @@ export async function createAgentBundle(run: RunCommand, repoPath: string, id: s
   }, BUNDLE_SIZE_POLL_MS);
   let made: Awaited<ReturnType<RunCommand>>;
   try {
-    made = await run(["git", "-C", repoPath, "bundle", "create", "-q", file, ref, `^${shared}`],
+    // No deltas (`pack.window=0`): a delta's base can be an older blob that
+    // a partial (blobless) clone on the receiving machine never downloaded.
+    made = await run(["git", "-c", "pack.window=0", "-C", repoPath, "bundle", "create", "-q", file, ref, `^${shared}`],
       signal ? AbortSignal.any([signal, tooLarge.signal]) : tooLarge.signal);
   } finally { clearInterval(measure); }
   if (tooLarge.signal.aborted) throw tooLarge.signal.reason;

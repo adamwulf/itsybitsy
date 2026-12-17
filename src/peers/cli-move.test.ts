@@ -347,6 +347,13 @@ describe("runMove", () => {
     const stopped = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: BASE }) },
       carried: { ok: false, exitCode: 1, stdout: "", stderr: "Endpoint stopped" } });
     expect((await runMove(["worker-1", "laptop-b", "--commits"], stopped.deps)).stderr).toBe(MOVE_COMMITS_INTERRUPTED);
+    // The check's warnings follow a failed carry: a shallow clone's is how to recover.
+    const shallowWarning = "app here is a shallow clone: a move can need commits older than its history (deepen it with git fetch --unshallow)";
+    const shallow = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [shallowWarning], shared: BASE }) },
+      carried: { ok: false, exitCode: 1, stdout: "", stderr: "This repo cannot take the bundle: it lacks the commits the bundle starts from, or the bundle is malformed" } });
+    expect((await runMove(["worker-1", "laptop-b", "--commits"], shallow.deps)).stderr).toBe([
+      "Could not carry the commits of worker-1 from laptop-a to laptop-b: This repo cannot take the bundle: it lacks the commits the bundle starts from, or the bundle is malformed",
+      `Warning: laptop-b: ${shallowWarning}`].join("\n"));
     const old = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: BASE }) },
       carried: { ok: false, exitCode: 1, stdout: "", stderr: "Invalid peer-outbox request" } });
     expect((await runMove(["worker-1", "laptop-b", "--commits"], old.deps)).stderr).toBe(MOVE_COMMITS_OLD_WATCH);

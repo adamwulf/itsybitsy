@@ -230,7 +230,7 @@ describe("carrying commits over the trusted link", () => {
     }
   });
 
-  test.each(["marker", "receipt"] as const)("a %s write that stalls ends the push after one wait, with nothing written behind it, and frees the slot", async stalls => {
+  test.each([["marker", false], ["receipt", false], ["marker", true]] as const)("a %s write that stalls ends the push after one wait, with nothing written behind it, and frees the slot (reset hangs: %p)", async (stalls, resetHangs) => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
     const { source, target, main } = await machines(dir);
     // A commit of incompressible bytes, so the bundle is over a KiB and earns a marker.
@@ -262,6 +262,8 @@ describe("carrying commits over the trusted link", () => {
       };
       stream.write = async bytes => hold(bytes, () => write(bytes));
       stream.writeAll = async bytes => hold(bytes, () => writeAll(bytes));
+      // A reset stuck behind the stalled write, as a native stream can leave it.
+      if (resetHangs) stream.cancel = () => new Promise<void>(() => {});
       return stream;
     };
     // The wait for the stalled write is armed when the receipt step starts (or, for the receipt, when its write does).
@@ -282,10 +284,16 @@ describe("carrying commits over the trusted link", () => {
       await waitFor(() => armed && stalled);
       // Exactly one idle window: the push ends, with no second wait and nothing written behind the stalled write.
       clock.advance(60_000);
+      if (resetHangs) {
+        // The reset gets its grace, then the connection closes: no requester waits on that stream.
+        await waitFor(() => { clock.advance(750); return link.b.closeInfo() !== null; });
+        expect(link.a.closeInfo()).toMatchObject({ byPeer: true, code: PEER_CLOSE.error, reason: "move bundle reply stalled" });
+      }
       await waitFor(() => logs.some(line => line.endsWith("failed: The reply stream stalled")));
       expect(behind).toEqual([]);
       expect((await run(["git", "-C", target, "rev-parse", "--verify", "--quiet", incomingCommitsRef("worker-1")])).exitCode).not.toBe(0);
-      // The slot is free: a fetch is answered, not refused as busy.
+      // The connection is gone with the stuck reset; otherwise the slot is free: a fetch is answered, not refused as busy.
+      if (resetHangs) return;
       await expect(requestMoveBundleFetch(link.a, { repo: "app", id: "worker-2", shared: main[1]! }, async () => {}, "laptop-b", clock.setTimer))
         .rejects.toThrow(new PeerErrorReply("Agent not found: worker-2"));
     } finally {
@@ -329,10 +337,16 @@ describe("carrying commits over the trusted link", () => {
     const side = serve(target);
     try {
       const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
-      const elsewhere = "e".repeat(40);
+      // A commit the receiver does not have, and one it has off the agent's history (a branch of its own).
+      await git(target, "checkout", "-q", "-b", "side", main[1]!);
+      await commit(target, "side");
+      const divergent = await git(target, "rev-parse", "HEAD");
+      await git(target, "checkout", "-q", "main");
       try {
-        await expect(requestMoveBundle(side.link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: elsewhere, size: bundle.size, sha256: bundle.sha256! },
-          bundle.head, bundle.dir, "laptop-b", side.clock.setTimer)).rejects.toThrow(new PeerErrorReply(`The commits of worker-1 do not follow from ${elsewhere.slice(0, 10)}`));
+        for (const elsewhere of ["e".repeat(40), divergent]) {
+          await expect(requestMoveBundle(side.link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", shared: elsewhere, size: bundle.size, sha256: bundle.sha256! },
+            bundle.head, bundle.dir, "laptop-b", side.clock.setTimer)).rejects.toThrow(new PeerErrorReply(`The commits of worker-1 do not follow from ${elsewhere.slice(0, 10)}`));
+        }
       } finally { await bundle.cleanup(); }
       expect((await run(["git", "-C", target, "rev-parse", "--verify", "--quiet", incomingCommitsRef("worker-1")])).exitCode).not.toBe(0);
       // An agent whose record cannot be read is not bundled: nothing says which CLI it runs.

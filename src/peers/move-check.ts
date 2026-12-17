@@ -50,9 +50,13 @@ export const MOVE_CHECK_GIT_ENV = {
   // The objects themselves: a replacement (`git replace --graft`) would give
   // ancestry that exists only on this machine.
   GIT_NO_REPLACE_OBJECTS: "1",
-  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_COUNT: "2",
   GIT_CONFIG_KEY_0: "core.fsmonitor",
   GIT_CONFIG_VALUE_0: "false",
+  // No transport at all: some git versions fetch missing objects (index-pack
+  // prefetching delta bases) by a path GIT_NO_LAZY_FETCH does not cover.
+  GIT_CONFIG_KEY_1: "protocol.allow",
+  GIT_CONFIG_VALUE_1: "never",
 } as const;
 
 /**

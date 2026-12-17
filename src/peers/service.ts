@@ -423,6 +423,18 @@ export function describePaths(paths: readonly IrohPath[]): { key: string; text: 
 }
 
 /** `transfer` with `progress` also told of each of its progress reports. */
+/** One signal per connection that aborts when it closes: carries on it share it, so none adds a wait of its own. */
+const connectionSignals = new WeakMap<PairConnection, AbortSignal>();
+function connectionGone(conn: PairConnection, machine: string): AbortSignal {
+  let signal = connectionSignals.get(conn);
+  if (!signal) {
+    const controller = new AbortController();
+    void conn.closed().then(() => controller.abort(new Error(`${machine} is disconnected`)), () => {});
+    connectionSignals.set(conn, signal = controller.signal);
+  }
+  return signal;
+}
+
 /**
  * Whether `err`, or an error it was raised for (an unknown outcome after FIN
  * keeps the failure as its cause), is this watch's own endpoint or shutdown
@@ -1254,9 +1266,8 @@ export class PeerService {
     slot.busy = true;
     // The work before the transfer (packing here, preparing here) ends with
     // the connection it is for, so a dropped link frees the slot at once.
-    const dropped = new AbortController();
-    void conn.closed().then(() => dropped.abort(new Error(`${machine} is disconnected`)), () => {});
-    const carrying = { ...transfer, signal: transfer?.signal ? AbortSignal.any([transfer.signal, dropped.signal]) : dropped.signal };
+    const dropped = connectionGone(conn, machine);
+    const carrying = { ...transfer, signal: transfer?.signal ? AbortSignal.any([transfer.signal, dropped]) : dropped };
     try {
       const deps = await this.deps.moveBundles();
       const { direction, ...wanted } = request;
@@ -1285,7 +1296,7 @@ export class PeerService {
     let active: ActiveTransfer | undefined;
     try {
       const carried = await pullAgentBundle(wanted.repo, wanted.id, wanted.shared, deps, sink => requestMoveBundleFetch(conn, wanted, sink, machine, this.deps.setTimer, {
-        signal: transfer?.signal,
+        signal: transfer?.signal, verifyClient: transfer?.verifyClient,
         onHeader: bytes => {
           active = this.transfers.begin({ peerId, peerName: name, op: MOVE_BUNDLE_FETCH_OP, direction: "from", files: 1, bytes });
           transfer?.onProgress?.(0);

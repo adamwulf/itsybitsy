@@ -220,6 +220,18 @@ describe("system Codex hooks", () => {
     expect((await run("pre-tool-use", bash("ib list", { shell: "/usr/bin/fake" }))).permissionDecision).toBe("deny");
   });
 
+  test("peer discovery applies a CRLF deny and refuses unterminated permission frontmatter", async () => {
+    await run("session-start");
+    await run("user-prompt-submit", startup());
+    const typeFile = join(home, "agent-types", "system-coordinator.md");
+    const deny = '---\nname: system-coordinator\npermissions:\n  deny: ["Bash(ib peer list)"]\n';
+    for (const content of [deny, `${deny}---\n`.replaceAll("\n", "\r\n")]) {
+      await Bun.write(typeFile, content);
+      expect((await run("pre-tool-use", bash("ib peer list"))).permissionDecision).toBe("deny");
+      expect((await run("pre-tool-use", bash("ib list"))).permissionDecision).toBe("allow");
+    }
+  });
+
   test("keeps old slash commands invalid until a verified Codex prompt observes the conversation", async () => {
     await run("session-start");
     await run("user-prompt-submit", startup());

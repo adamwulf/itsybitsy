@@ -784,6 +784,8 @@ describe("CLI arg parsing", () => {
     for (const invalidLayer of [
       'inherits: missing-type\npermissions:\n  deny: ["Bash(ib peer list)"]',
       'permissions:\n  deny: "Bash(ib peer list)"',
+      'permissions:\n  deny:\n    "Bash(ib peer list)"',
+      'permissions:\n  deny: [false]',
     ]) {
       await Bun.write(typeFile, `---\nname: system-coordinator\n${invalidLayer}\n---\n`);
       const invalidPolicy = await runCli(["peer", "list"], { cwd, ancestry });

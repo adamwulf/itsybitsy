@@ -133,7 +133,7 @@ export async function withinPhaseDeadline<T>(what: string, work: (signal: AbortS
  * gone is neither recreated by the scratch folder nor taken for a repo that
  * encloses its path.
  */
-async function registeredRepo(deps: Pick<MoveBundleDeps, "listRepos" | "run">, name: string, signal?: AbortSignal): Promise<RepoEntry> {
+export async function registeredRepo(deps: Pick<MoveBundleDeps, "listRepos" | "run">, name: string, signal?: AbortSignal): Promise<RepoEntry> {
   const matching = (await deps.listRepos()).filter(repo => repo.name.toLowerCase() === name.toLowerCase());
   if (matching.length !== 1) throw new Error("Repo is not uniquely registered on this machine");
   const repo = matching[0]!;
@@ -153,7 +153,7 @@ const STALE_SCRATCH_MS = 60 * 60 * 1000;
  * A fresh scratch folder for one bundle under the repo's runtime folder; the
  * caller removes it. Folders an hour old are removed first.
  */
-async function bundleScratch(repoPath: string): Promise<string> {
+export async function bundleScratch(repoPath: string): Promise<string> {
   const root = join(runtimeNames.runtimeDir(repoPath), "move-bundles");
   await mkdir(root, { recursive: true, mode: 0o700 });
   for (const name of await readdir(root).catch(() => [])) {
@@ -166,7 +166,7 @@ async function bundleScratch(repoPath: string): Promise<string> {
 }
 
 /** Write all of `chunk`: a write can be short on a nearly full volume. */
-async function writeWhole(handle: FileHandle, chunk: Uint8Array): Promise<void> {
+export async function writeWhole(handle: FileHandle, chunk: Uint8Array): Promise<void> {
   for (let at = 0; at < chunk.length;) {
     const { bytesWritten } = await handle.write(chunk, at, chunk.length - at);
     if (bytesWritten <= 0) throw new Error("Could not write the bundle");
@@ -183,7 +183,7 @@ async function writeWhole(handle: FileHandle, chunk: Uint8Array): Promise<void> 
 export interface BuiltBundle { head: string; file: string | null; size: number; sha256: string | null; dir: string; cleanup(): Promise<void> }
 
 /** Remove a scratch folder. A failure leaves it to the next sweep: it must not turn a carry that happened into one that failed. */
-const removeScratch = (dir: string) => rm(dir, { recursive: true, force: true }).catch(() => {});
+export const removeScratch = (dir: string) => rm(dir, { recursive: true, force: true }).catch(() => {});
 
 /**
  * Bundle agent `id`'s commits after `shared`, on the machine that has the

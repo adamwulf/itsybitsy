@@ -784,7 +784,13 @@ function selectRetirementArchive(
  */
 export async function rehireAgent(
   agentId: string,
-  opts: { repoPath?: string } = {},
+  /**
+   * `archiveKey` names the exact archive to rehire from, rather than the
+   * newest: a move brings an archive whose key comes from the other
+   * machine's clock, which an older local archive of the same agent could
+   * otherwise outrank.
+   */
+  opts: { repoPath?: string; archiveKey?: string } = {},
 ): Promise<IbCommandResult> {
   if (!isValidAgentId(agentId)) {
     return {
@@ -832,7 +838,8 @@ export async function rehireAgent(
   for (const archiveRepoPath of archiveRepoPaths) {
     archiveMatches.push(...await findRetiredAgentArchives(archiveRepoPath, agentId));
   }
-  const selected = selectRetirementArchive(archiveMatches);
+  const selected = selectRetirementArchive(opts.archiveKey === undefined
+    ? archiveMatches : archiveMatches.filter((archive) => archive.archiveKey === opts.archiveKey));
   if (!selected.archive) {
     return {
       ok: false,
@@ -3085,6 +3092,46 @@ async function restoreSealSnapshot(
  * Fail-hard is inherited from resume: if the refreshed sandbox cannot be
  * established the agent is left stopped with the error already in agent.log.
  */
+/**
+ * A non-coordinator agent type's sandbox and paths policy for an agent of
+ * `repoPath`, derived as `newAgent` derives it at spawn: `_all` ∪
+ * `_non_coordinator` ∪ `<type>`, relative paths entries anchored at the
+ * repo's root, canonicalized, and checked for repo containment. Used by
+ * `ib sandbox refresh` and by a move, whose agent arrives with the other
+ * machine's frozen paths. The error says what is wrong, without a prefix.
+ */
+export async function deriveTypePolicy(typeName: string, repoPath: string):
+  Promise<{ sandbox: SandboxConfig; paths: PathsConfig; warnings: string[] } | { error: string }> {
+  let allLayer: AgentType | undefined;
+  try { allLayer = await loadAgentType("_all"); } catch { /* optional floor layer */ }
+  let nonCoordLayer: AgentType | undefined;
+  try { nonCoordLayer = await loadAgentType("_non_coordinator"); } catch { /* optional layer */ }
+  let typeDef: AgentType;
+  try {
+    typeDef = await loadAgentType(typeName);
+  } catch (err) {
+    return { error: `could not load agent-type '${typeName}': ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const merged = mergeSandboxLayerConfigs([allLayer, nonCoordLayer, typeDef]);
+  const repoRoot = (await resolveGitRoot(repoPath)) || repoPath;
+  // Same SAFETY gate as newAgent: a relative climb to `/` or the home root is
+  // an error, caught before anchoring erases the relative origin.
+  const escapes = findRelativeEscapes(merged.paths, repoRoot, userHome());
+  if (escapes.length > 0) {
+    const detail = escapes.map((e) => `"${e.entry}" → ${e.resolved}`).join(", ");
+    return { error: `relative paths entry ${detail} climbs out to the filesystem root or your home directory; a fully-open grant must be explicit — write "/" or "~" in the paths block if that is intended.` };
+  }
+  let paths: PathsConfig;
+  try {
+    paths = canonicalizePathsConfig(anchorRelativePaths(merged.paths, repoRoot), userHome());
+  } catch (err) {
+    return { error: `paths policy for '${typeName}' is invalid: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const containment = checkPathsRepoContainment(paths, repoRoot);
+  if (containment.error) return { error: containment.error };
+  return { sandbox: merged.sandbox, paths, warnings: containment.warnings };
+}
+
 export async function refreshAgentSandbox(agent: Agent): Promise<IbCommandResult> {
   const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
   const dirExists = await Bun.file(join(agentDir, "meta.json")).exists().catch(() => false);
@@ -3118,55 +3165,19 @@ export async function refreshAgentSandbox(agent: Agent): Promise<IbCommandResult
     return { ok: false, exitCode: 1, stdout: "", stderr: msg };
   }
 
-  // Merge exactly as newAgent does: `_all` ∪ `_non_coordinator` ∪ `<type>`.
-  // (_non_coordinator applies because coordinators were already refused above.)
-  let allLayer: AgentType | undefined;
-  try { allLayer = await loadAgentType("_all"); } catch { /* optional floor layer */ }
-  let nonCoordLayer: AgentType | undefined;
-  try { nonCoordLayer = await loadAgentType("_non_coordinator"); } catch { /* optional layer */ }
-  let typeDef: AgentType;
-  try {
-    typeDef = await loadAgentType(typeName);
-  } catch (err) {
-    const msg = `sandbox refresh: could not load agent-type '${typeName}': ${err instanceof Error ? err.message : String(err)}`;
+  // Merge exactly as newAgent does: `_all` ∪ `_non_coordinator` ∪ `<type>`
+  // (coordinators were already refused above), anchored at this agent's repo.
+  // Known limit: if the repo has MOVED since spawn, refresh anchors at the
+  // stale `agent.repoPath` silently, mirroring the resume path's own fallback
+  // to the recorded repo path.
+  const derived = await deriveTypePolicy(typeName, agent.repoPath);
+  if ("error" in derived) {
+    const msg = `sandbox refresh: ${derived.error}`;
     await logAgent(agentDir, `[sandbox refresh] ${msg}`);
     return { ok: false, exitCode: 1, stdout: "", stderr: msg };
   }
-
-  const merged = mergeSandboxLayerConfigs([allLayer, nonCoordLayer, typeDef]);
-  const newSandbox = merged.sandbox;
-  // Anchor relative (./ ../) entries at this agent's main repo root, exactly as
-  // newAgent does at spawn — agent.repoPath is `<repo>` and agentDir is
-  // `<repo>/.itsybitsy/agents/<id>` — so the refreshed meta.paths holds only
-  // absolute paths (SPEC-PATH-ALLOWLIST.md 6.2). Known limit: if the repo has
-  // MOVED since spawn, refresh anchors at the stale `agent.repoPath` silently,
-  // mirroring the resume path's own fallback to the recorded repo path.
-  const refreshRepoRoot = (await resolveGitRoot(agent.repoPath)) || agent.repoPath;
-  // Same SAFETY gate as newAgent: a relative climb to `/` or the home root is a
-  // refresh ERROR, caught before anchoring erases the relative origin.
-  const refreshEscapes = findRelativeEscapes(merged.paths, refreshRepoRoot, userHome());
-  if (refreshEscapes.length > 0) {
-    const detail = refreshEscapes.map((e) => `"${e.entry}" → ${e.resolved}`).join(", ");
-    const msg = `sandbox refresh: relative paths entry ${detail} climbs out to the filesystem root or your home directory; a fully-open grant must be explicit — write "/" or "~" in the paths block if that is intended.`;
-    await logAgent(agentDir, `[sandbox refresh] ${msg}`);
-    return { ok: false, exitCode: 1, stdout: "", stderr: msg };
-  }
-  let newPaths: PathsConfig;
-  try {
-    const anchoredPaths = anchorRelativePaths(merged.paths, refreshRepoRoot);
-    newPaths = canonicalizePathsConfig(anchoredPaths, userHome());
-  } catch (err) {
-    const msg = `sandbox refresh: paths policy for '${typeName}' is invalid: ${err instanceof Error ? err.message : String(err)}`;
-    await logAgent(agentDir, `[sandbox refresh] ${msg}`);
-    return { ok: false, exitCode: 1, stdout: "", stderr: msg };
-  }
-  const refreshContainment = checkPathsRepoContainment(newPaths, refreshRepoRoot);
-  if (refreshContainment.error) {
-    const msg = `sandbox refresh: ${refreshContainment.error}`;
-    await logAgent(agentDir, `[sandbox refresh] ${msg}`);
-    return { ok: false, exitCode: 1, stdout: "", stderr: msg };
-  }
-  for (const warning of refreshContainment.warnings) {
+  const { sandbox: newSandbox, paths: newPaths } = derived;
+  for (const warning of derived.warnings) {
     await logAgent(agentDir, `[sandbox refresh] warning: ${warning}`);
   }
 

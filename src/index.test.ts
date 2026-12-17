@@ -781,10 +781,17 @@ describe("CLI arg parsing", () => {
     expect(hookAdministration.exitCode).toBe(1);
     expect(hookAdministration.stderr).toContain("ib hooks is an internal operation");
     const typeFile = join(cwd, "agent-types", "system-coordinator.md");
-    await Bun.write(typeFile, '---\nname: system-coordinator\ninherits: missing-type\npermissions:\n  deny: ["Bash(ib peer list)"]\n---\n');
-    const invalidPolicy = await runCli(["peer", "list"], { cwd, ancestry });
-    expect(invalidPolicy.exitCode).toBe(1);
-    expect(invalidPolicy.stdout).toBe("");
+    for (const invalidLayer of [
+      'inherits: missing-type\npermissions:\n  deny: ["Bash(ib peer list)"]',
+      'permissions:\n  deny: "Bash(ib peer list)"',
+    ]) {
+      await Bun.write(typeFile, `---\nname: system-coordinator\n${invalidLayer}\n---\n`);
+      const invalidPolicy = await runCli(["peer", "list"], { cwd, ancestry });
+      expect(invalidPolicy.exitCode).toBe(1);
+      expect(invalidPolicy.stdout).toBe("");
+    }
+    const preflight = await runCli(["hooks", "codex-pre-tool-use", "@system", "--dry-run"], { cwd });
+    expect(preflight.exitCode, preflight.stderr).toBe(0);
     await Bun.write(typeFile,
       '---\nname: system-coordinator\nspawnable: false\npermissions:\n  deny: ["Bash(ib export-logs --out=./blocked-logs:*)", "Bash(ib peer list)"]\n---\n');
     const blockedPeerList = await runCli(["peer", "list"], { cwd, ancestry });

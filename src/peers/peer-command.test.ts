@@ -86,6 +86,13 @@ describe("ib peer (CLI)", () => {
     expect(result.stderr).toContain("peers.json: not valid JSON");
   });
 
+  test("a stored reserved name has no command address in the peer list", async () => {
+    await Bun.write(peersFile(), JSON.stringify([{ id: ID_A, name: "@Studio", pairedAt: "2026-11-15T01:00:00.000Z" }]));
+    const result = await cli.run(["peer", "list"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain(`@Studio  —        ${ID_A}`);
+  });
+
   test("the peer CLI checks agent callers independently of the shell hook", async () => {
     const cwd = join(cli.home, ".itsybitsy");
     const ancestry = { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], systemPanePid: 200, identityCurrent: true };
@@ -129,6 +136,7 @@ describe("ib peer (CLI)", () => {
     const ancestry = { pid: 300, parents: [[300, 1]] as [number, number][], identityCurrent: true, denyProcessProbe: true };
     const result = await cli.run(["peer", "id"], { ancestry });
     expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("Cannot verify operator ancestry for ib peer");
     expect(await Bun.file(peerSecretKeyFile()).exists()).toBe(false);
   });
 

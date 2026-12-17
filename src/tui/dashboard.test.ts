@@ -49,7 +49,7 @@ import type { PeerLogFile } from "../peers/agent-reads";
 import { remoteTerminalSession, remoteTerminalSessionFor, terminalWindowCtx } from "../peers/terminal-window";
 import { peerEntryKey } from "./peer-repos";
 import { keyOf as treeKeyOf, selectById } from "./test-tree-keys";
-import { MIN_TERMINAL_WIDTH, REMOTE_READ_ONLY_NOTICE, REMOTE_RIGHT_PANE_TEXT } from "./dashboard";
+import { installDashboardInput, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, REMOTE_READ_ONLY_NOTICE, REMOTE_RIGHT_PANE_TEXT } from "./dashboard";
 import { footerHints, footerShows, rowAllowsKey } from "./action-table";
 import { remoteAgentHandle } from "./agent-handle";
 import { remoteRowAccess } from "./row-access";
@@ -4962,6 +4962,58 @@ describe("Minimum terminal size (G-11)", () => {
     const lines = dashboard.render(160);
     expect(lines.length).toBeGreaterThan(1);
     expect(stripAnsi(lines[0]!)).toContain("ib");
+  });
+
+  function setupInput() {
+    const terminal = overlayTui(MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT);
+    const onQuit = mock(() => {});
+    const colorResponse = "\x1b[?997;1n";
+    const filterTerminalResponse = mock((data: string) => data === colorResponse);
+    dashboard.setTui(terminal.tui);
+    installDashboardInput(terminal.tui, {
+      onInput: (data) => dashboard.handleInput(data),
+      onQuit,
+      filterTerminalResponse,
+    });
+    return { ...terminal, onQuit, colorResponse, filterTerminalResponse };
+  }
+
+  test.each([
+    [MIN_TERMINAL_WIDTH - 1, MIN_TERMINAL_HEIGHT],
+    [MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT - 1],
+  ])("drops dashboard shortcuts at %i×%i until the terminal fits again", (columns, rows) => {
+    const { resize, sendInput } = setupInput();
+    resize(columns, rows);
+    sendInput("?");
+    expect(dashboard.dialog).toBeNull();
+
+    resize(MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT);
+    expect(dashboard.dialog).toBeNull();
+    sendInput("?");
+    expect(dashboard.dialog?.type).toBe("help");
+  });
+
+  test("ignores input to an open dialog while keeping quit and terminal responses available", () => {
+    const { resize, sendInput, onQuit, colorResponse, filterTerminalResponse } = setupInput();
+    const onSubmit = mock(() => {});
+    dashboard.showDialog({ type: "input", prompt: "Name", value: "draft", onSubmit });
+
+    resize(MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT - 1);
+    sendInput("x");
+    sendInput("\x1b[200~pasted text\x1b[201~");
+    sendInput("\r");
+    sendInput("\x1b");
+    expect(dashboard.dialog).toMatchObject({ type: "input", value: "draft" });
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    sendInput(colorResponse);
+    expect(filterTerminalResponse).toHaveBeenCalledWith(colorResponse);
+    sendInput("\x03");
+    expect(onQuit).toHaveBeenCalledTimes(1);
+
+    resize(MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT);
+    sendInput("\r");
+    expect(onSubmit).toHaveBeenCalledWith("draft");
   });
 });
 
@@ -10004,6 +10056,7 @@ function overlayTui(width: number, height: number): {
   tui: TUI;
   composite: (lines: string[]) => string[];
   resize: (columns: number, rows: number) => void;
+  sendInput: (data: string) => void;
 } {
   const terminal = {
     start() {}, stop() {}, async drainInput() {}, write() {},
@@ -10014,11 +10067,15 @@ function overlayTui(width: number, height: number): {
   };
   const tui = new TUI(terminal);
   tui.stop();
-  const internals = tui as unknown as { compositeOverlays(lines: string[], width: number, height: number): string[] };
+  const internals = tui as unknown as {
+    compositeOverlays(lines: string[], width: number, height: number): string[];
+    handleInput(data: string): void;
+  };
   return {
     tui,
     composite: (lines) => internals.compositeOverlays(lines, width, height),
     resize(columns, rows) { width = columns; height = rows; },
+    sendInput: (data) => internals.handleInput(data),
   };
 }
 

@@ -1919,6 +1919,7 @@ Minimum terminal size: **140 columns × 24 rows**.
 - Main area: 79 columns minimum (same as current 80-column minimum for the split pane)
 
 Terminals narrower than 140 columns or shorter than 24 rows display a warning: `[Terminal too small — resize to at least 140×24]`.
+The dashboard discards keyboard input, including input to open dialogs, until the terminal meets both minimums. Ctrl+C can still quit `ib watch`.
 
 ---
 

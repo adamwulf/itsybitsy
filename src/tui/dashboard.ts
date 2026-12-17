@@ -730,6 +730,10 @@ export const MIN_TERMINAL_WIDTH = 140;
 /** Minimum terminal height */
 export const MIN_TERMINAL_HEIGHT = 24;
 
+function dashboardFits(width: number, rows: number): boolean {
+  return width >= MIN_TERMINAL_WIDTH && rows >= MIN_TERMINAL_HEIGHT;
+}
+
 interface PendingCommand {
   unavailable: string;
   denial: (reason: string) => string;
@@ -2706,8 +2710,8 @@ export class DashboardComponent implements Component {
 
   /** Below the minimum terminal size render() draws only its resize warning. */
   private get terminalTooSmall(): boolean {
-    return (process.stdout.rows || MIN_TERMINAL_HEIGHT) < MIN_TERMINAL_HEIGHT
-      || (process.stdout.columns || MIN_TERMINAL_WIDTH) < MIN_TERMINAL_WIDTH;
+    return !dashboardFits(process.stdout.columns || MIN_TERMINAL_WIDTH,
+      process.stdout.rows || MIN_TERMINAL_HEIGHT);
   }
 
   private get visibleCapture(): "agent" | "system" | "repo" | "remote" | null {
@@ -4468,8 +4472,8 @@ export class DashboardComponent implements Component {
 
   render(width: number): string[] {
     // Minimum terminal size check
-    const termRows = process.stdout.rows || 24;
-    if (termRows < MIN_TERMINAL_HEIGHT || width < MIN_TERMINAL_WIDTH) {
+    const termRows = process.stdout.rows || MIN_TERMINAL_HEIGHT;
+    if (!dashboardFits(width, termRows)) {
       // No sidebar is drawn, so no info panel shows: a remote agent's probe waits.
       this.sidebar.infoPanelDrawn = false;
       return [`${BOLD}${YELLOW}[Terminal too small — resize to at least ${MIN_TERMINAL_WIDTH}×${MIN_TERMINAL_HEIGHT}]${RESET}`];
@@ -5007,6 +5011,24 @@ export class DashboardComponent implements Component {
   }
 }
 
+export function installDashboardInput(tui: TUI, handlers: {
+  onInput(data: string): void;
+  onQuit(): void;
+  filterTerminalResponse(data: string): boolean;
+}): void {
+  tui.addInputListener((data) => {
+    if (matchesKey(data, Key.ctrl("c"))) {
+      handlers.onQuit();
+      return undefined;
+    }
+    if (handlers.filterTerminalResponse(data)) return undefined;
+    if (!dashboardFits(tui.terminal.columns, tui.terminal.rows)) return { consume: true };
+    if (isKeyRelease(data)) return undefined;
+    handlers.onInput(data);
+    return undefined;
+  });
+}
+
 export async function launchDashboard(): Promise<void> {
   const bootStart = Date.now();
   logToWatchLog("[startup] launchDashboard initiated");
@@ -5500,15 +5522,10 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     logToWatchLog(`[bounce] quitting ib watch in ${BOUNCE_QUIT_DELAY_MS}ms`);
     setTimeout(() => quitDashboard(false), BOUNCE_QUIT_DELAY_MS);
   });
-  tui.addInputListener((data) => {
-    if (matchesKey(data, Key.ctrl("c"))) {
-      quitDashboard(true);
-      return undefined;
-    }
-    if (colorDetection.inputFilter(data)) return undefined;
-    if (isKeyRelease(data)) return undefined;
-    typePickerKeyboard.handleInput(data, input => dashboard.handleInput(input));
-    return undefined;
+  installDashboardInput(tui, {
+    onInput: (data) => typePickerKeyboard.handleInput(data, input => dashboard.handleInput(input)),
+    onQuit: () => quitDashboard(true),
+    filterTerminalResponse: colorDetection.inputFilter,
   });
 
   // Handle terminal resize. No tmux resize here: every agent + coordinator tmux

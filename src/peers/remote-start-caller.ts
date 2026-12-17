@@ -98,6 +98,11 @@ async function classifyCaller(signal: AbortSignal, input: DashboardCaller | unde
     const caller = await resolveCaller(cwd, new Set(ancestors.keys()), {
       ...(humanSend && { humanSend }),
       ...(local && { localCheckout: true }),
+      ...(mode === "local-peer" && {
+        requireCompleteLookup: true,
+        includeWorktreePids: true,
+        reportSkip: (path: string, reason: unknown) => console.error(`Warning: caller lookup skipped ${path}: ${reason}`),
+      }),
       identityCurrent: (pid, epoch) => {
         const ancestor = ancestors.get(pid);
         return ancestor?.started != null && epoch !== undefined

@@ -7,6 +7,7 @@
  */
 
 import { join } from "path";
+import { lstat } from "node:fs/promises";
 import { ensureAgentTypesDir, loadAgentType } from "./agent-types";
 import { userHome } from "./home";
 import { ensureSlashCommands } from "./slash-commands";
@@ -36,20 +37,29 @@ export const REGULAR_AGENT_DEFAULT_DENY = ["EnterPlanMode", "ExitPlanMode"];
 /**
  * Load a single agent-type layer file's permissions block. Missing layers
  * are reported (logWarning: watch.log while ib watch runs, stderr otherwise)
- * and treated as empty — this matches the previous inline behavior in
- * coordinator.ts and ib-commands.ts so failures are never silent but also
- * never fatal.
+ * and treated as empty during setup. Runtime authorization accepts an
+ * absent layer and refuses a configured layer it cannot load.
  */
-export async function loadLayerPermissions(layerName: string): Promise<PermissionLayer> {
+export async function loadLayerPermissions(layerName: string, strict = false): Promise<PermissionLayer> {
+  const empty = { allow: [], deny: [] };
   try {
+    if (strict) {
+      try {
+        await lstat(join(userHome(), ".itsybitsy", "agent-types", `${layerName}.md`));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return empty;
+        throw error;
+      }
+    }
     const layer = await loadAgentType(layerName);
     return {
       allow: layer.permissions?.allow ?? [],
       deny: layer.permissions?.deny ?? [],
     };
   } catch (err) {
+    if (strict) throw err;
     logWarning(`Warning: failed to load ${layerName} agent type layer: ${err instanceof Error ? err.message : String(err)}`);
-    return { allow: [], deny: [] };
+    return empty;
   }
 }
 
@@ -81,7 +91,7 @@ export async function buildLayeredPermissions(opts: {
     }
   }
 
-  const layerPerms = await Promise.all(opts.layerNames.map(loadLayerPermissions));
+  const layerPerms = await Promise.all(opts.layerNames.map(name => loadLayerPermissions(name, opts.initialize === false)));
   const hardcodedDenySet = new Set(opts.hardcodedDeny);
 
   const filteredLayerAllow = layerPerms.flatMap((p) =>

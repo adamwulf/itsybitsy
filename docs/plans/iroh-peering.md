@@ -370,9 +370,8 @@ Pairing happens only in the watch window. There is no `ib peer add`.
 
 - **Agent functionality:** not affected. No changes to `meta.json` or the
   agent lifecycle.
-- **Hooks:** one `_all.md` deny entry for `secret.key`, and a gate in
-  `checkIbCommandAccess` that denies every `ib peer` command to agent
-  sessions.
+- **Hooks:** `_all.md` protects `secret.key`, and `checkIbCommandAccess`
+  allows exactly `ib peer list` for the system coordinator. See SPEC.md §12.1.3.
 - **Watchdog:** not affected. Remote agents are never watched locally.
 - **`ib watch`:** the most affected area:
   - the Peers tab on `I`, plus its help entry;

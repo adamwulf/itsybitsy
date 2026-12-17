@@ -30,6 +30,8 @@ export interface CallerLookupOptions {
   allowSessionFallback?: boolean;
 }
 
+type CallerSkipReporter = (path: string, reason: unknown) => void;
+
 interface CallerDeps extends CallerLookupOptions {
   coordinatorId?: string;
   /** The dashboard already observed the complete process chain. */
@@ -44,6 +46,7 @@ interface CallerDeps extends CallerLookupOptions {
   pid?: number;
   readParents?: () => Map<number, number>;
   identityCurrent?: (pid: number, epoch: number | undefined) => boolean;
+  reportSkip?: CallerSkipReporter;
 }
 
 export class CallerRegistryReadError extends Error {
@@ -99,7 +102,7 @@ export function matchesLiveLaunch(caller: Pick<NoWorktreeCaller, "agentDir" | "m
     isPidAliveSinceUncached(owner, meta.claude_pid_epoch);
 }
 
-async function registeredRoots(registryHome: string, strict: boolean, worktreeRoot?: string): Promise<{
+async function registeredRoots(registryHome: string, strict: boolean, worktreeRoot?: string, reportSkip = logCallerSkip): Promise<{
   roots: string[];
   deniedWorktreeRoot?: string;
   incomplete?: boolean;
@@ -132,7 +135,7 @@ async function registeredRoots(registryHome: string, strict: boolean, worktreeRo
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "ENOENT") incomplete = true;
       if (worktreeRoot && (code === "EPERM" || code === "EACCES")) deniedRoots.push(entry.path);
-      if (strict) logCallerSkip(entry.path, error);
+      if (strict) reportSkip(entry.path, error);
     }
   }
   // Seatbelt can deny realpath of the parent while the checkout and Git admin
@@ -186,20 +189,20 @@ function logCallerSkip(path: string, reason: unknown): void {
   logToWatchLog(`[caller] skipping ${path}: ${reason}`);
 }
 
-async function readCallerRecord(agentDir: string, id: string, strict: boolean): Promise<Record<string, unknown> | null> {
+async function readCallerRecord(agentDir: string, id: string, strict: boolean, reportSkip = logCallerSkip): Promise<Record<string, unknown> | null> {
   const path = join(agentDir, "meta.json");
   try {
     const meta = await Bun.file(path).json();
     if (strict) {
       const error = agentIdentityError(meta, id);
       if (error) {
-        logCallerSkip(path, error);
+        reportSkip(path, error);
         return null;
       }
     }
     return meta?.id === id ? meta : null;
   } catch (error) {
-    if (strict) logCallerSkip(path, error);
+    if (strict) reportSkip(path, error);
     return null;
   }
 }
@@ -313,9 +316,10 @@ export async function resolveNoWorktreeCaller(
   const strict = deps.coordinatorId !== undefined || deps.dashboardAncestry !== undefined || deps.requireCompleteLookup === true;
   const canonicalCwd = deps.dashboardAncestry ? null : await realpath(cwd).catch(() => null);
   const worktreeRoot = canonicalCwd ? runtimeNames.matchWorktreeCaller(canonicalCwd)?.[1] : undefined;
+  const reportSkip = deps.reportSkip ?? logCallerSkip;
   const { roots, deniedWorktreeRoot, incomplete } = deps.roots ? { roots: deps.roots, deniedWorktreeRoot: undefined, incomplete: false }
     : await registeredRoots(deps.registryHome ?? userInfo().homedir, strict,
-      deps.includeVerifiedWorktree ? worktreeRoot : undefined);
+      deps.includeVerifiedWorktree ? worktreeRoot : undefined, reportSkip);
   if (canonicalCwd && worktreeRoot) {
     const worktree = await verifiedWorktreeRecord(
       canonicalCwd, deniedWorktreeRoot ? [deniedWorktreeRoot] : roots, deps.includeVerifiedWorktree,
@@ -343,7 +347,7 @@ export async function resolveNoWorktreeCaller(
     const entries = await readdir(agentsDir, { withFileTypes: true }).catch((error) => {
       if ((!strict && error.code === "ENOTDIR") || isSkippableRepoError(error)) {
         if (error.code !== "ENOENT") missingEvidence = true;
-        if (strict) logCallerSkip(agentsDir, error);
+        if (strict) reportSkip(agentsDir, error);
         return [];
       }
       throw error;
@@ -353,7 +357,7 @@ export async function resolveNoWorktreeCaller(
       const dottedCoordinator = entry.name.includes(".") && isValidPeerSenderIdSegment(entry.name);
       if (!entry.isDirectory() || (!isValidAgentId(entry.name) && !dottedCoordinator)) continue;
       const agentDir = join(agentsDir, entry.name);
-      const meta = await readCallerRecord(agentDir, entry.name, strict);
+      const meta = await readCallerRecord(agentDir, entry.name, strict, reportSkip);
       if (!meta) { missingEvidence = true; continue; }
       if (dottedCoordinator && (meta.worktree !== false || meta.agentType !== REPO_COORDINATOR_TYPE)) continue;
       if (meta.worktree !== false && !deps.includeWorktreePids) continue;
@@ -430,19 +434,22 @@ export async function resolveNoWorktreeCaller(
 export async function resolveDashboardCaller(
   cwd: string,
   ancestry: ReadonlySet<number>,
-  deps: Pick<CallerDeps, "registryHome" | "identityCurrent"> & { humanSend?: boolean; localCheckout?: boolean } = {},
+  deps: Pick<CallerDeps, "registryHome" | "identityCurrent" | "requireCompleteLookup" | "includeWorktreePids" | "reportSkip"> & { humanSend?: boolean; localCheckout?: boolean } = {},
 ): Promise<"agent" | "no-agent" | "unverifiable"> {
   try {
     const path = await realpath(cwd);
     const worktree = runtimeNames.matchWorktreeCaller(path);
     let roots: string[] | undefined;
-    const meta = worktree && await readCallerRecord(runtimeNames.worktreeAgentDir(path), worktree[2]!, true);
+    const meta = worktree && await readCallerRecord(runtimeNames.worktreeAgentDir(path), worktree[2]!, true, deps.reportSkip);
+    if (worktree && !meta && deps.requireCompleteLookup) return "unverifiable";
     if (worktree && meta) {
       if (meta.worktree !== true) return "unverifiable";
       if (!deps.humanSend) return "agent";
       // A human terminal can open a running agent's checkout. For sends,
       // attribute the process tree first, preserving the stricter start gate.
-      ({ roots } = await registeredRoots(deps.registryHome ?? userInfo().homedir, true));
+      const registry = await registeredRoots(deps.registryHome ?? userInfo().homedir, true, undefined, deps.reportSkip);
+      if (registry.incomplete && deps.requireCompleteLookup) return "unverifiable";
+      roots = registry.roots;
       if (!roots.includes(worktree[1]!)) return "unverifiable";
       // The local override concerns this checkout. An unrelated repo may be unreadable.
       if (deps.localCheckout) roots = [worktree[1]!];

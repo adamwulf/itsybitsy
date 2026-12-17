@@ -4315,4 +4315,21 @@ describe("PeerService moving agents", () => {
     await stopping;
     expect(logs.filter(line => line.startsWith("peering: waiting up to")).length).toBe(1);
   });
+
+  test("a forced quit does not wait for a move under way, and logs that it did not", async () => {
+    const pack = await packed();
+    const rehiring = Promise.withResolvers<IbCommandResult>();
+    const started = Promise.withResolvers<void>();
+    const deps = moveDeps(pack.repo, { rehire: async () => { started.resolve(); return rehiring.promise; } });
+    const { service, logs, sendPack } = await connected(deps);
+    const moving = service.moveAgent(ID_REMOTE, { direction: "pull", repo: "app", id: "worker-1", shared: pack.head }).catch((err: Error) => err);
+    await sendPack(pack);
+    await started.promise;
+    expect(service.movesUnderWay()).toBe(true);
+    await service.shutdown(true);
+    expect(logs).toContain("peering: quitting with a move of an agent under way, not waiting for it (forced)");
+    expect(logs.some(line => line.startsWith("peering: waiting up to"))).toBe(false);
+    rehiring.resolve({ ok: true, exitCode: 0, stdout: "Rehired agent: worker-1", stderr: "" });
+    await moving;
+  });
 });

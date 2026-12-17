@@ -1474,6 +1474,11 @@ export class PeerService {
    * Quitting ib watch calls it first (the dashboard, then {@link shutdown}),
    * with the link and every claim still up; `say` hears that it waits.
    */
+  /** Whether a move of an agent is under way here, in either direction (a Ctrl+C then asks for a second one). */
+  movesUnderWay(): boolean {
+    return this.moves.size > 0;
+  }
+
   drainMoves(say?: (line: string) => void): Promise<void> {
     this.movesClosed = true;
     // One drain, one deadline: a second call (shutdown after the dashboard's) waits for the same one.
@@ -1722,11 +1727,13 @@ export class PeerService {
    * ib watch is exiting: cancel a pending retry and any pairing, stop the
    * poller, close the endpoint, release the lock.
    */
-  async shutdown(): Promise<void> {
+  async shutdown(abandonMoves = false): Promise<void> {
     // First, with the link and the claims still up. With no move under way
     // nothing is awaited, so what follows starts at once, as it always did.
+    // A forced quit (a second Ctrl+C) does not wait for one.
     this.movesClosed = true;
-    if (this.moves.size || this.draining) await this.drainMoves();
+    if (abandonMoves && this.moves.size) this.deps.log("peering: quitting with a move of an agent under way, not waiting for it (forced)");
+    else if (this.moves.size || this.draining) await this.drainMoves();
     this.shuttingDown = true;
     clearInterval(this.recoveryTimer);
     this.stopLateTimer();

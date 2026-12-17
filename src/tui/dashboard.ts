@@ -730,6 +730,10 @@ export const MIN_TERMINAL_WIDTH = 140;
 /** Minimum terminal height */
 export const MIN_TERMINAL_HEIGHT = 24;
 
+function dashboardFits(width: number, rows: number): boolean {
+  return width >= MIN_TERMINAL_WIDTH && rows >= MIN_TERMINAL_HEIGHT;
+}
+
 interface PendingCommand {
   unavailable: string;
   denial: (reason: string) => string;
@@ -2706,8 +2710,8 @@ export class DashboardComponent implements Component {
 
   /** Below the minimum terminal size render() draws only its resize warning. */
   private get terminalTooSmall(): boolean {
-    return (process.stdout.rows || MIN_TERMINAL_HEIGHT) < MIN_TERMINAL_HEIGHT
-      || (process.stdout.columns || MIN_TERMINAL_WIDTH) < MIN_TERMINAL_WIDTH;
+    return !dashboardFits(process.stdout.columns || MIN_TERMINAL_WIDTH,
+      process.stdout.rows || MIN_TERMINAL_HEIGHT);
   }
 
   private get visibleCapture(): "agent" | "system" | "repo" | "remote" | null {
@@ -2793,6 +2797,7 @@ export class DashboardComponent implements Component {
       this.overlayHandle = this.tui.showOverlay(this.dialogOverlay, {
         width,
         anchor: "center",
+        visible: dashboardFits,
       });
     }
     this.tui?.requestRender();
@@ -4468,11 +4473,16 @@ export class DashboardComponent implements Component {
 
   render(width: number): string[] {
     // Minimum terminal size check
-    const termRows = process.stdout.rows || 24;
-    if (termRows < MIN_TERMINAL_HEIGHT || width < MIN_TERMINAL_WIDTH) {
+    const termRows = process.stdout.rows || MIN_TERMINAL_HEIGHT;
+    if (!dashboardFits(width, termRows)) {
       // No sidebar is drawn, so no info panel shows: a remote agent's probe waits.
       this.sidebar.infoPanelDrawn = false;
-      return [`${BOLD}${YELLOW}[Terminal too small — resize to at least ${MIN_TERMINAL_WIDTH}×${MIN_TERMINAL_HEIGHT}]${RESET}`];
+      const minimum = `${MIN_TERMINAL_WIDTH}×${MIN_TERMINAL_HEIGHT}`;
+      let warning = `[Terminal too small — resize to at least ${minimum}]`;
+      if (visibleWidth(warning) > width) warning = `[Too small — min ${minimum}]`;
+      if (visibleWidth(warning) > width) warning = `Resize to ${minimum}`;
+      if (visibleWidth(warning) > width) warning = minimum;
+      return [`${BOLD}${YELLOW}${truncateToWidth(warning, width, "…")}${RESET}`];
     }
 
     const lines: string[] = [];
@@ -5007,6 +5017,43 @@ export class DashboardComponent implements Component {
   }
 }
 
+export function installDashboardInput(tui: TUI, handlers: {
+  onInput(data: string): void;
+  onQuit(): void;
+  filterTerminalResponse(data: string): boolean;
+  typePickerKeyboard: TypePickerKeyboard;
+}): void {
+  tui.addInputListener((data) => {
+    if (matchesKey(data, Key.ctrl("c"))) {
+      handlers.onQuit();
+      return undefined;
+    }
+    if (handlers.filterTerminalResponse(data)) return undefined;
+    // Skip dashboard dispatch but let pi-tui process its terminal replies.
+    if (!dashboardFits(tui.terminal.columns, tui.terminal.rows)) return undefined;
+    if (isKeyRelease(data)) return undefined;
+    handlers.typePickerKeyboard.handleInput(data, handlers.onInput);
+    return undefined;
+  });
+}
+
+export function resizeDashboard(tui: TUI, dashboard: DashboardComponent): void {
+  // displayHeight is recomputed inside render(). Invalidate the tail log's
+  // cached window now and reload it after the render updates displayHeight.
+  const logMode = dashboard.rightPane.mode;
+  if (isTailLogMode(logMode)) {
+    dashboard.rightPane.invalidateTailLogWindow(logMode);
+    setImmediate(() => {
+      if (dashboard.rightPane.mode === logMode) {
+        dashboard.loadTailLogIfNeeded(logMode);
+      }
+    });
+  }
+  // Clear pi-tui's previous viewport height so a hidden dialog cannot pad
+  // the warning off-screen after a height-only shrink.
+  tui.requestRender(!dashboardFits(tui.terminal.columns, tui.terminal.rows));
+}
+
 export async function launchDashboard(): Promise<void> {
   const bootStart = Date.now();
   logToWatchLog("[startup] launchDashboard initiated");
@@ -5500,39 +5547,18 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     logToWatchLog(`[bounce] quitting ib watch in ${BOUNCE_QUIT_DELAY_MS}ms`);
     setTimeout(() => quitDashboard(false), BOUNCE_QUIT_DELAY_MS);
   });
-  tui.addInputListener((data) => {
-    if (matchesKey(data, Key.ctrl("c"))) {
-      quitDashboard(true);
-      return undefined;
-    }
-    if (colorDetection.inputFilter(data)) return undefined;
-    if (isKeyRelease(data)) return undefined;
-    typePickerKeyboard.handleInput(data, input => dashboard.handleInput(input));
-    return undefined;
+  installDashboardInput(tui, {
+    onInput: (data) => dashboard.handleInput(data),
+    onQuit: () => quitDashboard(true),
+    filterTerminalResponse: colorDetection.inputFilter,
+    typePickerKeyboard,
   });
 
   // Handle terminal resize. No tmux resize here: every agent + coordinator tmux
   // window is pinned to PINNED_TMUX_WIDTH and never follows the terminal. The
   // display panes reflow to the new terminal/pane width at render time via
   // WordWrapCache, so a SIGWINCH only needs a re-render (+ a log-cache refresh).
-  process.stdout.on("resize", () => {
-    // displayHeight is recomputed inside render() — at the moment the resize
-    // event fires it still holds the pre-resize value, so a cache check now
-    // would falsely hit. Drop the active tail-log mode's cached window so
-    // loadTailLogIfNeeded is forced to re-read once render has updated
-    // displayHeight; defer the call via setImmediate so it runs after the next
-    // render tick.
-    const logMode = dashboard.rightPane.mode;
-    if (isTailLogMode(logMode)) {
-      dashboard.rightPane.invalidateTailLogWindow(logMode);
-      setImmediate(() => {
-        if (dashboard.rightPane.mode === logMode) {
-          dashboard.loadTailLogIfNeeded(logMode);
-        }
-      });
-    }
-    tui.requestRender();
-  });
+  process.stdout.on("resize", () => resizeDashboard(tui, dashboard));
 
   // Disable terminal mouse reporting so the emulator handles clicks natively
   // (drag-select, double-click word, ⌘C) and we never see mouse bytes on stdin.

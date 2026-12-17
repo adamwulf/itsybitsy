@@ -3508,7 +3508,7 @@ describe("bounceWatch", () => {
     expect(handler.slice(0, handler.indexOf("\n  });"))).toContain(
       "setTimeout(() => quitDashboard(false), BOUNCE_QUIT_DELAY_MS);",
     );
-    expect(source).toContain("quitDashboard(true);");
+    expect(source).toContain("onQuit: () => quitDashboard(true),");
   });
 
   // A second Ctrl-C during shutdown (natural under bounce.sh) must not kill

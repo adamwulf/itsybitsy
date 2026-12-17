@@ -11,7 +11,7 @@ import { makeAgent as _makeAgent, makeFlatAgent, makeFlatRepoHeader, makeFlatSys
 import { TmuxPaneComponent, RightPaneComponent, DashboardComponent, AgentTreeComponent, colorizeDiff, colorizeLog, formatAgentRow, formatFooterClock, usageFetchCtx, CODEX_LIVE_PROBE_INTERVAL_MS } from "./dashboard";
 import type { CodexUsageReading, GeminiUsageResult } from "../usage";
 import type { CodexLiveUsageResult } from "../codex-live-usage";
-import { TUI, visibleWidth } from "@mariozechner/pi-tui";
+import { getCellDimensions, resetCapabilitiesCache, setCellDimensions, TUI, visibleWidth } from "@mariozechner/pi-tui";
 import type { CollectorHealth } from "../sandbox-collector-light";
 import type { RemoteControlStatus } from "../remote-control-light";
 import { setSendSpawnRunner, resetSendSpawnRunner, setKillPauseSpawnRunner, resetKillPauseSpawnRunner, setNukeResumeSpawnRunner, resetNukeResumeSpawnRunner, setNewAgentSpawnRunner, resetNewAgentSpawnRunner, setNewAgentCallerMetaReader, resetNewAgentCallerMetaReader, setDiffStatusSpawnRunner, resetDiffStatusSpawnRunner, setMergeSpawnRunner, resetMergeSpawnRunner, sealAgentRecord, pullSpawnCtx } from "../ib-commands";
@@ -49,13 +49,13 @@ import type { PeerLogFile } from "../peers/agent-reads";
 import { remoteTerminalSession, remoteTerminalSessionFor, terminalWindowCtx } from "../peers/terminal-window";
 import { peerEntryKey } from "./peer-repos";
 import { keyOf as treeKeyOf, selectById } from "./test-tree-keys";
-import { MIN_TERMINAL_WIDTH, REMOTE_READ_ONLY_NOTICE, REMOTE_RIGHT_PANE_TEXT } from "./dashboard";
+import { installDashboardInput, resizeDashboard, MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, REMOTE_READ_ONLY_NOTICE, REMOTE_RIGHT_PANE_TEXT } from "./dashboard";
 import { footerHints, footerShows, rowAllowsKey } from "./action-table";
 import { remoteAgentHandle } from "./agent-handle";
 import { remoteRowAccess } from "./row-access";
 import { BOLD, DIM, DIM_GRAY, GREEN, ITALIC, RED, RESET, REVERSE, YELLOW } from "./colors";
 import { setSandboxedProcessOverride } from "../sandbox-detect";
-import { getStateColors } from "./color-scheme";
+import { getStateColors, resetColorScheme, setupColorSchemeDetection } from "./color-scheme";
 import * as settings from "../config";
 import * as agentActions from "./agent-actions";
 import * as ghostty from "../ghostty";
@@ -4950,6 +4950,12 @@ describe("Minimum terminal size (G-11)", () => {
     expect(stripAnsi(lines[0]!)).toContain("Terminal too small");
   });
 
+  test.each([40, 18, 8])("shows the minimum dimensions in a %i-column terminal", (width) => {
+    const [warning] = dashboard.render(width);
+    expect(stripAnsi(warning!)).toContain("140×24");
+    expect(visibleWidth(warning!)).toBeLessThanOrEqual(width);
+  });
+
   test("renders normally at exactly 140x24 (boundary)", () => {
     Object.defineProperty(process.stdout, "rows", { value: 24, writable: true, configurable: true });
     const lines = dashboard.render(140);
@@ -4962,6 +4968,108 @@ describe("Minimum terminal size (G-11)", () => {
     const lines = dashboard.render(160);
     expect(lines.length).toBeGreaterThan(1);
     expect(stripAnsi(lines[0]!)).toContain("ib");
+  });
+
+  function setupInput(write?: (data: string) => void) {
+    const terminal = overlayTui(MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT, write);
+    const onQuit = mock(() => {});
+    const onSchemeChange = mock(() => {});
+    const colorDetection = setupColorSchemeDetection(onSchemeChange, () => {});
+    dashboard.setTui(terminal.tui);
+    installDashboardInput(terminal.tui, {
+      onInput: (data) => dashboard.handleInput(data),
+      onQuit,
+      filterTerminalResponse: colorDetection.inputFilter,
+      typePickerKeyboard: new TypePickerKeyboard({ kittyProtocolActive: true, write() {} }, () => false),
+    });
+    return { ...terminal, onQuit, onSchemeChange };
+  }
+
+  test.each([
+    [MIN_TERMINAL_WIDTH - 1, MIN_TERMINAL_HEIGHT],
+    [MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT - 1],
+  ])("drops dashboard shortcuts at %i×%i until the terminal fits again", (columns, rows) => {
+    const { resize, sendInput } = setupInput();
+    resize(columns, rows);
+    sendInput("?");
+    expect(dashboard.dialog).toBeNull();
+
+    resize(MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT);
+    expect(dashboard.dialog).toBeNull();
+    sendInput("?");
+    expect(dashboard.dialog?.type).toBe("help");
+  });
+
+  test("paints the warning over an open dialog after a height-only shrink and restores the draft", async () => {
+    const writes: string[] = [];
+    const { tui, resize, sendInput } = setupInput((data) => writes.push(data));
+    async function paintedRows(height: number): Promise<string[]> {
+      await new Promise<void>((resolve) => process.nextTick(resolve));
+      const frame = writes.findLast((data) => data.startsWith("\x1b[?2026h"));
+      writes.length = 0;
+      expect(frame).toBeDefined();
+      return stripAnsi(frame!.replace(/\x1b\[\?2026[hl]/g, "")).split("\r\n").slice(-height);
+    }
+    function resizeTo(rows: number): void {
+      Object.defineProperty(process.stdout, "rows", { value: rows, writable: true, configurable: true });
+      resize(MIN_TERMINAL_WIDTH, rows);
+      resizeDashboard(tui, dashboard);
+    }
+    const onSubmit = mock(() => {});
+    const prompt = "Name this agent";
+    tui.addChild(dashboard);
+    dashboard.showDialog({ type: "input", prompt, value: "draft", onSubmit });
+    resizeTo(MIN_TERMINAL_HEIGHT);
+    tui.start();
+    try {
+      expect((await paintedRows(MIN_TERMINAL_HEIGHT)).join("\n")).toContain(prompt);
+
+      resizeTo(12);
+      expect(await paintedRows(12)).toEqual(["[Terminal too small — resize to at least 140×24]"]);
+      sendInput("x");
+      sendInput("\x1b[120;1;120u");
+      sendInput("\x1b[200~pasted text\x1b[201~");
+      sendInput("\r");
+      sendInput("\x1b");
+      expect(dashboard.dialog).toMatchObject({ type: "input", value: "draft" });
+      expect(onSubmit).not.toHaveBeenCalled();
+
+      resizeTo(MIN_TERMINAL_HEIGHT);
+      expect((await paintedRows(MIN_TERMINAL_HEIGHT)).join("\n")).toContain(prompt);
+      sendInput("\x1b[33;1;33u");
+      sendInput("\r");
+      expect(onSubmit).toHaveBeenCalledWith("draft!");
+    } finally {
+      tui.stop();
+    }
+  });
+
+  test("keeps quit and Ghostty terminal replies available below the minimum", () => {
+    const { tui, resize, sendInput, onQuit, onSchemeChange } = setupInput();
+    const originalTerm = process.env.TERM_PROGRAM;
+    const originalCellDimensions = getCellDimensions();
+    try {
+      process.env.TERM_PROGRAM = "ghostty";
+      resetCapabilitiesCache();
+      resetColorScheme();
+      resize(MIN_TERMINAL_WIDTH - 1, MIN_TERMINAL_HEIGHT);
+      tui.start();
+      tui.stop(); // Keep the fake terminal from drawing while testing input dispatch.
+
+      sendInput("\x1b[6;21;11t");
+      expect(getCellDimensions()).toEqual({ widthPx: 11, heightPx: 21 });
+      sendInput("\x1b[?2031;2m");
+      expect(onSchemeChange).toHaveBeenCalledTimes(1);
+      sendInput("\x03");
+      sendInput("\x1b[99;5u");
+      expect(onQuit).toHaveBeenCalledTimes(2);
+    } finally {
+      if (originalTerm === undefined) delete process.env.TERM_PROGRAM;
+      else process.env.TERM_PROGRAM = originalTerm;
+      setCellDimensions(originalCellDimensions);
+      resetCapabilitiesCache();
+      resetColorScheme();
+    }
   });
 });
 
@@ -9994,19 +10102,18 @@ describe("idle render checks", () => {
 });
 
 /**
- * A real pi-tui TUI over an inert terminal. It is stopped, so the render
- * that showOverlay() schedules never reaches doRender() (which writes a
- * crash log under the real home on an over-width row); the test runs
- * compositeOverlays() itself — the exact step doRender takes between
- * render() and its width check. compositeOverlays is private in the typings.
+ * A real pi-tui TUI over an inert terminal, initially stopped. Layout tests
+ * call compositeOverlays() directly to inspect the rows without running
+ * doRender(), which writes a crash log under the real home on an over-width row.
  */
-function overlayTui(width: number, height: number): {
+function overlayTui(width: number, height: number, write: (data: string) => void = () => {}): {
   tui: TUI;
   composite: (lines: string[]) => string[];
   resize: (columns: number, rows: number) => void;
+  sendInput: (data: string) => void;
 } {
   const terminal = {
-    start() {}, stop() {}, async drainInput() {}, write() {},
+    start() {}, stop() {}, async drainInput() {}, write,
     get columns() { return width; }, get rows() { return height; },
     get kittyProtocolActive() { return false; },
     moveBy() {}, hideCursor() {}, showCursor() {},
@@ -10014,12 +10121,22 @@ function overlayTui(width: number, height: number): {
   };
   const tui = new TUI(terminal);
   tui.stop();
-  const internals = tui as unknown as { compositeOverlays(lines: string[], width: number, height: number): string[] };
+  const internals = tui as unknown as {
+    compositeOverlays(lines: string[], width: number, height: number): string[];
+    handleInput(data: string): void;
+  };
   return {
     tui,
     composite: (lines) => internals.compositeOverlays(lines, width, height),
     resize(columns, rows) { width = columns; height = rows; },
+    sendInput: (data) => internals.handleInput(data),
   };
+}
+
+/** Exercise the dialog renderer directly for geometry below the dashboard minimum. */
+function renderNarrowDialog(dashboard: DashboardComponent, width: number): string[] {
+  const { dialogOverlay } = dashboard as unknown as { dialogOverlay: { render(width: number): string[] } };
+  return dialogOverlay.render(width);
 }
 
 describe("tabs on screen under an overlay", () => {
@@ -10403,7 +10520,7 @@ describe("setup Peers tab", () => {
     test.each([12, 16])("40x%i shows publish scope, deletion and keys before accepting y", height => {
       const dashboard = makeDashboard();
       const service = new FakePeerService();
-      const { tui, composite } = overlayTui(40, height);
+      const { tui } = overlayTui(40, height);
       dashboard.setTui(tui);
       dashboard.setPeerService(service);
       dashboard.handleInput("I");
@@ -10411,7 +10528,7 @@ describe("setup Peers tab", () => {
       dashboard.handleInput("y");
       expect(service.publishAgentTypes).not.toHaveBeenCalled();
 
-      const screen = stripAnsi(composite(dashboard.render(40)).slice(-height).join("\n"));
+      const screen = stripAnsi(renderNarrowDialog(dashboard, 40).slice(-height).join("\n"));
       const prompt = screen.replace(/[│\s]+/g, " ");
       expect(prompt).toContain("Publish to all paired peers?");
       expect(prompt).toContain("Mirror ~/.itsybitsy/agent-types/*.md and the entire ~/.itsybitsy/ssh/.");
@@ -10425,12 +10542,12 @@ describe("setup Peers tab", () => {
     test("shrinking blocks confirmation before redraw and until the prompt fits again", () => {
       const dashboard = makeDashboard();
       const service = new FakePeerService();
-      const { tui, composite, resize } = overlayTui(40, 12);
+      const { tui, resize } = overlayTui(40, 12);
       dashboard.setTui(tui);
       dashboard.setPeerService(service);
       dashboard.handleInput("I");
       openConfirmation(dashboard);
-      const screen = (rows: number) => stripAnsi(composite(dashboard.render(40)).slice(-rows).join("\n"));
+      const screen = (rows: number) => stripAnsi(renderNarrowDialog(dashboard, 40).slice(-rows).join("\n"));
       expect(screen(12)).toContain("y: publish");
 
       resize(40, 8);
@@ -11254,7 +11371,7 @@ describe("setup Peers tab", () => {
     Object.defineProperty(process.stdout, "rows", { value: 24, writable: true, configurable: true });
     try {
       const dashboard = makeDashboard();
-      const { tui, composite } = overlayTui(40, 24);
+      const { tui } = overlayTui(40, 24);
       dashboard.setTui(tui);
       const service = new FakePeerService();
       const peers = Array.from({ length: 11 }, (_, i) => ({ id: i.toString(16).repeat(64), name: `peer-${i}`, pairedAt: "x" }));
@@ -11266,7 +11383,7 @@ describe("setup Peers tab", () => {
       const value = stage === "code-entry" ? "12" : "peer-0";
       dashboard.handleInput(value);
       dashboard.handleInput("\r");
-      const screen = composite(dashboard.render(40)).slice(-24).map(stripAnsi);
+      const screen = renderNarrowDialog(dashboard, 40).slice(-24).map(stripAnsi);
       const lines = screen.map(line => line.slice(1, -1).trim());
       const content = lines.join(" ");
       expect(content).toContain("0000000000  offline");
@@ -11293,7 +11410,7 @@ describe("setup Peers tab", () => {
     Object.defineProperty(process.stdout, "rows", { value: height, writable: true, configurable: true });
     try {
       const dashboard = makeDashboard();
-      const { tui, composite } = overlayTui(width, height);
+      const { tui } = overlayTui(width, height);
       dashboard.setTui(tui);
       const service = new FakePeerService();
       const peers = Array.from({ length: 11 }, (_, i) => ({ id: i.toString(16).repeat(64), name: "N".repeat(32), pairedAt: "x" }));
@@ -11302,7 +11419,7 @@ describe("setup Peers tab", () => {
       dashboard.setPeerService(service);
       dashboard.handleInput("I");
       dashboard.handleInput("abc");
-      const screen = composite(dashboard.render(width)).slice(-height).map(stripAnsi);
+      const screen = renderNarrowDialog(dashboard, width).slice(-height).map(stripAnsi);
       const start = screen.findIndex(line => line.startsWith("┌─ Peers "));
       const end = screen.indexOf("└" + "─".repeat(width - 2) + "┘");
       expect(start).toBeGreaterThanOrEqual(0);

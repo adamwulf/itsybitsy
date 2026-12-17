@@ -1564,10 +1564,10 @@ export function isReadOnlyPeerShellCommand(command: string): boolean {
   return basename(executable ?? "") === "ib" && verb === "peer" && isReadOnlyPeerCommand(args);
 }
 /**
- * `ib move --check` checks whether an agent can move between this machine
- * and a paired one (SPEC §20.4 "Moving agents"), and `--commits` carries its
- * commits there; moving itself is still to come. Human-only: no agent, not
- * even @system, may run it. The CLI also refuses any caller in tmux.
+ * `ib move` moves an agent between this machine and a paired one (SPEC
+ * §20.4 "Moving agents"); `--check` only checks, and `--commits` carries its
+ * commits. Human-only: no agent, not even @system, may run it. The CLI also
+ * refuses any caller in tmux.
  */
 const IB_MOVE_COMMANDS = new Set(["move"]);
 const IB_NUKE_COMMANDS = new Set(["nuke"]);
@@ -1812,7 +1812,7 @@ export async function checkIbCommandAccess(
   if (containsIbSubcommandInvocation(normalizedCommand, IB_MOVE_COMMANDS)) {
     return {
       decision: "deny",
-      reason: "Access denied: 'ib move' is a user-only command — it checks whether an agent can move between paired machines, and carries its commits. Ask the user to run it",
+      reason: "Access denied: 'ib move' is a user-only command — it moves an agent between paired machines. Ask the user to run it",
     };
   }
 

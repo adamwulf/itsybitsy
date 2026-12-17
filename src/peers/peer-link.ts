@@ -69,6 +69,10 @@ import {
   type BuiltBundle, type CarriedCommits, type MoveBundleHeader, type MoveBundleRequest,
 } from "./move-bundle";
 import { incomingCommitsRef, MAX_MOVE_BUNDLE_BYTES, OBJECT_ID as COMMIT_ID } from "./move-commits";
+import {
+  MAX_MOVE_PACK_BYTES, MOVE_EXPORT_OP, MOVE_IMPORT_OP, parseImportedAgent, parseMoveExportRequest, parseMoveImportHeader,
+  type ExportedAgent, type ImportedAgent, type MoveExportRequest, type MoveImportHeader,
+} from "./move-agent";
 import { MAX_USAGE_SNAPSHOT_BYTES, USAGE_SNAPSHOT_VERSION } from "../usage/snapshot";
 import { Pacer, type PaceOptions } from "../cooperative";
 import { isAgentDiffBase, isManagerRef, MAX_AGENT_DIFF_BYTES, type AgentDiff, type AgentDiffBase, type ManagerDiff } from "./agent-diff";
@@ -1515,6 +1519,82 @@ export function requestMoveBundleFetch(conn: PairConnection, request: MoveBundle
   });
 }
 
+/**
+ * Push a moved agent's pack to `machine` (SPEC §20.4 "Moving agents"): the
+ * frame header, the staged pack (file `0` in `filesDir`), then FIN. The
+ * receiver imports and rehires it, with progress markers and a receipt as a
+ * bundle push has. A refusal means nothing was rehired there; a reply lost
+ * after FIN leaves the outcome unknown.
+ */
+export function requestMoveImport(conn: PairConnection, header: MoveImportHeader, filesDir: string, machine: string, setTimer: Timer,
+  transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<ImportedAgent> {
+  if (closingBundleStreams.has(conn)) return Promise.reject(new Error(`A cancelled move with ${machine} is still closing; try again`));
+  const gone = new AbortController();
+  const verifyClient = transfer?.verifyClient && (() => {
+    try { transfer.verifyClient!(); } catch (err) { gone.abort(err); throw err; }
+  });
+  let finAttempted = false;
+  let receiptAfterFin = false;
+  return clientExchange(conn, encodeFrameHeader(header), payload => decodeReply(payload, {
+    successFirst: true,
+    success: reply => {
+      if (!receiptAfterFin || payload[0] !== BODY_RECEIVED[0] || reply.op !== MOVE_IMPORT_OP || reply.ok !== true) return NOT_SUCCESS;
+      const moved = parseImportedAgent(reply);
+      return moved ? { ...moved, message: cleanRemoteText(moved.message), warnings: moved.warnings.map(cleanRemoteText) } : NOT_SUCCESS;
+    },
+    refusal: reason => reason === "Malformed frame header" ? `${machine} runs an ib without moves; update ib there` : sendDiagnostic(reason),
+    malformed: "Malformed move-import reply",
+  }), {
+    ...transfer, verifyClient, signal: AbortSignal.any([...transfer?.signal ? [transfer.signal] : [], gone.signal]),
+    onFinAttempt: () => { finAttempted = true; },
+    onReplyStart: () => { receiptAfterFin = finAttempted; },
+    setTimer, filesDir, files: [{ size: header.size } as AttachmentEntry],
+    replyProgress: { byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 4, idleTimeoutMs: IDLE_TIMEOUT_MS },
+    unknownAfterFin: `outcome unknown — check ${machine}`,
+    onAbortedStream: abandonBundleStream(conn),
+  });
+}
+
+/**
+ * Ask `machine` to retire its agent and send its pack (SPEC §20.4 "Moving
+ * agents"), writing the body to `sink` as it arrives. A refusal before the
+ * body means the agent was not taken from there (or was rehired there again).
+ */
+export function requestMoveExport(conn: PairConnection, request: MoveExportRequest, sink: (chunk: Uint8Array) => Promise<void>,
+  machine: string, setTimer: Timer,
+  transfer?: Pick<OutgoingTransfer, "signal" | "onProgress" | "verifyClient"> & { onHeader?: (bytes: number) => void }): Promise<{ archiveKey: string; size: number }> {
+  if (closingBundleStreams.has(conn)) return Promise.reject(new Error(`A cancelled move with ${machine} is still closing; try again`));
+  const gone = new AbortController();
+  const verifyClient = transfer?.verifyClient && (() => {
+    try { transfer.verifyClient!(); } catch (err) { gone.abort(err); throw err; }
+  });
+  return clientExchange(conn, encodeJson({ op: MOVE_EXPORT_OP, ...request }), {
+    read: async (stream, options) => {
+      const prefix = await readHeaderBytes(stream, 4, options);
+      if (prefix[0] !== 0) {
+        const reason = await readBulkRefusal(stream, prefix, options, MOVE_EXPORT_OP);
+        throw new PeerErrorReply(reason === `unknown op "${MOVE_EXPORT_OP}"` ? `${machine} runs an ib without moves; update ib there` : reason);
+      }
+      const header = await decodeFrameHeader(stream, prefix, options);
+      if (!isObject(header) || header.op !== MOVE_EXPORT_OP) throw new PeerProtocolError("Malformed move-export header");
+      const { archiveKey, size, sha256 } = header;
+      if (typeof archiveKey !== "string" || !archiveKey.endsWith(`-${request.id}`) || !/^\d{8}-\d{6}-[a-zA-Z0-9_-]+$/.test(archiveKey) ||
+          typeof size !== "number" || !Number.isSafeInteger(size) || size < 1 || size > MAX_MOVE_PACK_BYTES ||
+          typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
+        throw new PeerProtocolError("Malformed move-export header");
+      }
+      transfer?.onHeader?.(size);
+      const digest = await streamFileBody(stream, size, sink, { ...options, onProgress: transfer?.onProgress });
+      if (digest !== sha256) throw new PeerProtocolError("The pack arrived damaged (SHA-256 mismatch)");
+      await requireSendFin(stream, options);
+      return { archiveKey, size };
+    },
+  }, {
+    setTimer, verifyClient, signal: AbortSignal.any([...transfer?.signal ? [transfer.signal] : [], gone.signal]),
+    onAbortedStream: abandonBundleStream(conn),
+  });
+}
+
 /** Deliver one push result on the trusted link. The recipient matches it to its own request. */
 export function requestMergePush(conn: PairConnection, result: MergePushNotification, setTimer: Timer, signal?: AbortSignal): Promise<void> {
   let bytes = encodeJson({ op: "merge-push", ...result });
@@ -2069,6 +2149,15 @@ export interface PeerResponderDeps {
   bundleAgentCommits?(request: MoveBundleRequest, signal: AbortSignal): Promise<BuiltBundle>;
   /** One bundle carried at a time, pushed in or fetched out, shared by all connections. */
   moveBundleSlot?: { busy: boolean };
+  /**
+   * A pushed pack of a moved agent (`receiveMoveImport` in move-agent.ts):
+   * its body read and checked, then the agent imported and rehired here while
+   * the pairing holds. Without it the frame is refused.
+   */
+  receiveMoveImport?(header: MoveImportHeader, body: Pick<PairStream, "read">, options: FileBodyOptions,
+    stillPaired: () => Promise<boolean>, received: () => Promise<void>, phaseDone: () => Promise<void>): Promise<ImportedAgent>;
+  /** Retire one of this machine's agents and pack it for a `move-export` (`exportForMove`). Without it the request is refused. */
+  exportForMove?(request: MoveExportRequest, signal: AbortSignal): Promise<ExportedAgent>;
   /** The right-pane reads' slots, shared by all connections served by this ib watch. Without it each connection counts its own. */
   rightPaneReads?: RightPaneReadSlots;
   setTimer(ms: number, fn: () => void): () => void;
@@ -2455,6 +2544,11 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
   "move-bundle-fetch": {
     serve: (request, context) => serveMoveBundleFetch(request, context),
   },
+  // `ib move` from the machine that would receive one of this machine's
+  // agents (SPEC §20.4 "Moving agents"): retire it here and stream its pack.
+  "move-export": {
+    serve: (request, context) => serveMoveExport(request, context),
+  },
   [USAGE_SCAN_OP]: {
     answer: async (request, { deps, signal }) => {
       if (Object.keys(request).length !== 1) throw new Error("Usage scan takes no remote options");
@@ -2742,7 +2836,8 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
       let stalledRead: Promise<Uint8Array> | undefined;
       let starting = false;
       let publishing = false;
-      let carrying = false;
+      /** The bundle op this request is, once its frame is read: failures are logged under it. */
+      let carrying: typeof MOVE_BUNDLE_OP | typeof MOVE_IMPORT_OP | null = null;
       let publishTransfer: ActiveTransfer | undefined;
       const readPeerName = async () => {
         const name = await deps.peerName(conn.remoteId);
@@ -2772,18 +2867,23 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           reply = encodeJson({ ok: true, id: await deps.startAgentWithFiles(header, conn.remoteId, readPeerName, reader, {
             ...receipt, filesReceived: () => writeWithProgress(stream, NEW_AGENT_FILES_RECEIVED, deps.setTimer),
           }) });
-        } else if (op === MOVE_BUNDLE_OP) {
+        } else if (op === MOVE_BUNDLE_OP || op === MOVE_IMPORT_OP) {
           // `ib move --commits` (SPEC §20.4 "Carrying commits"): one agent's
-          // commits as a bundle, stored here under the hidden ref.
-          carrying = true;
-          const header = parseMoveBundleHeader(frame);
-          if (!deps.receiveMoveBundle) throw new Error("Move bundles are unavailable");
+          // commits as a bundle, stored here under the hidden ref; or `ib move`
+          // ("Moving agents"): a moved agent's pack, imported and rehired here.
+          // Both hold the one bundle slot and report progress the same way.
+          const importing = op === MOVE_IMPORT_OP;
+          carrying = op;
+          const header = importing ? parseMoveImportHeader(frame) : parseMoveBundleHeader(frame);
+          if (importing ? !deps.receiveMoveImport : !deps.receiveMoveBundle) {
+            throw new Error(importing ? "Moving agents is unavailable" : "Move bundles are unavailable");
+          }
           const slot = deps.moveBundleSlot;
           if (slot.busy) throw new Error("busy, try again");
           slot.busy = true;
           deps.headerReaders?.delete(stream);
           const transfer = deps.transfers?.begin({
-            peerId: conn.remoteId, peerName: acceptedPeerName, op: MOVE_BUNDLE_OP, direction: "from", files: 1, bytes: header.size,
+            peerId: conn.remoteId, peerName: acceptedPeerName, op, direction: "from", files: 1, bytes: header.size,
           });
           // While the body arrives, a space now and then (JSON whitespace in
           // the reply) starts the sender's wait again: on a slow link the last
@@ -2827,29 +2927,36 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
             // The ref changes only while the pairing holds (receiveMoveBundle asks
             // right before). Once the body is in, a newline starts the sender's
             // wait again for the store.
-            const carried = await deps.receiveMoveBundle(header, reader,
-              { ...options, signal, onProgress: bytes => { transfer?.progress(bytes); mark(bytes); } },
-              async () => await readPeerName() !== null,
-              async () => {
+            const bodyOptions = { ...options, signal, onProgress: (bytes: number) => { transfer?.progress(bytes); mark(bytes); } };
+            const stillHeld = async () => await readPeerName() !== null;
+            const bodyIn = async () => {
                 await afterMarker();
                 try { await writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal); }
                 catch (err) {
                   await giveUp();
                   throw err;
                 }
-              },
-              // Between the store's phases, a space (JSON whitespace before the
-              // reply) starts the sender's wait again: each phase has its own 45 s.
-              async () => {
+              };
+            // Between the store's phases, a space (JSON whitespace before the
+            // reply) starts the sender's wait again: each phase has its own 45 s.
+            const phaseDone = async () => {
                 try { await writeWithProgress(stream, MOVE_BUNDLE_PROGRESS, deps.setTimer, signal); }
                 catch (err) {
                   await giveUp();
                   throw err;
                 }
-              });
-            transfer?.ok();
-            reply = encodeJson({ op: MOVE_BUNDLE_OP, ok: true, ...carried });
-            deps.log(`peer link: ${singleLine(acceptedPeerName)} carried the commits of ${header.id} into ${header.repo} (${carried.head.slice(0, 10)})`);
+              };
+            if (importing) {
+              const moved = await deps.receiveMoveImport!(header as MoveImportHeader, reader, bodyOptions, stillHeld, bodyIn, phaseDone);
+              transfer?.ok();
+              reply = encodeJson({ op: MOVE_IMPORT_OP, ok: true, ...moved });
+              deps.log(`peer link: ${singleLine(acceptedPeerName)} moved ${header.id} here, into ${header.repo}`);
+            } else {
+              const carried = await deps.receiveMoveBundle!(header as MoveBundleHeader, reader, bodyOptions, stillHeld, bodyIn, phaseDone);
+              transfer?.ok();
+              reply = encodeJson({ op: MOVE_BUNDLE_OP, ok: true, ...carried });
+              deps.log(`peer link: ${singleLine(acceptedPeerName)} carried the commits of ${header.id} into ${header.repo} (${carried.head.slice(0, 10)})`);
+            }
           } catch (err) {
             transfer?.failed(err);
             // The refusal follows a marker write still under way, never inside
@@ -2857,12 +2964,12 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
             // ends here, and frees the slot.
             await afterMarker().catch(() => {});
             if (markStalled) {
-              deps.log(`peer link: move-bundle from ${from} failed: The reply stream stalled`);
+              deps.log(`peer link: ${op} from ${from} failed: The reply stream stalled`);
               return;
             }
             if (!(err instanceof RefUpdateUnfinished)) throw err;
             // Not a refusal: the update may still land, so the reply says the outcome is unknown.
-            reply = encodeJson({ op: MOVE_BUNDLE_OP, ok: false, unknown: true, reason: sendDiagnostic(err.message) });
+            reply = encodeJson({ op, ok: false, unknown: true, reason: sendDiagnostic(err.message) });
             deps.log(`peer link: move-bundle from ${from} left its ref update running: ${err.message}`);
           } finally { slot.busy = false; }
         } else if (op === AGENT_TYPE_PUBLISH_OP) {
@@ -2913,7 +3020,7 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
         const reason = sendDiagnostic(errorDetail(err));
         if (starting) deps.log(`peer link: new-agent from ${from} failed: ${reason}`);
         if (publishing) deps.log(`peer link: agent type publish from ${from} failed: ${reason}`);
-        if (carrying) deps.log(`peer link: move-bundle from ${from} failed: ${reason}`);
+        if (carrying) deps.log(`peer link: ${carrying} from ${from} failed: ${reason}`);
         reply = encodeErrorReply(reason);
       }
       await sendReply(conn, stream, deps, reply, stopping, stalledRead);
@@ -3108,6 +3215,61 @@ async function serveMoveBundleFetch(request: PeerRequest, { conn, stream, deps, 
     if (held) slot.busy = false;
     await handle?.close().catch(() => {});
     await bundle?.cleanup().catch(err => deps.log(`peer link: could not remove a move bundle: ${errorDetail(err)}`));
+  }
+}
+
+/**
+ * Serve a `move-export`: retire one of this machine's agents and stream its
+ * pack as a framed reply, holding the one bundle slot. A refusal before the
+ * reply's first byte is an error reply; an export that failed after the
+ * retirement has rehired the agent here already. A reply that cannot be
+ * written rehires it here too: the requester cannot have it.
+ */
+async function serveMoveExport(request: PeerRequest, { conn, stream, deps, from, peerName, stillPaired, signal }: PeerOpContext): Promise<void> {
+  let exported: ExportedAgent | undefined;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  let transfer: ActiveTransfer | undefined;
+  let writing = false;
+  let held = false;
+  const slot = (deps as ServedDeps).moveBundleSlot;
+  try {
+    const parsed = parseMoveExportRequest(request);
+    if (!deps.exportForMove) throw new Error("Moving agents is unavailable");
+    if (slot.busy) throw new Error("busy, try again");
+    slot.busy = held = true;
+    // The retirement changes this machine: only for a machine still paired.
+    if (await stillPaired() === null) return;
+    exported = await deps.exportForMove(parsed, signal);
+    const body = { handle: handle = await open(exported.file, "r"), size: exported.size };
+    if (await stillPaired() === null) throw new Error("Machine is no longer paired");
+    writing = true;
+    const options = { signal, setTimer: deps.setTimer };
+    await waitForIO(options, () => stream.setPriority(ATTACHMENT_BODY_PRIORITY));
+    transfer = deps.transfers?.begin({
+      peerId: conn.remoteId, peerName: peerName || null, op: MOVE_EXPORT_OP, direction: "to", files: 1, bytes: exported.size, endsAtLastWrite: true,
+    });
+    await writeWithProgress(stream, encodeFrameHeader({ op: MOVE_EXPORT_OP, archiveKey: exported.archiveKey, size: exported.size, sha256: exported.sha256 }),
+      deps.setTimer, signal);
+    await sendFileBody(body, stream, { ...options, onProgress: bytes => transfer?.progress(bytes) });
+    await waitForIO(options, () => stream.finish());
+    transfer?.ok();
+    deps.log(`peer link: ${singleLine(peerName)} took ${parsed.id} from ${parsed.repo} (archive ${exported.archiveKey})`);
+  } catch (err) {
+    // Retired here, but the pack did not go out whole: the agent stays here.
+    const restored = exported && await exported.restore().then(result => result.ok, () => false);
+    if (exported) deps.log(`peer link: move-export of ${exported.archiveKey} to ${from} failed; ${restored ? "rehired it here" : "it stays retired here"}`);
+    if (writing) {
+      transfer?.failed(err);
+      if (!await settledWithinGrace(stream.cancel(), deps)) closeQuietly(conn, PEER_CLOSE.error, "move export reply stalled");
+    } else if (await stillPaired() !== null) {
+      const reason = sendDiagnostic(errorDetail(err));
+      deps.log(`peer link: move-export from ${from} failed: ${reason}`);
+      await sendReply(conn, stream, deps, encodeErrorReply(reason));
+    }
+  } finally {
+    if (held) slot.busy = false;
+    await handle?.close().catch(() => {});
+    await exported?.cleanup().catch(() => {});
   }
 }
 

@@ -34,6 +34,8 @@ export const MAX_MOVE_CHECK_LINE_CHARS = 300;
 export const MOVE_CHECK_NOT_RUNNING = "Moving agents needs ib watch running on this machine";
 /** A move check whose ib watch here stopped after taking it (recovery, or a shutdown). */
 export const MOVE_CHECK_INTERRUPTED = "ib watch stopped during the move check";
+/** This machine's ib watch stopped while it moved an agent: check both machines for it. */
+export const MOVE_AGENT_INTERRUPTED = "ib watch stopped while moving the agent; check both machines for it (ib rehire restores it where it is retired)";
 /** This machine's ib watch stopped while it carried commits: the receiving machine may have them already. */
 export const MOVE_COMMITS_INTERRUPTED = "ib watch stopped while carrying commits; the receiving machine may already have them";
 /** Ids, nicknames and type names are file and directory names here: at most 255 characters. */

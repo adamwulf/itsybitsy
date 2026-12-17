@@ -8,9 +8,14 @@ import { encodeClaudeProjectPath } from "../claude-project-name";
 import type { IbCommandResult } from "../ib-commands";
 import * as runtimeNames from "../runtime-names";
 import type { PathsConfig, SandboxConfig } from "../sandbox";
+import { isStoredRepoName } from "../registry";
 import { isValidAgentId } from "../validation";
 import { hashFile } from "./attachment-manifest";
-import { bundleScratch, registeredRepo, removeScratch, withinPhaseDeadline, writeWhole, type MoveBundleDeps } from "./move-bundle";
+import {
+  bundleScratch, prepareScratch, receiveBundleFile, registeredRepo, removeScratch, withinPhaseDeadline, writeWhole,
+  type FileBodyStream, type MoveBundleDeps,
+} from "./move-bundle";
+import type { FileBodyOptions } from "./send-frame";
 import {
   createAgentBundle, hasCommit, incomingCommitsRef, isAncestor, keepIncomingRef, OBJECT_ID, storeAgentBundle,
 } from "./move-commits";
@@ -23,6 +28,9 @@ import {
  * machine, puts the Claude session where Claude looks for it, and rehires the
  * agent from that archive.
  */
+
+export const MOVE_IMPORT_OP = "move-import";
+export const MOVE_EXPORT_OP = "move-export";
 
 /** The largest pack a move carries: the archive's files and its bundle together. */
 export const MAX_MOVE_PACK_BYTES = 512 * 1024 * 1024;
@@ -259,7 +267,8 @@ export async function exportForMove(request: MoveExportRequest, deps: MoveAgentD
       const created = await createAgentBundle(deps.run, repo.path, agent.id, request.shared, bundleFile, signal, manifest.headRef);
       bundled = !created.empty;
     }
-    const file = join(dir, "pack");
+    // File `0`: the peer link streams a staged body by its index.
+    const file = join(dir, "0");
     const from = { machine: await deps.machineName(), worktree: join(runtimeNames.agentDir(repo.path, agent.id), "repo") };
     const { size } = await packArchive(archive.archiveDir, bundled ? bundleFile : null,
       { agentId: agent.id, archiveKey: archive.archiveKey, from }, file);
@@ -272,15 +281,82 @@ export async function exportForMove(request: MoveExportRequest, deps: MoveAgentD
     if (dir) void removeScratch(dir);
     const restored = await restore().catch(() => null);
     const message = err instanceof Error ? err.message : String(err);
+    // Said of the machine it was on, which may be the other end of the link.
     throw new Error(restored?.ok
-      ? `${message}; ${agent.id} was rehired on this machine`
-      : `${message}; ${agent.id} is retired on this machine: ib rehire ${agent.id} restores it`);
+      ? `${message}; ${agent.id} was rehired where it was`
+      : `${message}; ${agent.id} is retired where it was: ib rehire ${agent.id} there restores it`);
   }
 }
 
 // ── The machine that receives it ─────────────────────────────────────────────
 
 export interface MoveImportRequest { repo: string; id: string; archiveKey: string; shared: string }
+
+/** The frame header of a pushed pack: its body follows, `size` bytes with this SHA-256. */
+export interface MoveImportHeader extends MoveImportRequest { op: typeof MOVE_IMPORT_OP; size: number; sha256: string }
+
+const isRepoName = (value: unknown): value is string => isStoredRepoName(value) && !value.includes("\0");
+const isAgentId = (value: unknown): value is string => typeof value === "string" && value.length <= 255 && isValidAgentId(value);
+const isCommit = (value: unknown): value is string => typeof value === "string" && OBJECT_ID.test(value);
+
+/** A move the CLI hands to this machine's ib watch: push this machine's agent, or pull the paired machine's. */
+export type MoveAgentRequest = MoveExportRequest & { direction: "push" | "pull" };
+
+export function parseMoveAgentRequest(raw: Record<string, unknown>): MoveAgentRequest {
+  const { direction } = raw;
+  if (direction !== "push" && direction !== "pull") throw new Error("Unknown move direction");
+  return { direction, ...parseMoveExportRequest(raw) };
+}
+
+/** A `move-export` request, from the link or the CLI's handoff. */
+export function parseMoveExportRequest(raw: Record<string, unknown>): MoveExportRequest {
+  const { repo, id, shared } = raw;
+  if (!isRepoName(repo)) throw new Error("Invalid repo registry name");
+  if (!isAgentId(id)) throw new Error("Invalid agent id");
+  if (!isCommit(shared)) throw new Error("Invalid shared commit");
+  return { repo, id, shared };
+}
+
+/** A pushed pack's header, every field checked before any body is read. */
+export function parseMoveImportHeader(value: unknown): MoveImportHeader {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Malformed move-import header");
+  const raw = value as Record<string, unknown>;
+  const { op, archiveKey, size, sha256 } = raw;
+  const request = parseMoveExportRequest(raw);
+  if (op !== MOVE_IMPORT_OP || !isArchiveKey(archiveKey, request.id) || typeof size !== "number" || !Number.isSafeInteger(size) ||
+      size < 1 || size > MAX_MOVE_PACK_BYTES || typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
+    throw new Error("Malformed move-import header");
+  }
+  return { op, ...request, archiveKey, size, sha256 };
+}
+
+/** What a move reports, as a reply or the handoff's output gives it; null when malformed. */
+export function parseImportedAgent(raw: Record<string, unknown>): ImportedAgent | null {
+  const { message, resumed, warnings } = raw;
+  if (typeof message !== "string" || typeof resumed !== "boolean" || !Array.isArray(warnings) ||
+      !warnings.every(line => typeof line === "string")) return null;
+  return { message, resumed, warnings: warnings as string[] };
+}
+
+/**
+ * The receiving machine's side of a push: the header's repo must be
+ * registered here once; the pack is checked, `received` is called (the
+ * sender's wait then starts again), and the agent is imported and rehired
+ * only while the pairing still holds. `phaseDone` runs between the import's
+ * phases, as for a bundle.
+ */
+export async function receiveMoveImport(header: MoveImportHeader, body: FileBodyStream, options: FileBodyOptions,
+  stillPaired: () => Promise<boolean>, deps: MoveAgentDeps, received?: () => Promise<void>,
+  phaseDone?: () => Promise<void>): Promise<ImportedAgent> {
+  const scratch = await prepareScratch(deps, header.repo, header.id, options.signal, options.setTimer);
+  return receiveBundleFile(scratch, header.size, header.sha256, body, options, async file => {
+    await received?.();
+    return importMovedAgent(file, header, deps, {
+      signal: options.signal, setTimer: options.setTimer, onPhase: phaseDone,
+      allowed: async () => { if (!await stillPaired()) throw new Error("Machine is no longer paired"); },
+    });
+  });
+}
 
 /** What a move left on the receiving machine. `resumed` false: rehired, but its session has to be resumed by hand. */
 export interface ImportedAgent { message: string; resumed: boolean; warnings: string[] }
@@ -291,7 +367,11 @@ export interface ImportedAgent { message: string; resumed: boolean; warnings: st
  * agent exists here.
  */
 export async function importMovedAgent(packFile: string, request: MoveImportRequest, deps: MoveAgentDeps,
-  options: { signal?: AbortSignal; setTimer?: (ms: number, callback: () => void) => () => void; allowed?: () => Promise<void> } = {}): Promise<ImportedAgent> {
+  options: {
+    signal?: AbortSignal; setTimer?: (ms: number, callback: () => void) => () => void; allowed?: () => Promise<void>;
+    /** Called between the import's phases (storing the commits, then the rehire): each has its own wait. */
+    onPhase?: () => unknown;
+  } = {}): Promise<ImportedAgent> {
   const { signal } = options;
   const allowed = options.allowed ?? (async () => {});
   const repo = await registeredRepo(deps, request.repo, signal);
@@ -371,6 +451,7 @@ export async function importMovedAgent(packFile: string, request: MoveImportRequ
     await writeFile(join(unpacked, "meta.json"), JSON.stringify(rewritten, null, 2) + "\n");
     await writeFile(join(unpacked, "retirement.json"), JSON.stringify(rewrittenManifest, null, 2) + "\n");
 
+    await options.onPhase?.();
     await allowed();
     signal?.throwIfAborted();
     if (manifest.worktree) {
@@ -410,3 +491,29 @@ async function dropIncomingRef(deps: Pick<MoveAgentDeps, "run">, repoPath: strin
   await deps.run(["git", "-c", "core.hooksPath=/dev/null", "-C", repoPath, "update-ref", "-d", ref, kept]).catch(() => {});
 }
 
+
+/** This machine's dependencies for a move, loaded on use: retiring and rehiring pull in most of ib. */
+export async function localMoveAgentDeps(): Promise<MoveAgentDeps> {
+  const [{ localMoveCheckDeps }, ib, lifecycle, { readMachineName }, { getRepoId }, { userHome }, { sameRepoPath }] = await Promise.all([
+    import("./move-check"), import("../ib-commands"), import("../agent-lifecycle"), import("../machine-name"), import("../repo-id"),
+    import("../home"), import("../repo-identity"),
+  ]);
+  const check = await localMoveCheckDeps();
+  return {
+    listRepos: check.listRepos,
+    resolveAgent: check.resolveAgent,
+    run: check.run,
+    retire: agent => ib.retireAgent(agent),
+    rehire: (id, opts) => ib.rehireAgent(id, opts),
+    findArchives: lifecycle.findRetiredAgentArchives,
+    machineName: readMachineName,
+    repoId: getRepoId,
+    derivePolicy: ib.deriveTypePolicy,
+    claudeHome: () => process.env.CLAUDE_CONFIG_DIR || join(userHome(), ".claude"),
+    notify: async (id, repoPath, text) => {
+      const repo = (await check.listRepos()).find(entry => sameRepoPath(entry.path, repoPath));
+      const { agent } = repo ? await check.resolveAgent(id, repo) : { agent: null };
+      if (agent) await ib.sendMessage(agent, text);
+    },
+  };
+}

@@ -75,10 +75,14 @@ import { finishRecovery, sweepDiffCopies, sweepOutgoingDirectories } from "./tra
 
 import { createPeerOutboxPoll, type pollPeerOutbox } from "./peer-outbox";
 import type { AttachmentEntry, SendHeader } from "./send-frame";
-import { PEER_CLOSE, cleanRemoteText, closeQuietly, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestMergePush, requestMoveBundle, requestMoveBundleFetch, requestMoveCheck, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
-import { acceptMoveCheck, localMoveCheckDeps, MOVE_COMMITS_INTERRUPTED, type MoveCheckDeps, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
+import { PEER_CLOSE, PeerErrorReply, cleanRemoteText, closeQuietly, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestMergePush, requestMoveBundle, requestMoveBundleFetch, requestMoveCheck, requestMoveExport, requestMoveImport, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
 import {
-  bundleAgentCommits, MOVE_BUNDLE_FETCH_OP, MOVE_BUNDLE_OP, pullAgentBundle, receiveMoveBundle,
+  exportForMove, importMovedAgent, localMoveAgentDeps, MOVE_EXPORT_OP, MOVE_IMPORT_OP, receiveMoveImport,
+  type ImportedAgent, type MoveAgentDeps, type MoveAgentRequest, type MoveExportRequest,
+} from "./move-agent";
+import { acceptMoveCheck, localMoveCheckDeps, MOVE_AGENT_INTERRUPTED, MOVE_COMMITS_INTERRUPTED, type MoveCheckDeps, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
+import {
+  bundleAgentCommits, MOVE_BUNDLE_FETCH_OP, MOVE_BUNDLE_OP, prepareScratch, pullAgentBundle, receiveMoveBundle, removeScratch, writeWhole,
   type CarriedCommits, type MoveBundleDeps, type MoveBundleRequest, type MoveCommitsRequest,
 } from "./move-bundle";
 import type { RemoteSnapshotReply } from "./remote-snapshot";
@@ -217,6 +221,8 @@ export interface PeerServiceDeps {
   moveCheck?: () => Promise<MoveCheckDeps>;
   /** Carrying an agent's commits as a bundle (move-bundle.ts), made per request. Without it both bundle ops are refused. */
   moveBundles?: () => Promise<MoveBundleDeps>;
+  /** Moving an agent (move-agent.ts), made per request. Without it both move ops are refused. */
+  moveAgents?: () => Promise<MoveAgentDeps>;
   remoteQuestions?: RemoteQuestionDeps;
   remotePermissions?: RemotePermissionDeps;
   /** [Send Esc] from a paired dashboard on this machine's agents (SPEC §20.4 "Remote Esc"). */
@@ -285,6 +291,7 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
     },
     moveCheck: localMoveCheckDeps,
     moveBundles: localMoveCheckDeps,
+    moveAgents: localMoveAgentDeps,
     remoteQuestions: { listRepos, acknowledgeQuestion, notice },
     remotePermissions: { listRepos, effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, notice },
     remoteEsc: { listRepos, sendTmuxEscape, prepareCoordinatorEscape: () => prepareCoordinatorEscape(IB_COORDINATOR_SESSION, machine, log), notice },
@@ -1289,6 +1296,94 @@ export class PeerService {
     } finally { slot.busy = false; }
   }
 
+  /**
+   * Move an agent to or from paired machine `peerId`, for the CLI's handoff
+   * (SPEC §20.4 "Moving agents"): retire and pack this machine's agent and
+   * push it there, or take the paired machine's agent and rehire it here.
+   * A move that did not land rehires the agent where it was, when nothing
+   * says it may have landed.
+   */
+  async moveAgent(peerId: string, request: MoveAgentRequest,
+    transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<ImportedAgent> {
+    const name = await this.peerName(peerId);
+    transfer?.signal?.throwIfAborted();
+    if (name === null) throw new Error("Machine is no longer paired");
+    const machine = cleanPeerName({ id: peerId, name });
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error(`${machine} is disconnected`);
+    if (!this.deps.moveAgents) throw new Error("Moving agents is unavailable");
+    const slot = this.moveBundleSlot;
+    if (slot.busy) throw new Error("Another carry of commits or move is running in this ib watch; try again");
+    slot.busy = true;
+    const dropped = connectionGone(conn, machine);
+    const moving = { ...transfer, signal: transfer?.signal ? AbortSignal.any([transfer.signal, dropped]) : dropped };
+    try {
+      const deps = await this.deps.moveAgents();
+      const { direction, ...wanted } = request;
+      if (direction === "pull") return await this.pullMovedAgent(peerId, name, machine, conn, wanted, deps, moving);
+      const exported = await exportForMove(wanted, deps, moving.signal);
+      try {
+        const header = { op: MOVE_IMPORT_OP, ...wanted, archiveKey: exported.archiveKey, size: exported.size, sha256: exported.sha256 } as const;
+        return await this.transfers.track({ peerId, peerName: name, op: MOVE_IMPORT_OP, direction: "to", files: 1, bytes: exported.size },
+          progress => requestMoveImport(conn, header, exported.dir, machine, this.deps.setTimer, reportingTo(progress, moving)));
+      } catch (err) {
+        const why = err instanceof Error ? err.message : String(err);
+        // After FIN it may have landed there: then it must not be rehired here too.
+        if (why.startsWith("outcome unknown")) {
+          throw new Error(`${why}: ${wanted.id} is retired here; if it is not on ${machine}, ib rehire ${wanted.id} here restores it`, { cause: err });
+        }
+        const restored = await exported.restore().then(result => result.ok, () => false);
+        throw new Error(`${why}; ${restored ? `${wanted.id} was rehired here` : `${wanted.id} is retired here: ib rehire ${wanted.id} restores it`}`, { cause: err });
+      } finally {
+        void exported.cleanup();
+      }
+    } catch (err) {
+      if (this.shuttingDown || stoppedHere(err)) throw new Error(MOVE_AGENT_INTERRUPTED, { cause: err });
+      throw err;
+    } finally { slot.busy = false; }
+  }
+
+  /** The pull half of {@link moveAgent}: the paired machine's pack, imported and rehired here. */
+  private async pullMovedAgent(peerId: string, name: string, machine: string, conn: PairConnection, wanted: MoveExportRequest,
+    deps: MoveAgentDeps, transfer: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<ImportedAgent> {
+    await transfer.verifyClient?.();
+    const scratch = await prepareScratch(deps, wanted.repo, wanted.id, transfer.signal, this.deps.setTimer);
+    let fetched: { archiveKey: string; size: number } | undefined;
+    let active: ActiveTransfer | undefined;
+    try {
+      try {
+        fetched = await requestMoveExport(conn, wanted, chunk => writeWhole(scratch.handle, chunk), machine, this.deps.setTimer, {
+          signal: transfer.signal, verifyClient: transfer.verifyClient,
+          onHeader: bytes => {
+            active = this.transfers.begin({ peerId, peerName: name, op: MOVE_EXPORT_OP, direction: "from", files: 1, bytes });
+            transfer.onProgress?.(0);
+          },
+          onProgress: bytes => { active?.progress(bytes); transfer.onProgress?.(bytes); },
+        });
+      } finally { await scratch.handle.close(); }
+      active?.ok();
+      transfer.onProgress?.(0);
+      return await importMovedAgent(scratch.file, { ...wanted, archiveKey: fetched.archiveKey }, deps, {
+        signal: transfer.signal, setTimer: this.deps.setTimer, onPhase: () => transfer.onProgress?.(0),
+        allowed: async () => {
+          if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
+          await transfer.verifyClient?.();
+          transfer.signal?.throwIfAborted();
+        },
+      });
+    } catch (err) {
+      active?.failed(err);
+      // A refusal before the pack: the paired machine kept its agent, or rehired it there itself.
+      if (!fetched && err instanceof PeerErrorReply) throw err;
+      const why = err instanceof Error ? err.message : String(err);
+      const restored = await this.runRemoteLifecycle(peerId, { action: "rehire", id: wanted.id, repo: wanted.repo }, "handoff")
+        .then(() => true, () => false);
+      throw new Error(`${why}; ${restored ? `${wanted.id} was rehired on ${machine}` : `${wanted.id} may be retired on ${machine}: ib rehire ${machine}/${wanted.id} restores it`}`, { cause: err });
+    } finally {
+      void removeScratch(scratch.dir);
+    }
+  }
+
   /** The pull half of {@link carryMoveCommits}: the paired machine's bundle, stored here once the CLI, the claim and the pairing still hold. */
   private async pullMoveCommits(peerId: string, name: string, machine: string, conn: PairConnection, wanted: MoveBundleRequest,
     deps: MoveBundleDeps, transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<CarriedCommits> {
@@ -1735,7 +1830,11 @@ export class PeerService {
           }).then(reply => JSON.stringify(reply)),
           (peer, request, transfer) => this.carryMoveCommits(peer, request, {
             ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
-          }).then(carried => JSON.stringify(carried))));
+          }).then(carried => JSON.stringify(carried)),
+          undefined,
+          (peer, request, transfer) => this.moveAgent(peer, request, {
+            ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
+          }).then(moved => JSON.stringify(moved))));
         const scanPoll = poll.pollUsageScans;
         if (scanPoll) dispatch(scanDispatches, 1, finished => scanPoll(
           (peer, transfer) => this.scanPeerUsage(peer, {
@@ -1811,6 +1910,9 @@ export class PeerService {
             receiveMoveBundle(header, body, options, stillPaired, await this.deps.moveBundles!(), received, phaseDone)),
           bundleAgentCommits: this.deps.moveBundles && (async (request, signal) =>
             bundleAgentCommits(request, await this.deps.moveBundles!(), signal, this.deps.setTimer)),
+          receiveMoveImport: this.deps.moveAgents && (async (header, body, options, stillPaired, received, phaseDone) =>
+            receiveMoveImport(header, body, options, stillPaired, await this.deps.moveAgents!(), received, phaseDone)),
+          exportForMove: this.deps.moveAgents && (async (request, signal) => exportForMove(request, await this.deps.moveAgents!(), signal)),
           notifyMergePush: (peerId, result, signal) => this.notifyMergePush(peerId, result, signal),
           receiveMergePush: (peerId, result) => this.acceptMergePush(peerId, result),
           acknowledgeQuestion: this.deps.remoteQuestions && ((repo, id, readPeerName) =>

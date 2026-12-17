@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "fs/promises";
+import { lstat, mkdir, mkdtemp, open, readFile, readlink, realpath, rm, symlink, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { findRetiredAgentArchives } from "../agent-lifecycle";
@@ -8,7 +8,9 @@ import { encodeClaudeProjectPath } from "../claude-project-name";
 import type { IbCommandResult } from "../ib-commands";
 import type { RepoEntry } from "../registry";
 import * as runtimeNames from "../runtime-names";
-import { exportForMove, importMovedAgent, packArchive, unpackArchive, type MoveAgentDeps } from "./move-agent";
+import { exportForMove, importMovedAgent, MOVE_IMPORT_OP, packArchive, receiveMoveImport, unpackArchive, type MoveAgentDeps } from "./move-agent";
+import { PEER_CLOSE, PeerErrorReply, requestMoveExport, requestMoveImport, serveTrustedConnection } from "./peer-link";
+import { createFakeClock, createMemoryLink } from "./test-pair-transport";
 import { incomingCommitsRef, type RunCommand } from "./move-commits";
 
 // Each test runs dozens of git commands: on a loaded machine that takes longer than bun's 5 s default.
@@ -201,8 +203,107 @@ describe("moving an agent", () => {
       const a = depsFor(source, "laptop-a", join(dir, "claude-a"));
       // A shared commit the agent's history does not have: the bundle cannot be built.
       await expect(exportForMove({ repo: "app", id: "worker-1", shared: "e".repeat(40) }, a.deps))
-        .rejects.toThrow(`Commit eeeeeeeeee is not in the history of ${runtimeNames.retiredHeadRef(KEY)}; worker-1 was rehired on this machine`);
+        .rejects.toThrow(`Commit eeeeeeeeee is not in the history of ${runtimeNames.retiredHeadRef(KEY)}; worker-1 was rehired where it was`);
       expect(a.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: source, archiveKey: KEY } }]);
     } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("moving an agent over the trusted link", () => {
+  const ID_A = "a1".repeat(32);
+  const ID_B = "b2".repeat(32);
+
+  /** B serves the trusted ALPN with move deps over its copy of `app`. */
+  function serve(fixture: Fixture) {
+    const link = createMemoryLink(ID_A, ID_B);
+    const clock = createFakeClock();
+    const logs: string[] = [];
+    const done = serveTrustedConnection(link.b, {
+      setTimer: clock.setTimer, now: clock.now, peerName: async () => "Alice",
+      snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+      receiveMoveImport: (header, body, options, stillPaired, received, phaseDone) =>
+        receiveMoveImport(header, body, options, stillPaired, fixture.deps, received, phaseDone),
+      exportForMove: (request, signal) => exportForMove(request, fixture.deps, signal),
+      log: line => logs.push(line),
+    });
+    return { link, clock, logs, done };
+  }
+
+  test("a pushed pack is imported and the agent rehired on the receiving machine", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-link-")));
+    const { source, target, main } = await machines(dir);
+    const a = depsFor(source, "laptop-a", join(dir, "claude-a"));
+    const b = depsFor(target, "laptop-b", join(dir, "claude-b"));
+    const side = serve(b);
+    try {
+      const exported = await exportForMove({ repo: "app", id: "worker-1", shared: main[1]! }, a.deps);
+      try {
+        const moved = await requestMoveImport(side.link.a, {
+          op: MOVE_IMPORT_OP, repo: "app", id: "worker-1", shared: main[1]!, archiveKey: KEY, size: exported.size, sha256: exported.sha256,
+        }, exported.dir, "laptop-b", side.clock.setTimer);
+        expect(moved).toEqual({ message: "Rehired agent: worker-1", resumed: true, warnings: [] });
+      } finally { await exported.cleanup(); }
+      expect(b.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: target, archiveKey: KEY } }]);
+      expect(side.logs).toContain("peer link: Alice moved worker-1 here, into app");
+    } finally {
+      side.link.a.close(PEER_CLOSE.done, "done");
+      await side.done;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a fetched pack is the paired machine's agent, retired there and streamed here", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-link-")));
+    const { source, target, main } = await machines(dir);
+    const a = depsFor(target, "laptop-a", join(dir, "claude-a"));
+    const b = depsFor(source, "laptop-b", join(dir, "claude-b"));
+    // B has the agent this time; A pulls it.
+    const side = serve(b);
+    try {
+      const pack = join(dir, "pulled");
+      const handle = await open(pack, "wx");
+      let fetched: { archiveKey: string; size: number };
+      try {
+        fetched = await requestMoveExport(side.link.a, { repo: "app", id: "worker-1", shared: main[1]! },
+          chunk => handle.write(chunk).then(() => {}), "laptop-b", side.clock.setTimer);
+      } finally { await handle.close(); }
+      expect(fetched.archiveKey).toBe(KEY);
+      expect(b.calls.retired).toEqual(["worker-1"]);
+      const moved = await importMovedAgent(pack, { repo: "app", id: "worker-1", archiveKey: KEY, shared: main[1]! }, a.deps);
+      expect(moved.resumed).toBe(true);
+      expect(a.calls.rehired).toEqual([{ id: "worker-1", opts: { repoPath: target, archiveKey: KEY } }]);
+      // An agent it does not have is refused before anything is retired.
+      await expect(requestMoveExport(side.link.a, { repo: "app", id: "worker-2", shared: main[1]! }, async () => {}, "laptop-b", side.clock.setTimer))
+        .rejects.toThrow(new PeerErrorReply("Agent not found: worker-2"));
+    } finally {
+      side.link.a.close(PEER_CLOSE.done, "done");
+      await side.done;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a machine whose ib has no moves is named as such, in both directions", async () => {
+    const link = createMemoryLink(ID_A, ID_B);
+    const clock = createFakeClock();
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-link-")));
+    try {
+      await writeFile(join(dir, "0"), "pack");
+      const pushed = requestMoveImport(link.a, { op: MOVE_IMPORT_OP, repo: "app", id: "worker-1", shared: "c".repeat(40), archiveKey: KEY, size: 4, sha256: "0".repeat(64) },
+        dir, "laptop-b", clock.setTimer).catch((err: Error) => err);
+      const far = await link.b.acceptBi();
+      await far.writeAll(new TextEncoder().encode(JSON.stringify({ op: "error", reason: "Malformed frame header" })));
+      await far.finish();
+      expect(await pushed).toEqual(new PeerErrorReply("laptop-b runs an ib without moves; update ib there"));
+      const fetched = requestMoveExport(link.a, { repo: "app", id: "worker-1", shared: "c".repeat(40) }, async () => {}, "laptop-b", clock.setTimer)
+        .catch((err: Error) => err);
+      const farFetch = await link.b.acceptBi();
+      await farFetch.readToEnd(4096);
+      await farFetch.writeAll(new TextEncoder().encode(JSON.stringify({ op: "error", reason: 'unknown op "move-export"' })));
+      await farFetch.finish();
+      expect(await fetched).toEqual(new PeerErrorReply("laptop-b runs an ib without moves; update ib there"));
+    } finally {
+      link.a.close(PEER_CLOSE.done, "done");
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -226,7 +226,7 @@ export function bundleAgentCommits(request: MoveBundleRequest, deps: MoveBundleD
  * SHA-256, and hand the file to `use` (then remove it). `body` ends at FIN
  * after it.
  */
-async function receiveBundleFile<T>({ dir, file, handle }: PreparedScratch, size: number, sha256: string, body: Pick<FileBodyStream, "read">,
+export async function receiveBundleFile<T>({ dir, file, handle }: PreparedScratch, size: number, sha256: string, body: Pick<FileBodyStream, "read">,
   options: FileBodyOptions, use: (file: string) => Promise<T>): Promise<T> {
   try {
     let digest: string;
@@ -242,14 +242,14 @@ async function receiveBundleFile<T>({ dir, file, handle }: PreparedScratch, size
 }
 
 /** A registered repo, a fresh scratch folder in it, and the bundle file there, open for writing. */
-interface PreparedScratch { repo: RepoEntry; dir: string; file: string; handle: FileHandle }
+export interface PreparedScratch { repo: RepoEntry; dir: string; file: string; handle: FileHandle }
 
 /**
  * The registered repo `name`, a fresh scratch folder in it and its bundle
  * file, within the phase deadline, so a stalled volume cannot hold the bundle
  * slot before the transfer starts; what is made after the deadline is removed.
  */
-function prepareScratch(deps: MoveBundleDeps, name: string, id: string, signal?: AbortSignal, setTimer?: Timer): Promise<PreparedScratch> {
+export function prepareScratch(deps: MoveBundleDeps, name: string, id: string, signal?: AbortSignal, setTimer?: Timer): Promise<PreparedScratch> {
   return withinPhaseDeadline(`Preparing for the commits of ${id}`, async stopping => {
     const repo = await registeredRepo(deps, name, stopping);
     const dir = await bundleScratch(repo.path);
@@ -296,7 +296,7 @@ async function storeAndKeep(deps: MoveBundleDeps, repo: RepoEntry, id: string, f
   return head;
 }
 
-type FileBodyStream = { read(limit: number): Promise<Uint8Array> };
+export type FileBodyStream = { read(limit: number): Promise<Uint8Array> };
 
 /** The hidden ref's update was still running when its wait ended: not a refusal, an unknown outcome. */
 export class RefUpdateUnfinished extends Error {}

@@ -83,7 +83,7 @@ import { InjectionContext } from "../types";
 import { getStateColors, setupColorSchemeDetection } from "./color-scheme";
 import { installExitDrain, openTerminalOutput, sameTerminalAsStdout } from "./terminal-writer";
 import { WatchTerminal } from "./watch-terminal";
-import { AgentTreeComponent, nextRepoFilter } from "./agent-tree";
+import { AgentTreeComponent, nextRepoFilter, SYSTEM_COORDINATOR_ID } from "./agent-tree";
 import { TeamsTreeComponent, flattenTeamsTree } from "./teams-tree";
 import { ChannelPaneComponent } from "./channel-pane";
 import { TeamLogPaneComponent } from "./team-log-pane";
@@ -661,13 +661,14 @@ class DialogOverlayComponent implements Component {
         const { outputLines, hasScrollIndicator } = renderTextareaBlock(dialog.buffer, innerWidth, dialog.focusedButton === "text");
         lines.push(...outputLines);
         if (hasScrollIndicator) { lines.push(`${DIM}↑${RESET}`); }
-        const sendLabel = dialog.focusedButton === "send" ? `${BOLD}${GREEN}[ Send ]${RESET}` : `[ Send ]`;
+        const submit = `[ ${dialog.submitLabel ?? "Send"} ]`;
+        const sendLabel = dialog.focusedButton === "send" ? `${BOLD}${GREEN}${submit}${RESET}` : submit;
         const cancelLabel = dialog.focusedButton === "cancel" ? `${BOLD}${GREEN}[ Cancel ]${RESET}` : `[ Cancel ]`;
         const leftSide = `  ${cancelLabel}   ${sendLabel}`;
-        if (dialog.onSendEsc) {
+        if (dialog.onSendEsc || canSchedule(dialog)) {
           const escLabel = dialog.focusedButton === "esc" ? `${BOLD}${GREEN}[ Send Esc ]${RESET}` : `[ Send Esc ]`;
           const schedule = dialog.focusedButton === "schedule" ? `${BOLD}${GREEN}[ Schedule ]${RESET}` : "[ Schedule ]";
-          const rightSide = canSchedule(dialog) ? `${schedule}   ${escLabel}` : escLabel;
+          const rightSide = [canSchedule(dialog) && schedule, dialog.onSendEsc && escLabel].filter(Boolean).join("   ");
           const start = Math.max(0, innerWidth - visibleWidth(rightSide) - 2);
           const gap = start - visibleWidth(leftSide);
           if (gap < 1) lines.push(leftSide);
@@ -1108,7 +1109,7 @@ export class DashboardComponent implements Component {
   repoCoordinatorInputField: InputFieldComponent;
   systemDashboard: SystemDashboardComponent;
   /** Which view to show in the main area when coordinator is selected */
-  coordinatorViewMode: "TMUX" | "DASHBOARD" = "TMUX";
+  coordinatorViewMode: "TMUX" | "DASHBOARD" | "SCHEDULED MESSAGES" = "TMUX";
   /** Dynamic sidebar width — adjustable via [ ] when sidebar panel is focused */
   sidebarWidth = SIDEBAR_WIDTH;
   /**
@@ -3002,6 +3003,20 @@ export class DashboardComponent implements Component {
   // --- Data update + agent sync ---
 
   private hasLoggedFirstOnUpdate = false;
+  private scheduleAgents: Agent[] = [];
+
+  async refreshScheduledMessages() {
+    const { scheduled } = this.rightPane;
+    const system = this.rightPane.allAgents.some(row => row.kind === "system-coordinator");
+    if (!await scheduled.refresh(this.scheduleAgents, this.agentTree.machineName, system)) return;
+    this.agentTree.scheduledAgentKeys = scheduled.keys;
+    this.teamsTree.scheduledAgentKeys = scheduled.keys;
+    this.agentTree.scheduledRepoPaths = new Set(this.scheduleAgents
+      .filter(a => a.meta.agentType === REPO_COORDINATOR_TYPE && scheduled.keys.has(this.agentTree.agentKey(a)))
+      .map(a => a.repoPath));
+    if (this.rightPane.mode === "TREE" || this.rightPane.mode === "REPO") this.rightPane.updateContent();
+    this.tui?.requestRender();
+  }
 
   onUpdate(agents: Agent[], flatList: FlatEntry[], questions: PendingQuestion[], orphanedTmuxSessions: string[] = []) {
     if (!this.hasLoggedFirstOnUpdate) {
@@ -3027,6 +3042,8 @@ export class DashboardComponent implements Component {
     }
     this.systemDashboard.flatList = flatList;
     this.rightPane.allAgents = flatList;
+    this.scheduleAgents = agents;
+    void this.refreshScheduledMessages();
     this.rightPane.favoriteAgentIds = this.agentTree.favoriteAgentIds;
     this.rightPane.orphanedTmuxSessions = orphanedTmuxSessions;
     this.statusBar.errorCount = this.rightPane.errors.length + orphanedTmuxSessions.length;
@@ -3316,11 +3333,17 @@ export class DashboardComponent implements Component {
       }
     }
 
+    const recipient = selected ?? this.rightPane.repoCoordinatorAgent;
+    this.rightPane.scheduled.select(isCoordinator ? SYSTEM_COORDINATOR_ID : recipient ? this.agentTree.agentKey(recipient) : null);
+    if (this.rightPane.mode === "SCHEDULED MESSAGES" && !recipient) {
+      jumpToMode(this, "AGENT LOG");
+    }
+
     // Auto-switch to/from REPO mode based on selection.
     // TREE mode is preserved across selection changes so the user can browse the
     // full agent tree regardless of what's selected.
     const currentMode = PANE_MODES[this.modeIndex];
-    if (!selected && !isCoordinator && selectedRepoHeader && currentMode !== "TREE") {
+    if (!selected && !isCoordinator && selectedRepoHeader && currentMode !== "TREE" && currentMode !== "SCHEDULED MESSAGES") {
       // Repo header selected — save current mode and switch to REPO
       if (currentMode !== "REPO") {
         this.savedModeIndex = this.modeIndex;
@@ -3909,6 +3932,15 @@ export class DashboardComponent implements Component {
     // Dialog input takes priority
     if (this._dialog && handleDialogInput(this, data)) return;
 
+    if (this.scheduledMessagesFocused && !this.terminalTooSmall) {
+      if (this.rightPane.scheduled.handleInput(this, data)) return;
+      if (matchesKey(data, Key.escape)) {
+        this.focusManager.setFocus(this.visibleNavigationTree);
+        this.tui?.requestRender();
+        return;
+      }
+    }
+
     const incoming = this.peerService?.view().incoming ?? [];
     if (incoming.length && matchesKey(data, Key.ctrl("t"))) {
       const index = incoming.findIndex(row => row.id === this.selectedReceipt);
@@ -4353,6 +4385,13 @@ export class DashboardComponent implements Component {
     }
   }
 
+  private get scheduledMessagesFocused(): boolean {
+    if (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected) {
+      return this.coordinatorViewMode === "SCHEDULED MESSAGES" && this.focus === "coordinator";
+    }
+    return this.rightPane.mode === "SCHEDULED MESSAGES" && this.focus === "right-pane" && !this.teamChannelVisible && !this.remoteSelection;
+  }
+
   /**
    * `p` / `n` and ←/→: cycle the right pane, or the system coordinator's view.
    * Suppressed entirely when a team is the GLOBAL selection
@@ -4365,13 +4404,23 @@ export class DashboardComponent implements Component {
   cyclePane(delta: 1 | -1): void {
     if (this.activeSelectionSource === "teams" && this.channelPane.teamName !== null) {
       // no-op in teams view
-    } else if (this.agentTree.isSystemCoordinatorSelected) {
-      this.coordinatorViewMode = this.coordinatorViewMode === "TMUX" ? "DASHBOARD" : "TMUX";
+    } else if (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected) {
+      const views: Array<typeof this.coordinatorViewMode> = ["TMUX", "DASHBOARD"];
+      if (this.rightPane.scheduled.available || this.coordinatorViewMode === "SCHEDULED MESSAGES") views.push("SCHEDULED MESSAGES");
+      this.coordinatorViewMode = views[(views.indexOf(this.coordinatorViewMode) + views.length + delta) % views.length]!;
+      if (this.coordinatorViewMode === "SCHEDULED MESSAGES") this.focusManager.setFocus("coordinator");
       // Switching to DASHBOARD hides the coordinator tmux output; switching
       // back to TMUX shows it again. Pause/resume the poller to match.
       this.updatePaneVisibility();
+    } else if (this.rightPane.selectedRepo && this.rightPane.repoCoordinatorAgent &&
+      (this.rightPane.mode === "SCHEDULED MESSAGES" || (this.rightPane.mode === "REPO" && this.rightPane.scheduled.available))) {
+      const opening = this.rightPane.mode === "REPO";
+      this.jumpToMode(opening ? "SCHEDULED MESSAGES" : "REPO");
+      if (opening) this.focusManager.setFocus("right-pane");
+      this.syncSelectedAgent();
     } else {
       this.cyclePaneMode(delta);
+      if (this.rightPane.mode === "SCHEDULED MESSAGES") this.focusManager.setFocus("right-pane");
     }
     this.tui?.requestRender();
   }
@@ -4540,7 +4589,9 @@ export class DashboardComponent implements Component {
     const remote = this.remoteSelection;
     const remoteView = remote !== null && !isTreeMode && !this.remoteFullWidthVisible;
     const remoteCoordinator = remoteView && remote.kind === "remote-coordinator" ? remote : null;
-    const isFullWidth = remoteCoordinator !== null || (!remoteView && (isCoordinatorView || FULL_WIDTH_MODES.has(this.rightPane.mode)));
+    const repoSchedule = this.rightPane.mode === "SCHEDULED MESSAGES" && this.rightPane.selectedRepo !== null;
+    const isFullWidth = remoteCoordinator !== null || (!remoteView && (isCoordinatorView || repoSchedule || FULL_WIDTH_MODES.has(this.rightPane.mode)));
+    this.rightPane.scheduledFocused = this.scheduledMessagesFocused;
 
     // Header. Its alert shows a remote diff's pull (leadingPending), the
     // transient notice, then each peer transfer in flight (SPEC §20.5), then
@@ -4743,6 +4794,9 @@ export class DashboardComponent implements Component {
       while (tmuxLines.length < availableHeight) tmuxLines.push("");
 
       mainLines = [mainTitleSep, ...tmuxLines.slice(0, availableHeight)];
+    } else if (isCoordinatorView && this.coordinatorViewMode === "SCHEDULED MESSAGES") {
+      this.coordinatorInputField.active = false;
+      mainLines = [mainTitleSep, ...this.rightPane.scheduled.render(mainWidth, availableHeight, this.scheduledMessagesFocused)];
     } else if (isCoordinatorView) {
       // System coordinator DASHBOARD view: full-width agent overview table
       this.coordinatorInputField.active = false;
@@ -4932,7 +4986,7 @@ export class DashboardComponent implements Component {
   private buildMainTitleSeparator(mainWidth: number, leftPaneW: number, isTreeMode: boolean, isFullWidth: boolean): string {
     const selAgent = this.agentTree.selectedAgent;
     const repoHeader = this.agentTree.selectedRepoHeader;
-    const isRepoMode = this.rightPane.mode === "REPO";
+    const isRepoMode = this.rightPane.mode === "REPO" || (this.rightPane.mode === "SCHEDULED MESSAGES" && !!repoHeader);
     // A remote agent (its full-width modes, TREE) is named as a local agent's
     // id is, by the split title's text and cut (SPEC §20.5).
     const remote = this.remoteSelection;
@@ -4940,7 +4994,7 @@ export class DashboardComponent implements Component {
       : remote?.kind === "remote-agent" ? ` ${truncateToWidth(remoteTitle(remote), Math.max(1, leftPaneW - 8), "…")} `
       : "";
     const leftTitle = isRepoMode ? ` ${repoHeader ?? ""} ` : agentTitle;
-    const rightTitle = isRepoMode ? " REPO "
+    const rightTitle = isRepoMode ? ` ${this.rightPane.mode} `
       : isTreeMode ? " TREE "
       : repoHeader ? ` ${repoHeader} `
       : ` ${this.rightPane.mode} `;
@@ -5021,7 +5075,7 @@ export class DashboardComponent implements Component {
   /** Build title separator for system coordinator full-width view */
   private buildCoordinatorTitleSeparator(mainWidth: number, peer?: string): string {
     const leftTitle = peer === undefined ? " System Coordinator " : ` ${peer}/@system `;
-    const rightTitle = peer !== undefined || this.coordinatorViewMode === "TMUX" ? " TMUX " : " DASHBOARD ";
+    const rightTitle = peer !== undefined ? " TMUX " : ` ${this.coordinatorViewMode} `;
     const leftPad = 3;
     const rightPad = 3;
     const currentFocus = this.focusManager.current();

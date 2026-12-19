@@ -22,6 +22,7 @@ import { buildFocusSeparator } from "./focus";
 import { RESET, BOLD, DIM, RED, GREEN, CYAN, REVERSE, DIM_GRAY, YELLOW } from "./colors";
 import { formatSandboxDisplay } from "./sandbox-format";
 import { localAgentKey } from "./row-keys";
+import { ScheduledMessages } from "./scheduled-messages";
 import { FALLBACK_MACHINE_NAME } from "../machine-name";
 
 // Right pane modes. `p` cycles forward (+1) and `n` backward (-1), so from the
@@ -29,7 +30,7 @@ import { FALLBACK_MACHINE_NAME } from "../machine-name";
 // reaches INITIAL PROMPT. AGENT LOG is therefore NOT index 0 — start from
 // DEFAULT_MODE_INDEX, never a literal 0.
 export const PANE_MODES = [
-  "PROXY LOG", "WATCHDOG LOG", "AGENT LOG", "INITIAL PROMPT", "DENIALS", "TREE", "ERRORS", "DIFF", "QUESTIONS", "STATUS", "REPO",
+  "PROXY LOG", "WATCHDOG LOG", "AGENT LOG", "INITIAL PROMPT", "DENIALS", "TREE", "ERRORS", "DIFF", "QUESTIONS", "STATUS", "SCHEDULED MESSAGES", "REPO",
 ] as const;
 export type PaneMode = (typeof PANE_MODES)[number];
 
@@ -209,7 +210,7 @@ export function colorizeLog(lines: string[]): string[] {
 /** Format a single agent row for TREE/REPO display. A favorite gets the
  *  yellow ★ between its icon and id (`<icon> ★ <id>`). */
 export function formatAgentRow(
-  agent: Agent, connector: string, stateColWidth: number, isFavorite: boolean = false,
+  agent: Agent, connector: string, stateColWidth: number, isFavorite: boolean = false, scheduled = false,
 ): string {
   const icon = resolveAgentIcon(agent.meta);
   const state = displayState(agent.state);
@@ -217,7 +218,7 @@ export function formatAgentRow(
   const promptText = (agent.meta.summary ?? agent.meta.prompt).replace(/\n/g, " ");
   const coloredState = `${stateColor}${state}${RESET}${" ".repeat(Math.max(0, stateColWidth - state.length))}`;
   const paddedAge = agent.age.padStart(AGE_COL_WIDTH);
-  return `${connector}${icon} ${favoriteStar(isFavorite)}${agent.id}  ${coloredState}  ${paddedAge}  ${agent.meta.model}  ${promptText}`;
+  return `${connector}${icon} ${favoriteStar(isFavorite)}${agent.id}${scheduled ? " ⏱" : ""}  ${coloredState}  ${paddedAge}  ${agent.meta.model}  ${promptText}`;
 }
 
 /**
@@ -250,6 +251,8 @@ export interface LoadedLogWindow {
 
 /** Right pane content component */
 export class RightPaneComponent implements Component {
+  readonly scheduled = new ScheduledMessages();
+  scheduledFocused = false;
   mode: PaneMode = "AGENT LOG";
   agent: Agent | null = null;
   selectedRepo: Extract<import("./selection").Selection, { kind: "repo-header" }> | null = null;
@@ -261,9 +264,9 @@ export class RightPaneComponent implements Component {
   /** This machine's name, as the Agents tree's (the dashboard sets both). */
   machineName: string = FALLBACK_MACHINE_NAME;
 
-  /** Whether the local agent is a favorite (by its fully qualified id, SPEC §17.1). */
-  private isFavorite(agent: Agent): boolean {
-    return this.favoriteAgentIds.has(localAgentKey(this.machineName, agent));
+  private agentRow(agent: Agent, connector: string, stateWidth: number): string {
+    const key = localAgentKey(this.machineName, agent);
+    return formatAgentRow(agent, connector, stateWidth, this.favoriteAgentIds.has(key), this.scheduled.keys.has(key));
   }
   scrollOffset = 0;
   displayHeight = 20;
@@ -609,7 +612,7 @@ export class RightPaneComponent implements Component {
         const treeStateColWidth = computeStateColWidth(this.allAgents);
         this.content = this.allAgents
           .filter((f): f is Extract<FlatEntry, { kind: "agent" }> => f.kind === "agent")
-          .map(({ agent, connector }) => formatAgentRow(agent, connector, treeStateColWidth, this.isFavorite(agent)));
+          .map(({ agent, connector }) => this.agentRow(agent, connector, treeStateColWidth));
         if (this.content.length === 0) this.content = [`${DIM}No agents${RESET}`];
         break;
       }
@@ -638,6 +641,9 @@ export class RightPaneComponent implements Component {
         else if (this.diffContent) { this.content = this.diffContent; }
         else { this.content = [`${DIM}Loading diff...${RESET}`]; }
         break;
+      case "SCHEDULED MESSAGES":
+        this.content = []; // Render the selection window at the live pane height.
+        break;
       case "STATUS":
         if (!hasAgent) { this.content = [`${DIM}No agent selected${RESET}`]; }
         else if (this.statusLoading) { this.content = [`${DIM}Loading status...${RESET}`]; }
@@ -663,7 +669,7 @@ export class RightPaneComponent implements Component {
         } else {
           const repoStateColWidth = computeStateColWidth(this.allAgents);
           for (const { agent, connector } of repoAgents) {
-            this.content.push(formatAgentRow(agent, connector, repoStateColWidth, this.isFavorite(agent)));
+            this.content.push(this.agentRow(agent, connector, repoStateColWidth));
           }
         }
         // Health check section
@@ -858,6 +864,9 @@ export class RightPaneComponent implements Component {
 
   render(width: number): string[] {
     this.scrollWidth = width;
+    if (this.mode === "SCHEDULED MESSAGES") {
+      return this.scheduled.render(width, this.displayHeight, this.scheduledFocused);
+    }
     // In REPO mode with a per-repo coordinator, render the vertical split
     // (repo info on top, coordinator tmux on bottom). REPO is in
     // FULL_WIDTH_MODES, so `width` here is `mainWidth` — the full main area,
@@ -992,6 +1001,7 @@ export function cyclePaneMode(ctx: PaneCtx, delta: number) {
     const candidate = PANE_MODES[nextIndex]!;
     const skip =
       candidate === "REPO" ||
+      (candidate === "SCHEDULED MESSAGES" && !ctx.rightPane.scheduled.available) ||
       (candidate === "ERRORS" && ctx.rightPane.errors.length === 0 && ctx.rightPane.orphanedTmuxSessions.length === 0) ||
       (candidate === "QUESTIONS" && ctx.rightPane.questions.length === 0);
     if (!skip || nextIndex === startIndex) break;

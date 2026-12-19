@@ -117,6 +117,7 @@ export type DialogState =
       buffer: TextBuffer;
       focusedButton: "text" | "target" | "send" | "cancel" | "schedule" | "esc";
       allowSchedule?: boolean;
+      submitLabel?: string;
       /** The highlighted delay while the Schedule menu is open. */
       scheduleIndex?: number;
       /** Optional: the `s` dialog's `To:` field (plan Phase 12,

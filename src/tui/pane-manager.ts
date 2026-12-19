@@ -25,12 +25,10 @@ import { localAgentKey } from "./row-keys";
 import { ScheduledMessages } from "./scheduled-messages";
 import { FALLBACK_MACHINE_NAME } from "../machine-name";
 
-// Right pane modes. `p` cycles forward (+1) and `n` backward (-1), so from the
-// startup AGENT LOG pane `n` reaches WATCHDOG LOG then PROXY LOG and `p`
-// reaches INITIAL PROMPT. AGENT LOG is therefore NOT index 0 — start from
-// DEFAULT_MODE_INDEX, never a literal 0.
+// From AGENT LOG, `n` steps back to SCHEDULED MESSAGES (when available)
+// or WATCHDOG LOG. `p` steps forward to INITIAL PROMPT.
 export const PANE_MODES = [
-  "PROXY LOG", "WATCHDOG LOG", "AGENT LOG", "INITIAL PROMPT", "DENIALS", "TREE", "ERRORS", "DIFF", "QUESTIONS", "STATUS", "SCHEDULED MESSAGES", "REPO",
+  "PROXY LOG", "WATCHDOG LOG", "SCHEDULED MESSAGES", "AGENT LOG", "INITIAL PROMPT", "DENIALS", "TREE", "ERRORS", "DIFF", "QUESTIONS", "STATUS", "REPO",
 ] as const;
 export type PaneMode = (typeof PANE_MODES)[number];
 

@@ -1827,8 +1827,15 @@ describe("DashboardComponent dialog and action handlers", () => {
     const first = await enqueueOutbox(dir, { ...pending, message: "earlier", deliverAtMs: later - 60_000 });
     await dashboard.refreshScheduledMessages();
     expect(dashboard.agentTree.scheduledAgentKeys.has(dashboard.agentTree.agentKey(agent))).toBe(true);
-    dashboard.jumpToMode("STATUS");
+    expect(dashboard.currentMode).toBe("AGENT LOG");
+    dashboard.handleInput("n");
+    expect(dashboard.currentMode).toBe("SCHEDULED MESSAGES");
     dashboard.handleInput("p");
+    expect(dashboard.currentMode).toBe("AGENT LOG");
+    dashboard.handleInput("p");
+    expect(dashboard.currentMode).toBe("INITIAL PROMPT");
+    dashboard.handleInput("n");
+    dashboard.handleInput("n");
     expect(dashboard.currentMode).toBe("SCHEDULED MESSAGES");
     expect(dashboard.focus).toBe("right-pane");
     const rendered = () => stripAnsi(dashboard.rightPane.render(55).join("\n"));
@@ -1873,7 +1880,9 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(rendered()).toContain("No scheduled messages");
     expect(sentMessages).toEqual([]);
     dashboard.handleInput("n");
-    expect(dashboard.currentMode).toBe("STATUS");
+    expect(dashboard.currentMode).toBe("WATCHDOG LOG");
+    dashboard.handleInput("p");
+    expect(dashboard.currentMode).toBe("AGENT LOG");
   });
 
   test("scheduled messages: refresh follows the selected id and stale dialogs cannot touch its replacement", async () => {
@@ -1885,7 +1894,6 @@ describe("DashboardComponent dialog and action handlers", () => {
     const second = await enqueueOutbox(dir, { ...pending, message: "second" });
     const third = await enqueueOutbox(dir, { ...pending, message: "third" });
     await dashboard.refreshScheduledMessages();
-    dashboard.jumpToMode("PROXY LOG");
     dashboard.handleInput("n");
     dashboard.handleInput("j");
     await rewriteOutboxRemoving(dir, new Set([first.id]));
@@ -1915,7 +1923,7 @@ describe("DashboardComponent dialog and action handlers", () => {
       const file = join(folder, "doc.txt");
       await Bun.write(file, "attachment");
       await dashboard.refreshScheduledMessages();
-      dashboard.jumpToMode("STATUS");
+      dashboard.jumpToMode("WATCHDOG LOG");
       dashboard.handleInput("p");
       dashboard.handleInput("\r");
       const edit = assertDialog(dashboard.dialog, "textarea");
@@ -13162,14 +13170,14 @@ describe("Unified peer repos in the Agents tree", () => {
       for (const mode of PANE_MODES.filter((m) => m !== "TREE" && !FULL_WIDTH_MODES.has(m))) {
         if (mode === "SCHEDULED MESSAGES") {
           // Peer rows have no local outbox. Neither a jump nor cycling
-          // forward from STATUS should open another recipient's queue.
-          dashboard.jumpToMode("STATUS");
+          // back from AGENT LOG should open another recipient's queue.
+          dashboard.jumpToMode("AGENT LOG");
           dashboard.jumpToMode(mode);
-          expect(dashboard.currentMode).toBe("STATUS");
-          dashboard.handleInput("p");
-          expect(dashboard.currentMode).toBe("PROXY LOG");
+          expect(dashboard.currentMode).toBe("AGENT LOG");
           dashboard.handleInput("n");
-          expect(dashboard.currentMode).toBe("STATUS");
+          expect(dashboard.currentMode).toBe("WATCHDOG LOG");
+          dashboard.handleInput("p");
+          expect(dashboard.currentMode).toBe("AGENT LOG");
           continue;
         }
         dashboard.jumpToMode(mode);

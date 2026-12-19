@@ -350,18 +350,21 @@ export interface TrackedSets {
   watchdogPids: Set<number>;
 }
 
+/** Session-only portion of the tracked set, shared by read-only diagnostics. */
+export function trackedTmuxSessions(agents: Agent[]): Set<string> {
+  return new Set([IB_COORDINATOR_SESSION, ...agents.map(agent => agent.meta.tmux_session).filter(Boolean)]);
+}
+
+export function gatherOrphanTmuxSessions(tracked: Set<string>, sessions: Iterable<string>): string[] {
+  return Array.from(sessions).filter(name => isItsybitsyTmuxSession(name) && !tracked.has(name));
+}
+
 export async function buildTrackedSets(agents: Agent[]): Promise<TrackedSets> {
-  const tmuxSessions = new Set<string>();
+  const tmuxSessions = trackedTmuxSessions(agents);
   const claudePids = new Set<number>();
   const watchdogPids = new Set<number>();
 
-  // System coordinator session is always tracked (whether running or not).
-  tmuxSessions.add(IB_COORDINATOR_SESSION);
-
   for (const agent of agents) {
-    const session = agent.meta.tmux_session;
-    if (session) tmuxSessions.add(session);
-
     const claudePid = parsePid(agent.meta.claude_pid);
     if (claudePid !== null) claudePids.add(claudePid);
 
@@ -419,12 +422,7 @@ export async function gatherOrphans(
     })();
   const processes = await listAllProcesses();
 
-  const tmuxOrphans: string[] = [];
-  for (const name of sessions) {
-    if (!isItsybitsyTmuxSession(name)) continue;
-    if (tracked.tmuxSessions.has(name)) continue;
-    tmuxOrphans.push(name);
-  }
+  const tmuxOrphans = gatherOrphanTmuxSessions(tracked.tmuxSessions, sessions);
 
   const claudeOrphans: OrphanProcess[] = [];
   const watchdogOrphans: OrphanProcess[] = [];

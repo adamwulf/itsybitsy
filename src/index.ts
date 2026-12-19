@@ -475,6 +475,11 @@ const COMMAND_HELP: Record<string, string> = {
     "  --verbose, -v   Print warnings about unreadable agent dirs\n" +
     "  --cleanup       Kill orphan tmux sessions and processes\n" +
     "  --dry-run       Only valid with --cleanup; print what would be killed",
+  check:
+    "Usage: ib check [--repo <name|path>] [--json]\n" +
+    "  Report local installation health (read-only). Run outside agent sandboxes.\n" +
+    "  --repo          Only check the selected registered repo\n" +
+    "  --json          Emit machine-readable JSON",
   watch:
     "Usage: ib watch\n" +
     "  Launch the interactive TUI dashboard. Requires tmux.",
@@ -1032,6 +1037,7 @@ function printUsage(): void {
   console.log("  list, ls            List repos and their agents (--manager <id>, --json, --no-peers)");
   console.log("  list-repos, repos   List registered repos and their notes, no agents (--json, --md)");
   console.log("  state               List agents with PID/liveness diagnostics + orphan detection (--manager <id>, --json, --cleanup, --dry-run)");
+  console.log("  check               Report local installation health (--repo <name|path>, --json)");
   console.log("  push <repo-id>      Push the repo's main branch to every configured remote");
   console.log("  pull <repo-id>      Update the repo's main branch from every configured remote (fast-forward, else rebase; --interactive)");
   console.log("  notes show <repo>   Print a repo's notes");
@@ -1471,6 +1477,14 @@ export async function main() {
         console.error(`Usage scan failed: ${err instanceof Error ? err.message : String(err)}`);
         process.exitCode = 1;
       }
+      break;
+    }
+    case "check": {
+      const { runCheck } = await import("./check-command");
+      const result = await runCheck(args.slice(1));
+      if (result.stdout) console.log(result.stdout);
+      if (result.stderr) console.error(result.stderr);
+      process.exitCode = result.exitCode;
       break;
     }
     case "state": {

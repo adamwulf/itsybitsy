@@ -903,6 +903,20 @@ async function claimStaleLifecycleLock(
 }
 
 /**
+ * Read-only predicate used by both the sweep and the health check. A staging
+ * name supplies only a bare PID; unavailable liveness evidence counts as alive.
+ */
+export async function isAbandonedLifecycleStaging(path: string, writerPid: number, now = Date.now()): Promise<boolean> {
+  if (!Number.isFinite(writerPid) || writerPid <= 0 || isPidAliveCtx.fn(writerPid)) return false;
+  try {
+    const info = await stat(path);
+    return now - info.mtimeMs > LIFECYCLE_LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Best-effort sweep of staging files abandoned by a process that died between
  * writing one and linking it into place. Both publishers remove their staging
  * file in a `finally`, so this only ever finds crash debris — but nothing else
@@ -933,13 +947,9 @@ async function sweepAbandonedLifecycleStaging(lockPath: string): Promise<void> {
     const prefix = prefixes.find((p) => entry.startsWith(p));
     if (!prefix) continue;
     const writerPid = Number(entry.slice(prefix.length).split(".")[0]);
-    if (!Number.isFinite(writerPid) || writerPid <= 0 || isPidAliveCtx.fn(writerPid)) {
-      continue;
-    }
     const path = join(dir, entry);
+    if (!await isAbandonedLifecycleStaging(path, writerPid, now)) continue;
     try {
-      const info = await stat(path);
-      if (now - info.mtimeMs <= LIFECYCLE_LOCK_STALE_MS) continue;
       await unlink(path);
     } catch {
       /* already gone, or swept by someone else — nothing to do */

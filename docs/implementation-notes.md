@@ -481,6 +481,8 @@ Tests run the CLI through the runner, in a temporary cwd and HOME with an explic
 
 ## Debugging — `ib state`
 
+For a read-only installation health report, use `ib check [--repo <name|path>] [--json]` from outside agent sandboxes. `src/check-command.ts` reads active records via `readRepoAgents`, uses `buildAgentTree` for the missing-manager rule, shares the lifecycle staging predicate in `agents.ts` and the session-only tracking/orphan helpers in `state-command.ts`, and probes branch refs with the bounded move-check Git environment. It uses stored repo IDs and a single tmux session listing. Archived records contribute to session tracking only. The command does not contact peers or use the watchdog read broker.
+
 `ib state` (or `ib state --json`) lists every agent with its tmux pane PID, claude PID, and watchdog PID, plus liveness for each (✓ alive, ✗ dead, — missing). When pane_pid has child processes that aren't the recorded claude_pid, they show as `[orphans: N]`. Implementation: `src/state-command.ts`.
 
 Orphan-process detection checks the command shape and the current working directory. `looksLikeClaudeArgv` covers `claude --resume` and `--session-id`. `looksLikeAgyArgv` covers `agy --dangerously-skip-permissions`, `--conversation` and `--log-file`, including disabled launches. Both use `cwdUnderRegisteredWorktree`, which accepts a registered repo's `.itsybitsy/agents` directory and every directory below it.

@@ -1908,7 +1908,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     const { enqueueOutbox, agentOutboxDir, readOutbox } = await import("../outbox");
     const agent = await setupDashboardWithAgent();
     const dir = agentOutboxDir(agent);
-    const original = await enqueueOutbox(dir, { message: "check", fromAgent: "", raw: false, deliverAtMs: Date.now() + 60_000 });
+    const original = await enqueueOutbox(dir, { message: "/compact", fromAgent: "", raw: false, deliverAtMs: Date.now() + 60_000 });
     const folder = await mkdtemp(join(process.cwd(), ".test-scheduled-"));
     const restore = useAttachmentTemp(folder);
     try {
@@ -1944,6 +1944,19 @@ describe("DashboardComponent dialog and action handlers", () => {
       const [command] = await readOutbox(dir);
       expect(command!.message).toBe("/compact");
       expect(command!.noPassthrough).not.toBe(true);
+      dashboard.handleInput("\r");
+      const live = file + ", please review";
+      assertDialog(dashboard.dialog, "textarea").onSubmit(live);
+      await waitFor(() => dashboard.dialog?.type === "multi-select");
+      await assertDialog(dashboard.dialog, "multi-select").onSubmit([]);
+      await dashboard.flushPendingActions();
+      expect((await readOutbox(dir))[0]).toMatchObject({ message: live, noPassthrough: true });
+      dashboard.handleInput("\r");
+      assertDialog(dashboard.dialog, "textarea").onSubmit(live, 5);
+      await dashboard.flushPendingActions();
+      const [rescheduled] = await readOutbox(dir);
+      expect(rescheduled!.noPassthrough).toBe(true);
+      expect(rescheduled!.deliverAtMs!).toBeGreaterThan(original.deliverAtMs!);
     } finally {
       restore();
       await rm(folder, { recursive: true, force: true });

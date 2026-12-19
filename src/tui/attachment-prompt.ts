@@ -57,21 +57,22 @@ export function isTmpPath(path: string, resolvedPath?: string): boolean {
 export async function checkCandidateFile(
   ref: PathReference,
   baseDir?: string,
+  includeTmp = false,
 ): Promise<{ path: string; source: string; end: number } | null> {
   let path = ref.path;
   let end = ref.end;
 
-  if (isTmpPath(path)) return null;
+  if (!includeTmp && isTmpPath(path)) return null;
 
   for (;;) {
     const resolved = resolveCandidatePath(path, baseDir);
-    if (isTmpPath(path, resolved)) return null;
+    if (!includeTmp && isTmpPath(path, resolved)) return null;
 
     try {
       const info = await stat(resolved);
       if (!info.isFile()) return null;
       const realSource = await realpath(resolved);
-      if (isTmpPath(realSource)) return null;
+      if (!includeTmp && isTmpPath(realSource)) return null;
       return { path, source: realSource, end };
     } catch {
       if (!ref.quote && /[.,;:!\)\]}]$/.test(path)) {
@@ -125,10 +126,10 @@ export const LOCAL_ATTACHMENT_PREFIX = "/tmp/itsybitsy-attachments-";
  * as user text. Keep slash commands such as /compact verbatim. */
 export async function startsWithAttachment(text: string): Promise<boolean> {
   if (!text.startsWith("/")) return false;
-  if (text.startsWith(LOCAL_ATTACHMENT_PREFIX)) return true;
   try {
     const first = references(text)[0];
-    return first?.start === 0 && await Bun.file(first.path).exists();
+    // Recognize existing /tmp paths too, including copies made by the picker.
+    return first?.start === 0 && !!await checkCandidateFile(first, undefined, true);
   } catch {
     // As in findCandidateAttachments, incomplete path syntax is ordinary text.
     return false;

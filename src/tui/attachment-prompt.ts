@@ -126,7 +126,9 @@ export const LOCAL_ATTACHMENT_PREFIX = "/tmp/itsybitsy-attachments-";
 export async function startsWithAttachment(text: string): Promise<boolean> {
   if (!text.startsWith("/")) return false;
   try {
-    const first = references(text)[0];
+    // A malformed path later in the prose cannot turn the leading file
+    // into a slash command.
+    const first = references(text, { firstOnly: true })[0];
     if (first?.start !== 0) return false;
     // Multi-component paths (including staged copies) and filenames with
     // extensions stay text even if the file moves before the user edits.

@@ -28,7 +28,7 @@ function pathStart(text: string, offset: number): boolean {
 
 /** Read terminal drag/drop spelling as data; never invoke a shell. Offsets
  * refer to the original text so replacing a path preserves surrounding prose. */
-export function references(text: string): PathReference[] {
+export function references(text: string, options?: { firstOnly?: boolean }): PathReference[] {
   const found: PathReference[] = [];
   for (let i = 0; i < text.length; i++) {
     // Code spans/fences are examples, not attachment requests.
@@ -76,6 +76,7 @@ export function references(text: string): PathReference[] {
     if (path === "/") continue;
     if (/[\x00-\x1f]/.test(path)) throw new Error("Attachment paths cannot contain control characters");
     found.push({ start, end, path, quote });
+    if (options?.firstOnly) break;
     if (!quote) i--;
   }
   return found;

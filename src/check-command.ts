@@ -1,8 +1,9 @@
-import { readdir, stat } from "fs/promises";
+import { lstat, readdir, stat } from "fs/promises";
 import { basename, join } from "path";
 import { buildAgentTree, classifySpawnLogCtx, isAbandonedLifecycleStaging, isPidIdentityCurrentCtx, isRecentlyCreated,
-  isRecentlyCreatedDirCtx, readRepoAgents, type Agent } from "./agents";
-import { spawnCtx } from "./agent-lifecycle";
+  isRecentlyCreatedDirCtx, readAgentFileWindow, readRepoAgents, SPAWN_IN_PROGRESS_WINDOW_MS, type Agent } from "./agents";
+import { hasUnfinishedRetirement, PREPARED_RETIREMENT_FILE, RETIREMENT_PAYLOAD_DIR, spawnCtx } from "./agent-lifecycle";
+import { isCoordinatorType } from "./coordinator-type-names";
 import { runBoundedGitRead } from "./peers/agent-reads";
 import { moveGitEnv } from "./peers/move-check";
 import { storedRepoId } from "./repo-id";
@@ -14,7 +15,7 @@ import { gatherOrphanTmuxSessions, sanitizeForDisplay, trackedTmuxSessions } fro
 export interface CheckProblem {
   agent: string | null;
   severity: "error" | "warning";
-  kind: "metadata" | "worktree" | "branch" | "lifecycle_staging" | "missing_manager" | "missing_session" | "orphan_session";
+  kind: "metadata" | "worktree" | "branch" | "unfinished_retirement" | "lifecycle_staging" | "missing_manager" | "missing_session" | "orphan_session";
   message: string;
   target: string;
 }
@@ -57,6 +58,43 @@ async function isCreating(agent: Agent): Promise<boolean> {
   return await isRecentlyCreatedDirCtx.fn(dir) || (await classifySpawnLogCtx.fn(dir)).kind === "in_progress";
 }
 
+async function isMissingPath(path: string): Promise<boolean> {
+  return lstat(path).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+}
+
+/** Rehire and move-in can spend minutes reconstructing a checkout before publishing meta.json. */
+async function isUnpublishedRecentRecord(dir: string): Promise<boolean> {
+  return await isMissingPath(join(dir, "meta.json")) && await isRecentlyCreatedDirCtx.fn(dir, SPAWN_IN_PROGRESS_WINDOW_MS);
+}
+
+/** A prepared payload can be left behind by a failed retirement. Before the
+ * manifest is published, use the payload directory's modification time. */
+async function retirementIsStale(path: string): Promise<boolean> {
+  const manifest = await Bun.file(join(path, PREPARED_RETIREMENT_FILE)).json().catch(() => null);
+  const retiredAt = typeof manifest?.retiredAt === "string" ? Date.parse(manifest.retiredAt) : NaN;
+  const stamp = Number.isFinite(retiredAt) ? retiredAt : (await lstat(path).catch(() => null))?.mtimeMs;
+  return stamp !== undefined && Date.now() - stamp > SPAWN_IN_PROGRESS_WINDOW_MS;
+}
+
+/** Retire and closing merge remove their prepared payload on archive
+ * publication, before the worktree/branch removal. Nuke has no prepared
+ * payload. Their existing lifecycle log lines cover this final interval.
+ * Only consult a bounded tail when a checkout probe would report an error. */
+async function hasRecentTeardownLog(agent: Agent): Promise<boolean> {
+  const { lines } = await readAgentFileWindow(agent, "agent.log", { rows: 200, scrollOffset: 0 });
+  for (const line of lines.reverse()) {
+    const match = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] (.*)$/.exec(line);
+    if (!match) continue;
+    const [, stamp, message] = match;
+    // A rehire can copy the previous retirement's log into its new directory.
+    if (message!.startsWith("[rehire] Reconstructed from ") || message!.startsWith("[spawn] start ")) return false;
+    if (message === "Agent retired" || message === "Agent nuked" || message === "Merge complete - archiving and closing agent") {
+      return Date.now() - Date.parse(stamp!.replace(" ", "T")) <= SPAWN_IN_PROGRESS_WINDOW_MS;
+    }
+  }
+  return false;
+}
+
 async function checkRepo(repo: RepoEntry, sessions: Set<string> | null, repoId: string | null): Promise<CheckProblem[]> {
   const problems: CheckProblem[] = [];
   const agentsDir = runtimeNames.agentsDir(repo.path);
@@ -67,6 +105,7 @@ async function checkRepo(repo: RepoEntry, sessions: Set<string> | null, repoId: 
   for (const error of errors) {
     if (error.agentDir !== agentsDir && !error.agentDir.startsWith(agentsDir + "/")) continue;
     const agent = error.agentDir === agentsDir ? null : basename(error.agentDir);
+    if (agent !== null && (await isUnpublishedRecentRecord(error.agentDir) || await isMissingPath(error.agentDir))) continue;
     problems.push({ agent, severity: "error", kind: "metadata", message: error.error,
       target: agent === null ? error.agentDir : join(error.agentDir, "meta.json") });
   }
@@ -79,14 +118,27 @@ async function checkRepo(repo: RepoEntry, sessions: Set<string> | null, repoId: 
       problems.push({ agent: id, severity: "error", kind: "metadata", message: agent.metadataError, target: join(dir, "meta.json") });
       continue; // Identity defaults on a broken record cannot establish checkout ownership.
     }
+    if (await hasUnfinishedRetirement(dir)) {
+      const path = join(dir, RETIREMENT_PAYLOAD_DIR);
+      if (await retirementIsStale(path)) {
+        problems.push({ agent: id, severity: "warning", kind: "unfinished_retirement", message: "Unfinished retirement", target: path });
+      }
+      continue;
+    }
     if (agent.meta.worktree) {
       const worktree = runtimeNames.agentWorktree(repo.path, id);
       const exists = await stat(worktree).then(info => info.isDirectory(), (error: NodeJS.ErrnoException) =>
         error.code === "ENOENT" || error.code === "ENOTDIR" ? false : null);
-      if (exists === false) problems.push({ agent: id, severity: "error", kind: "worktree", message: "Missing worktree directory", target: worktree });
       const ref = `refs/heads/agent/${id}`;
-      if (await branchExists(repo.path, ref) === false) {
-        problems.push({ agent: id, severity: "error", kind: "branch", message: "Missing branch", target: ref });
+      let branchPresent = await branchExists(repo.path, ref);
+      const legacyRef = repoId && isCoordinatorType(agent.meta.agentType) ? `${ref}-${repoId}` : null;
+      if (branchPresent === false && isCoordinatorType(agent.meta.agentType)) {
+        branchPresent = legacyRef ? await branchExists(repo.path, legacyRef) : null;
+      }
+      if ((exists === false || branchPresent === false) && (await hasRecentTeardownLog(agent) || await isMissingPath(dir))) continue;
+      if (exists === false) problems.push({ agent: id, severity: "error", kind: "worktree", message: "Missing worktree directory", target: worktree });
+      if (branchPresent === false) {
+        problems.push({ agent: id, severity: "error", kind: "branch", message: legacyRef ? `Missing branch (also checked ${legacyRef})` : "Missing branch", target: ref });
       }
     }
     if (agent.orphaned) {
@@ -108,7 +160,7 @@ async function checkRepo(repo: RepoEntry, sessions: Set<string> | null, repoId: 
     const directories = new Set(entries.filter(entry => entry.isDirectory()).map(entry => entry.name));
     for (const entry of entries) {
       if (!entry.isFile()) continue;
-      const match = /^(.+)\.lifecycle\.lock\.(?:reclaim\.)?staging\.(\d+)\..+$/.exec(entry.name);
+      const match = /^([^.]+)(?:\.watchdog-handoff)?\.lifecycle\.lock\.(?:reclaim\.)?staging\.(\d+)\..+$/.exec(entry.name);
       if (!match) continue;
       const [, id, pid] = match;
       const path = join(agentsDir, entry.name);

@@ -269,23 +269,24 @@ export function isRecentlyCreated(createdEpoch: number): boolean {
 }
 
 /**
- * Check if an agent directory was recently created (within the grace period).
+ * Check if an agent directory was recently created (within the given window,
+ * defaulting to the display reader's grace period).
  * Uses the directory's filesystem birthtime. Used to suppress read errors for
  * directories that are still being set up by `ib new-agent`.
  *
  * Injectable via `isRecentlyCreatedDirCtx` for testing.
  */
-async function _isRecentlyCreatedDir(dirPath: string): Promise<boolean> {
+async function _isRecentlyCreatedDir(dirPath: string, windowMs = CREATING_GRACE_PERIOD_MS): Promise<boolean> {
   try {
     const dirStat = await stat(dirPath);
     const ageMs = Date.now() - dirStat.birthtimeMs;
-    return ageMs < CREATING_GRACE_PERIOD_MS;
+    return ageMs < windowMs;
   } catch {
     return false;
   }
 }
 
-export const isRecentlyCreatedDirCtx = new InjectionContext<(dirPath: string) => Promise<boolean>>(_isRecentlyCreatedDir);
+export const isRecentlyCreatedDirCtx = new InjectionContext<(dirPath: string, windowMs?: number) => Promise<boolean>>(_isRecentlyCreatedDir);
 
 /** Window during which a `[spawn] start` log line without a terminating
  * `spawn OK` / `spawn FAILED` is treated as an in-progress spawn rather than

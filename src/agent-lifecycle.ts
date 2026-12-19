@@ -83,12 +83,12 @@ export function newArchiveKey(agentId: string, date: Date = new Date()): string 
   return `${formatArchiveTimestamp(date)}-${agentId}`;
 }
 
-const RETIREMENT_PAYLOAD_DIR = ".retirement";
+export const RETIREMENT_PAYLOAD_DIR = ".retirement";
 const RETIREMENT_MANIFEST_FILE = "retirement.json";
 const WORKTREE_PATCH_FILE = "worktree.patch";
 const UNTRACKED_DIR = "untracked";
 const RUNTIME_DIR = "runtime";
-const PREPARED_RETIREMENT_FILE = "prepared-retirement.json";
+export const PREPARED_RETIREMENT_FILE = "prepared-retirement.json";
 
 export interface RetirementManifestV1 {
   version: 1;

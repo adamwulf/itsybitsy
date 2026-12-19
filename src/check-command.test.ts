@@ -1,10 +1,13 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, rm, utimes } from "fs/promises";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { mkdir, rm, stat, utimes } from "fs/promises";
 import { join } from "path";
-import { isPidAliveCtx, isRecentlyCreatedDirCtx, LIFECYCLE_LOCK_STALE_MS, processStartEpochSecondsCtx } from "./agents";
-import { spawnCtx } from "./agent-lifecycle";
+import { CREATING_GRACE_PERIOD_MS, isPidAliveCtx, isRecentlyCreatedDirCtx, LIFECYCLE_LOCK_STALE_MS,
+  processStartEpochSecondsCtx, readRepoAgents, SPAWN_IN_PROGRESS_WINDOW_MS } from "./agents";
+import { PREPARED_RETIREMENT_FILE, RETIREMENT_PAYLOAD_DIR, spawnCtx } from "./agent-lifecycle";
 import { formatCheck, gatherCheck, runCheck } from "./check-command";
+import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { setUserHome, resetUserHome } from "./home";
+import { formatLogTimestamp } from "./log-timestamp";
 import { MOVE_CHECK_GIT_ENV } from "./peers/move-check";
 import { listRepos } from "./registry";
 import * as runtimeNames from "./runtime-names";
@@ -82,26 +85,44 @@ test("checks worktree directories and exact branches with the move-check git env
   ]);
 });
 
+test("accepts the legacy suffixed branch for a worktree coordinator", async () => {
+  await fixture.addAgent(repo, "coordinator", { agentType: REPO_COORDINATOR_TYPE });
+  await fixture.addAgent(repo, "worker", { agentType: "worker" });
+  const checked: string[] = [];
+  spawnCtx.set(cmd => {
+    if (cmd[0] === "tmux") return makeSpawnResult(0, "", "");
+    checked.push(cmd[4]!);
+    return cmd[4] === `refs/heads/agent/coordinator-${repoId}` ? makeSpawnResult(0, "a".repeat(40), "") : makeSpawnResult(1, "", "");
+  });
+  const result = await report();
+  expect(checked.sort()).toEqual(["refs/heads/agent/coordinator", `refs/heads/agent/coordinator-${repoId}`, "refs/heads/agent/worker"]);
+  expect(result.repos[0]!.problems).toEqual([
+    { agent: "worker", kind: "branch", severity: "error", message: "Missing branch", target: "refs/heads/agent/worker" },
+  ]);
+});
+
 test("reports old dead-writer staging and reclaim staging files even without an agent directory", async () => {
   await fixture.addAgent(repo, "existing", { worktree: false });
   isPidAliveCtx.set(pid => pid !== 12345);
   const staging = (id: string, suffix: string) => `${runtimeNames.agentDir(repo, id)}.lifecycle.lock.${suffix}`;
   const removed = staging("removed", "staging.12345." + crypto.randomUUID());
   const reclaim = staging("existing", "reclaim.staging.12345." + crypto.randomUUID());
+  const handoff = `${runtimeNames.agentDir(repo, "existing")}.watchdog-handoff.lifecycle.lock.staging.12345.${crypto.randomUUID()}`;
   const live = staging("existing", `staging.${process.pid}.${crypto.randomUUID()}`);
   const recent = staging("existing", "staging.12345." + crypto.randomUUID());
   const old = new Date(Date.now() - LIFECYCLE_LOCK_STALE_MS - 10_000);
-  for (const file of [removed, reclaim, live, recent]) {
+  for (const file of [removed, reclaim, handoff, live, recent]) {
     await Bun.write(file, "fixture staging record");
     if (file !== recent) await utimes(file, old, old);
   }
   const result = await report();
-  expect(result.summary).toEqual({ errors: 0, warnings: 2 });
+  expect(result.summary).toEqual({ errors: 0, warnings: 3 });
   expect(result.repos[0]!.problems).toEqual([
     { agent: "existing", kind: "lifecycle_staging", severity: "warning", message: "Abandoned lifecycle staging file (writer PID 12345 is dead)", target: reclaim },
+    { agent: "existing", kind: "lifecycle_staging", severity: "warning", message: "Abandoned lifecycle staging file (writer PID 12345 is dead)", target: handoff },
     { agent: "removed", kind: "lifecycle_staging", severity: "warning", message: "Abandoned lifecycle staging file (writer PID 12345 is dead, agent directory is gone)", target: removed },
   ]);
-  for (const file of [removed, reclaim, live, recent]) expect(await Bun.file(file).text()).toBe("fixture staging record");
+  for (const file of [removed, reclaim, handoff, live, recent]) expect(await Bun.file(file).text()).toBe("fixture staging record");
 });
 
 test("matches the list's missing-manager rule within each repo", async () => {
@@ -133,6 +154,85 @@ test("skips agents still being created, including one whose meta.json has not be
     return makeSpawnResult(0, [session("unpublished"), session("early"), session("recent")].join("\n"), "");
   });
   expect((await report()).summary).toEqual({ errors: 0, warnings: 0 });
+});
+
+test("rehire and move-in get the full spawn window for unpublished metadata, without changing the reader grace", async () => {
+  const restoring = runtimeNames.agentDir(repo, "restoring");
+  await mkdir(restoring);
+  const birthtime = (await stat(restoring)).birthtimeMs;
+  isRecentlyCreatedDirCtx.reset();
+  const clock = spyOn(Date, "now").mockReturnValue(birthtime + CREATING_GRACE_PERIOD_MS + 60_000);
+  try {
+    const reader = await readRepoAgents(repo, "app", false);
+    expect(reader.errors).toHaveLength(1);
+    expect(reader.errors[0]?.agentDir).toBe(restoring);
+    expect(await runCheck([])).toEqual({ exitCode: 0, stdout: "Everything checked out.", stderr: "" });
+    const metaPath = join(restoring, "meta.json");
+    await Bun.write(metaPath, "not json");
+    expect((await runCheck([])).exitCode).toBe(1);
+    await rm(metaPath);
+    clock.mockReturnValue(birthtime + SPAWN_IN_PROGRESS_WINDOW_MS + 1_000);
+    const result = await report();
+    expect(result.summary).toEqual({ errors: 1, warnings: 0 });
+    expect(result.repos[0]!.problems[0]).toMatchObject({ agent: "restoring", kind: "metadata", target: join(restoring, "meta.json") });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test("recent and abandoned retirement payloads suppress checkout errors, using the manifest timestamp or mtime", async () => {
+  const now = Date.now();
+  const old = new Date(now - SPAWN_IN_PROGRESS_WINDOW_MS - 10_000);
+  const payload = async (id: string, date?: Date) => {
+    const agent = await fixture.addAgent(repo, id, { manager: "gone" });
+    await rm(agent.sessionCwd, { recursive: true });
+    const path = join(agent.agentDir, RETIREMENT_PAYLOAD_DIR);
+    await mkdir(path);
+    if (date) await Bun.write(join(path, PREPARED_RETIREMENT_FILE), JSON.stringify({ retiredAt: date.toISOString() }));
+    return path;
+  };
+  const recentManifest = await payload("recent-manifest", new Date(now));
+  await utimes(recentManifest, old, old);
+  const staleManifest = await payload("stale-manifest", old);
+  await payload("recent-unpublished");
+  const staleUnpublished = await payload("stale-unpublished");
+  await utimes(staleUnpublished, old, old);
+  const commands: string[][] = [];
+  spawnCtx.set(cmd => {
+    commands.push(cmd);
+    return makeSpawnResult(cmd[0] === "tmux" ? 0 : 1, "", "");
+  });
+  const result = await runCheck(["--json"]);
+  expect(result.exitCode).toBe(0);
+  expect(commands).toEqual([["tmux", "list-sessions", "-F", "#{session_name}"]]);
+  expect(JSON.parse(result.stdout)).toEqual({ repos: [{ name: "app", path: repo, problems: [
+    { agent: "stale-manifest", severity: "warning", kind: "unfinished_retirement", message: "Unfinished retirement", target: staleManifest },
+    { agent: "stale-unpublished", severity: "warning", kind: "unfinished_retirement", message: "Unfinished retirement", target: staleUnpublished },
+  ] }], summary: { errors: 0, warnings: 2 } });
+  expect(await Bun.file(join(staleManifest, PREPARED_RETIREMENT_FILE)).exists()).toBe(true);
+  expect((await stat(staleUnpublished)).isDirectory()).toBe(true);
+});
+
+test("closing retire, merge and nuke operations skip checkout errors after the retirement payload is gone", async () => {
+  const recent = formatLogTimestamp();
+  const old = formatLogTimestamp(new Date(Date.now() - SPAWN_IN_PROGRESS_WINDOW_MS - 10_000));
+  for (const [id, log] of [
+    ["retiring", `[${recent}] Agent retired\n`],
+    ["merging", `[${recent}] Merge complete - archiving and closing agent\n[${recent}] Worktree removed\n`],
+    ["nuking", `[${recent}] Agent nuked\n`],
+    ["stale", `[${old}] Agent retired\n`],
+    ["rehired", `[${recent}] Agent retired\n[${recent}] [rehire] Reconstructed from archive\n`],
+  ] as const) {
+    const agent = await fixture.addAgent(repo, id);
+    await rm(agent.sessionCwd, { recursive: true });
+    await Bun.write(join(agent.agentDir, "agent.log"), log);
+  }
+  spawnCtx.set(cmd => makeSpawnResult(cmd[0] === "tmux" ? 0 : 1, "", ""));
+  const result = await report();
+  expect(result.summary).toEqual({ errors: 4, warnings: 0 });
+  expect(result.repos[0]!.problems.map(({ agent, kind }) => [agent, kind])).toEqual([
+    ["rehired", "branch"], ["rehired", "worktree"], ["stale", "branch"], ["stale", "worktree"],
+  ]);
 });
 
 test("reports only orphan sessions under the checked repo prefix", async () => {

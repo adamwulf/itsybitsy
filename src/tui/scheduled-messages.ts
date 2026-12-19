@@ -11,7 +11,7 @@ import { localAgentKey } from "./row-keys";
 import { TextBuffer } from "./text-buffer";
 import { SYSTEM_COORDINATOR_ID } from "./agent-tree";
 import { wordWrapLines } from "./wrap";
-import { promptAndStageAttachmentsIfNeeded } from "./attachment-prompt";
+import { promptAndStageAttachmentsIfNeeded, startsWithAttachment } from "./attachment-prompt";
 
 type Scheduled = OutboxMessage & { deliverAtMs: number };
 type Queue = { dir: string; messages: Scheduled[]; error?: string };
@@ -126,7 +126,7 @@ export class ScheduledMessages {
       void ctx.executeAndRefresh(async () => {
         let stagedDir: string | undefined;
         try {
-          let message = edit?.message;
+          let message = edit?.message ?? "";
           if (message && message !== row.message && agent && editor) {
             const ready = await promptAndStageAttachmentsIfNeeded({
               text: message, baseDir: agent.repoPath,
@@ -138,7 +138,8 @@ export class ScheduledMessages {
             if (!ready) return;
           }
           const change = edit ? {
-            message: message!,
+            message,
+            noPassthrough: !system && message !== row.message ? await startsWithAttachment(message) : undefined,
             deliverAtMs: edit.minutes ? Date.now() + edit.minutes * 60_000 : row.deliverAtMs,
           } : null;
           const changed = await mutateScheduledMessage(queue.dir, row, change);

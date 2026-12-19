@@ -33,6 +33,7 @@ export type { TeamSendResult };
  *  — callers never pass it, and it never reaches a CLI flag. */
 export interface StagedSendOptions {
   deliverAtMs?: number;
+  noPassthrough?: boolean;
   fromAgent?: string;
   cwd?: string;
   raw?: boolean;

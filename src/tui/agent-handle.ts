@@ -48,7 +48,7 @@ import { EMPTY_DIFF, MissingDiffBaseError, prepareDiffCopy, SHARED_CHECKOUT_DIFF
 import type { ActionCtx } from "./agent-actions";
 import { reassignCandidates } from "./agent-forest";
 import { agentDisplayName } from "./agent-tree";
-import { promptAndStageAttachmentsIfNeeded } from "./attachment-prompt";
+import { promptAndStageAttachmentsIfNeeded, startsWithAttachment } from "./attachment-prompt";
 import { sendStagedMessage } from "./message-send";
 import { peerEntryKey, remoteDisplayName, remoteTitle, type RemoteMessageEntry } from "./peer-repos";
 import { localAgentKey } from "./row-keys";
@@ -276,7 +276,7 @@ function stageLocal(ctx: HandleCtx, agent: Agent, text: string, cancelNotice: st
 async function deliverLocal(ctx: HandleCtx, agent: Agent, text: string, delayMinutes?: number): Promise<boolean> {
   const result = await sendStagedMessage(agent, text, {
     cwd: "/", attachmentBaseDir: agent.repoPath,
-    ...(delayMinutes && { deliverAtMs: Date.now() + delayMinutes * 60_000 }),
+    ...(delayMinutes && { noPassthrough: await startsWithAttachment(text), deliverAtMs: Date.now() + delayMinutes * 60_000 }),
   });
   if (!result.ok) ctx.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
   return result.ok;

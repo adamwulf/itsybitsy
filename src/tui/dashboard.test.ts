@@ -1919,13 +1919,14 @@ describe("DashboardComponent dialog and action handlers", () => {
       dashboard.handleInput("p");
       dashboard.handleInput("\r");
       const edit = assertDialog(dashboard.dialog, "textarea");
-      for (const ch of " " + file) dashboard.handleInput(ch);
+      edit.buffer.clear();
+      for (const ch of file) dashboard.handleInput(ch);
       edit.onSubmit(edit.buffer.getText());
       await waitFor(() => dashboard.dialog?.type === "multi-select");
       dashboard.handleInput("\x1b");
       await dashboard.flushPendingActions();
       expect(dashboard.dialog).toBe(edit);
-      expect(edit.buffer.getText()).toBe("check " + file);
+      expect(edit.buffer.getText()).toBe(file);
       expect(await readOutbox(dir)).toEqual([original]);
       edit.onSubmit(edit.buffer.getText());
       await waitFor(() => dashboard.dialog?.type === "multi-select");
@@ -1934,8 +1935,15 @@ describe("DashboardComponent dialog and action handlers", () => {
       const [saved] = await readOutbox(dir);
       expect(saved!.message).toContain(folder + "/itsybitsy-attachments-");
       expect(saved!.message).not.toContain(file);
+      expect(saved!.noPassthrough).toBe(true);
       expect(saved!.deliverAtMs).toBe(original.deliverAtMs);
       expect(dashboard.dialog).toBeNull();
+      dashboard.handleInput("\r");
+      assertDialog(dashboard.dialog, "textarea").onSubmit("/compact");
+      await dashboard.flushPendingActions();
+      const [command] = await readOutbox(dir);
+      expect(command!.message).toBe("/compact");
+      expect(command!.noPassthrough).not.toBe(true);
     } finally {
       restore();
       await rm(folder, { recursive: true, force: true });

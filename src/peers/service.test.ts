@@ -4129,6 +4129,7 @@ describe("PeerService moving agents", () => {
         return { stdout, stderr, exitCode };
       },
       checkSource: unused, isRunning: unused, capturePane: unused, pause: unused, resume: unused, findTranscript: unused, retire: unused, snapshot: unused,
+      readQueue: async () => [], enqueueMoved: unused,
       worktreeProblems: unused,
       rehire: async id => ({ ok: true, exitCode: 0, stdout: `Rehired agent: ${id}`, stderr: "" }),
       findArchives: findRetiredAgentArchives,

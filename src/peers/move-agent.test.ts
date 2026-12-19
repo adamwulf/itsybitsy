@@ -11,8 +11,9 @@ import * as runtimeNames from "../runtime-names";
 import { waitFor } from "../test-utils";
 import {
   exportForMove, readWorktreeProblems, uncarriedWork, importMovedAgent, MOVE_HEARTBEAT_MS, MOVE_IMPORT_OP, packArchive, receiveMoveImport, retireMovedAgent, unpackArchive,
-  type MoveAgentDeps,
+  carriedMessages, type CarriedMessage, type MoveAgentDeps,
 } from "./move-agent";
+import type { OutboxMessage } from "../outbox";
 import { PEER_CLOSE, PeerErrorReply, requestMoveExport, requestMoveImport, requestMoveLanded, serveTrustedConnection } from "./peer-link";
 import { createFakeClock, createMemoryLink } from "./test-pair-transport";
 import { incomingCommitsRef, type RunCommand } from "./move-commits";
@@ -81,7 +82,8 @@ const transcriptPath = (claudeHome: string, repoPath: string, id = SESSION) =>
 
 interface Fixture {
   deps: MoveAgentDeps;
-  calls: { steps: string[]; rehired: Array<{ id: string; opts: { repoPath: string; archiveKey: string; resume: boolean } }>; notes: string[] };
+  calls: { steps: string[]; rehired: Array<{ id: string; opts: { repoPath: string; archiveKey: string; resume: boolean } }>; notes: string[];
+    queued: CarriedMessage[] };
 }
 
 interface FixtureOptions {
@@ -101,6 +103,8 @@ interface FixtureOptions {
   pauseFails?: { running: boolean };
   /** Waited on by the snapshot, once it starts. */
   snapshotGate?: Promise<void>;
+  /** The agent's queued messages here (none by default); an Error: its queue cannot be read. */
+  queue?: OutboxMessage[] | Error;
 }
 
 /**
@@ -110,7 +114,7 @@ interface FixtureOptions {
  * agent's Claude session is on this machine.
  */
 async function depsFor(repoPath: string, machine: string, claudeHome: string, options: FixtureOptions = {}): Promise<Fixture> {
-  const calls: Fixture["calls"] = { steps: [], rehired: [], notes: [] };
+  const calls: Fixture["calls"] = { steps: [], rehired: [], notes: [], queued: [] };
   let paused = false;
   const sessionFile = transcriptPath(claudeHome, repoPath);
   await mkdir(dirname(sessionFile), { recursive: true });
@@ -178,6 +182,8 @@ async function depsFor(repoPath: string, machine: string, claudeHome: string, op
     derivePolicy: async (_type, repo) => ({ sandbox: { enabled: true, rawAllow: [`${repo}/x`], domains: [] }, paths: { allowRead: [repo], allowWrite: [], deny: [] }, warnings: [] }),
     claudeHome: () => claudeHome,
     notify: async (_id, _repo, text) => { calls.notes.push(text); },
+    readQueue: async () => { if (options.queue instanceof Error) throw options.queue; return options.queue ?? []; },
+    enqueueMoved: async (_agent, message) => { calls.queued.push(message); },
   };
   return { deps, calls };
 }
@@ -302,6 +308,70 @@ describe("moving an agent", () => {
           stopped: "Re-seal failed: disk full (ib sandbox refresh worker-1, then ib resume worker-1 starts it)", warnings: ["Re-seal failed: disk full"],
         });
       } finally { await exported.cleanup(); }
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("its queued messages travel with it, scheduled ones included, their senders and attachments named as they are there", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-")));
+    // Sends stage attachments in /tmp; this test's own folder stands in for it.
+    const attachmentRoot = join(dir, "tmp");
+    await mkdir(attachmentRoot);
+    const staged = await mkdtemp(join(attachmentRoot, "itsybitsy-attachments-"));
+    let placedDir: string | undefined;
+    try {
+      await writeFile(join(staged, "notes.txt"), "remember\n");
+      const { source, target, main } = await machines(dir);
+      const oldWorktree = join(source, ".itsybitsy", "agents", "worker-1", "repo");
+      const queue: OutboxMessage[] = [
+        { id: "1", message: `look at ${staged}/notes.txt`, fromAgent: "", raw: false, enqueuedAtMs: 1, deliverAtMs: 4_102_444_800_000, noPassthrough: true },
+        { id: "2", message: `check ${oldWorktree}/src/a.ts`, fromAgent: "boss", raw: false, enqueuedAtMs: 2, team: "crew" },
+        { id: "3", message: "status?", fromAgent: "@system", raw: false, enqueuedAtMs: 3 },
+        { id: "4", message: "from afar", fromAgent: "laptop-c/app/scout", peerSender: "agent", raw: false, enqueuedAtMs: 4 },
+        // Bound to this machine's session and pane: not carried.
+        { id: "5", message: "/status", fromAgent: "", raw: true, enqueuedAtMs: 5, systemCommandTarget: "pane" },
+        { id: "6", message: "wake", fromAgent: "@watchdog", raw: false, enqueuedAtMs: 6 },
+      ];
+      const a = await depsFor(source, "laptop-a", join(dir, "claude-a"), { queue });
+      const b = await depsFor(target, "laptop-b", join(dir, "claude-b"));
+      a.deps.attachmentRoot = b.deps.attachmentRoot = attachmentRoot;
+      await rm(transcriptPath(join(dir, "claude-b"), target));
+      const exported = await exportForMove({ repo: "app", id: "worker-1", shared: main[1]! }, a.deps);
+      try {
+        await importMovedAgent(exported.file, { repo: "app", id: "worker-1", archiveKey: KEY, shared: main[1]! }, b.deps);
+        const newWorktree = join(target, ".itsybitsy", "agents", "worker-1", "repo");
+        // The attachment folder's name is taken here (the same machine, in a test): placed at a fresh one, which the message names.
+        placedDir = b.calls.queued[0]!.message.match(new RegExp(`${attachmentRoot}/itsybitsy-attachments-[A-Za-z0-9_-]+`))![0];
+        expect(placedDir).not.toBe(staged);
+        expect(await readFile(join(placedDir, "notes.txt"), "utf8")).toBe("remember\n");
+        expect(b.calls.queued).toEqual([
+          { message: `look at ${placedDir}/notes.txt`, fromAgent: "", raw: false, enqueuedAtMs: 1, deliverAtMs: 4_102_444_800_000, noPassthrough: true },
+          { message: `check ${newWorktree}/src/a.ts`, fromAgent: "laptop-a/boss", peerSender: "agent", raw: false, enqueuedAtMs: 2, team: "crew" },
+          { message: "status?", fromAgent: "laptop-a/@system", peerSender: "system", raw: false, enqueuedAtMs: 3 },
+          { message: "from afar", fromAgent: "laptop-c/app/scout", peerSender: "agent", raw: false, enqueuedAtMs: 4 },
+        ]);
+        // Neither the queue nor its attachments stay in the archive.
+        const archived = await readdir(join(runtimeNames.archiveDir(target), await placedArchive(target)));
+        expect(archived).not.toContain("queue.json");
+        expect(archived).not.toContain("queue-attachments");
+      } finally { await exported.cleanup(); }
+    } finally {
+      if (placedDir) await rm(placedDir, { recursive: true, force: true });
+      await rm(staged, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a queue that cannot be read stops the move, and the agent is resumed", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-")));
+    try {
+      const { source, main } = await machines(dir);
+      const a = await depsFor(source, "laptop-a", join(dir, "claude-a"), { queue: new Error("permission denied") });
+      await expect(exportForMove({ repo: "app", id: "worker-1", shared: main[1]! }, a.deps))
+        .rejects.toThrow("Could not read the message queue of worker-1: permission denied; worker-1 was resumed where it was");
+      expect(a.calls.steps).toEqual(["capture worker-1", "pause worker-1", "snapshot worker-1", "resume worker-1", "release"]);
+      // Machine-bound messages aside, the senders of this machine are named from the other.
+      expect(carriedMessages([{ id: "x", message: "hi", fromAgent: "@coordinator", raw: false, enqueuedAtMs: 1 }], "laptop-a"))
+        .toEqual([{ message: "hi", fromAgent: "laptop-a/@coordinator", peerSender: "system", raw: false, enqueuedAtMs: 1 }]);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 

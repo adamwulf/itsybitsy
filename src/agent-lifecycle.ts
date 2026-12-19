@@ -74,6 +74,15 @@ function formatArchiveTimestamp(date: Date = new Date()): string {
   );
 }
 
+/**
+ * A new archive key for `agentId`, from this machine's clock. Keys sort by
+ * that local time, and rehire takes the newest: a moved archive gets one
+ * here too (src/peers/move-agent.ts), not the other machine's.
+ */
+export function newArchiveKey(agentId: string, date: Date = new Date()): string {
+  return `${formatArchiveTimestamp(date)}-${agentId}`;
+}
+
 const RETIREMENT_PAYLOAD_DIR = ".retirement";
 const RETIREMENT_MANIFEST_FILE = "retirement.json";
 const WORKTREE_PATCH_FILE = "worktree.patch";
@@ -305,7 +314,7 @@ export async function prepareAgentRetirement(
     throw new Error(`invalid agent id: ${agentId}`);
   }
 
-  const archiveKey = `${formatArchiveTimestamp()}-${agentId}`;
+  const archiveKey = newArchiveKey(agentId);
   const archivePath = join(runtimeNames.runtimeDir(repoPath), "archive", archiveKey);
   if (await lstat(archivePath).then(() => true).catch(() => false)) {
     throw new Error(`retirement archive already exists: ${archiveKey}`);
@@ -446,6 +455,55 @@ export async function cleanupPreparedRetirement(
     await deleteUnpublishedHead(repoPath, prepared.archiveKey, prepared.manifest.headRef);
   }
   await rm(prepared.payloadDir, { recursive: true, force: true }).catch(() => {});
+}
+
+/** A retirement's archive written while the agent stays as it is ({@link snapshotAgentArchive}). */
+export interface AgentArchiveSnapshot {
+  archiveKey: string;
+  manifest: RetirementManifestV1;
+  /** Removes the retained HEAD ref and the prepared payload in the agent's folder. */
+  release(): Promise<void>;
+}
+
+/**
+ * A retirement's archive of agent `agentId` (with its own worktree), written
+ * into `folder` while the agent itself stays as it is: a move sends it, and
+ * retires the agent only once it landed (SPEC §20.4 "Moving an agent"). The
+ * same preparation a retirement makes, and the files it publishes from it:
+ * the metadata and runtime files, the worktree's settings, the pane's
+ * scrollback (`output.log`), the patch of the tracked changes, the untracked
+ * files and the manifest (no team pruned). Its HEAD stays at the manifest's
+ * `headRef` until `release`. Nothing else changes: no team is pruned and no
+ * queue is touched.
+ */
+export async function snapshotAgentArchive(
+  repoPath: string,
+  agentId: string,
+  agentDir: string,
+  folder: string,
+): Promise<AgentArchiveSnapshot> {
+  const prepared = await prepareAgentRetirement(repoPath, agentId, agentDir, true);
+  const release = () => cleanupPreparedRetirement(repoPath, prepared);
+  try {
+    await mkdir(folder, { recursive: true });
+    const runtimeDir = join(prepared.payloadDir, RUNTIME_DIR);
+    for (const fileName of ["meta.json", ...RETIREMENT_RUNTIME_FILES, "settings.local.json"]) {
+      const source = join(runtimeDir, fileName);
+      if (await Bun.file(source).exists().catch(() => false)) await cp(source, join(folder, fileName));
+    }
+    const output = join(agentDir, "output.log");
+    if ((await lstat(output).catch(() => null))?.isFile()) await cp(output, join(folder, "output.log"));
+    await cp(join(prepared.payloadDir, WORKTREE_PATCH_FILE), join(folder, WORKTREE_PATCH_FILE));
+    for (const path of prepared.manifest.untrackedFiles) {
+      await copySnapshotEntry(join(prepared.payloadDir, UNTRACKED_DIR, path), join(folder, UNTRACKED_DIR, path));
+    }
+    const manifest: RetirementManifestV1 = { ...prepared.manifest, prunedTeams: [] };
+    await Bun.write(join(folder, RETIREMENT_MANIFEST_FILE), JSON.stringify(manifest, null, 2) + "\n");
+    return { archiveKey: prepared.archiveKey, manifest, release };
+  } catch (err) {
+    await release().catch(() => {});
+    throw err;
+  }
 }
 
 async function deleteUnpublishedHead(repoPath: string, archiveKey: string, headRef: string): Promise<void> {

@@ -1,6 +1,7 @@
 import { parseHandoffLifecycleRequest, lifecycleTimeout, lifecyclePast, type HandoffLifecycleAction, type RemoteLifecycleRequest } from "./remote-lifecycle";
-import { MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, MOVE_CHECK_TIMEOUT_MS, MOVE_COMMITS_INTERRUPTED, parseMoveCheckRequest, type MoveCheckRequest } from "./move-check";
+import { MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, MOVE_CHECK_TIMEOUT_MS, MOVE_AGENT_INTERRUPTED, MOVE_COMMITS_INTERRUPTED, parseMoveCheckRequest, type MoveCheckRequest } from "./move-check";
 import { parseMoveCommitsRequest, type MoveCommitsRequest } from "./move-bundle";
+import { parseMoveAgentRequest, type MoveAgentRequest } from "./move-agent";
 import { incomingCommitsRef } from "./move-commits";
 import { requestLookup } from "../request-lookup";
 import { isPidAliveCtx } from "../agents";
@@ -164,6 +165,29 @@ export function handoffMoveCommits(peer: string, machine: string, request: MoveC
     prepare: async () => ({ peer, moveCommits: request }),
     keepResultOnCancel: true,
     claimOwnerGone: MOVE_COMMITS_INTERRUPTED,
+  });
+}
+
+/**
+ * Ask the endpoint-owning `ib watch` to move an agent to or from paired
+ * machine `peer` (SPEC §20.4 "Moving agents"). The wait is renewed by the
+ * transfer's progress and by each phase of the move. On success the result's
+ * stdout is what the move reports, as JSON (`parseImportedAgent`).
+ */
+export function handoffMoveAgent(peer: string, machine: string, request: MoveAgentRequest, signal: AbortSignal): Promise<IbCommandResult> {
+  const where = request.direction === "push" ? `${machine} and this machine` : `this machine and ${machine}`;
+  return handoffPeerRequest({
+    signal, id: randomUUID(),
+    success: output => ({ stdout: output, stderr: "" }),
+    overall: {
+      machine: where, timeout: IDLE_TIMEOUT_MS, idle: true, unknown: `outcome unknown — check ${where} for ${request.id}`,
+      timedOut: `the move made no progress for ${IDLE_TIMEOUT_MS / 1000} s; check ${where} for ${request.id}`,
+      unclaimed: "ib watch did not take the request within 10 s",
+      notRunning: MOVE_CHECK_NOT_RUNNING,
+    },
+    prepare: async () => ({ peer, moveAgent: request }),
+    keepResultOnCancel: true,
+    claimOwnerGone: MOVE_AGENT_INTERRUPTED,
   });
 }
 
@@ -373,6 +397,8 @@ type Lifecycle = (peer: string, request: RemoteLifecycleRequest, transfer: Outgo
 type MoveCheck = (peer: string, request: MoveCheckRequest, transfer: Pick<OutgoingTransfer, "signal" | "verifyClient">) => Promise<string>;
 /** Carry an agent's commits to or from `peer`; resolves to the carried commits as JSON. */
 type CarryCommits = (peer: string, request: MoveCommitsRequest, transfer: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">) => Promise<string>;
+/** Move an agent to or from `peer`; resolves to what the move reports, as JSON. */
+type MoveAgent = (peer: string, request: MoveAgentRequest, transfer: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">) => Promise<string>;
 
 /** Copy the peer's watch log; resolves to `encodeWatchLogOutput`'s JSON. A read changes nothing, so it has no client check. */
 type WatchLogFetch = (peer: string, options: { signal: AbortSignal; includeCoordinatorStatus: boolean }) => Promise<string>;
@@ -459,9 +485,11 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
       await rm(join(dir, "files"), { recursive: true, force: true });
       // A move check changes nothing, so its outcome is no result, not an unknown one.
       const kind = await readRequest(join(dir, "request.json")).then(
-        request => request?.moveCheck !== undefined ? "check" : request?.moveCommits !== undefined ? "commits" : null, () => null);
+        request => request?.moveCheck !== undefined ? "check" : request?.moveCommits !== undefined ? "commits"
+          : request?.moveAgent !== undefined ? "move" : null, () => null);
       await writeJson(dir, "result.json", {
-        ok: false, error: kind === "check" ? MOVE_CHECK_INTERRUPTED : kind === "commits" ? MOVE_COMMITS_INTERRUPTED : "outcome unknown — check the recipient",
+        ok: false, error: kind === "check" ? MOVE_CHECK_INTERRUPTED : kind === "commits" ? MOVE_COMMITS_INTERRUPTED
+          : kind === "move" ? MOVE_AGENT_INTERRUPTED : "outcome unknown — check the recipient",
       });
     }
   }
@@ -479,7 +507,7 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
   // delay scan claims. The claim and recovery rules are the same in both queues.
   async function poll(send: Send | undefined, log: (line: string) => void, ownsEndpoint = () => true, dispatchFinished?: () => void,
     runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch, checkMove?: MoveCheck,
-    carryCommits?: CarryCommits, scanUsage?: UsageScan): Promise<void> {
+    carryCommits?: CarryCommits, scanUsage?: UsageScan, moveAgent?: MoveAgent): Promise<void> {
     const lane = scanUsage ? scans : ordinary;
     const base = lane.path();
     const claimed = join(base, ".claimed");
@@ -516,13 +544,14 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
             const submitter = await inspectTransferDirectory(dir);
             if (submitter.state !== "verified-live") throw new Error("Cannot verify the peer-outbox client");
             const request = await readRequest(join(dir, "request.json"));
-            const { peer, header: raw, origin, lifecycle, watchLog, includeCoordinatorStatus, usageSnapshot, usageScan, moveCheck, moveCommits } = request;
-            const operationCount = [raw, lifecycle, watchLog, usageSnapshot, usageScan, moveCheck, moveCommits].filter(value => value !== undefined).length;
+            const { peer, header: raw, origin, lifecycle, watchLog, includeCoordinatorStatus, usageSnapshot, usageScan, moveCheck, moveCommits, moveAgent: moving } = request;
+            const operationCount = [raw, lifecycle, watchLog, usageSnapshot, usageScan, moveCheck, moveCommits, moving].filter(value => value !== undefined).length;
             const header = raw === undefined ? undefined : parseSendHeader(raw);
             if (operationCount !== 1 || (header && header.id !== id) || typeof peer !== "string" ||
                 (watchLog !== undefined && watchLog !== true) || (usageSnapshot !== undefined && usageSnapshot !== true) ||
                 (moveCheck !== undefined && (typeof moveCheck !== "object" || moveCheck === null || Array.isArray(moveCheck))) ||
                 (moveCommits !== undefined && (typeof moveCommits !== "object" || moveCommits === null || Array.isArray(moveCommits))) ||
+                (moving !== undefined && (typeof moving !== "object" || moving === null || Array.isArray(moving))) ||
                 (usageScan !== undefined && (usageScan !== true || Object.keys(request).length !== 2)) ||
                 Boolean(scanUsage) !== (usageScan === true)) {
               throw new Error("Invalid peer-outbox request");
@@ -553,7 +582,7 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
               if (!ownsEndpoint()) controller.abort(new Error("Send cancelled"));
               // A carry whose CLI is gone without a cancel (its terminal closed)
               // stops: it holds this watch's one bundle slot while it runs.
-              if (moveCommits !== undefined && submitter.owner && !isPidAliveCtx.fn(submitter.owner.pid)) {
+              if ((moveCommits !== undefined || moving !== undefined) && submitter.owner && !isPidAliveCtx.fn(submitter.owner.pid)) {
                 controller.abort(new Error("Carry interrupted"));
               }
               checkCancel();
@@ -586,6 +615,20 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
                     verifyClient();
                     if (!ownsEndpoint() || existsSync(join(dir, "cancel")) || existsSync(join(dir, "timeout"))) {
                       throw new Error("Usage snapshot transfer interrupted");
+                    }
+                  },
+                });
+                result = { ok: true, id, output };
+              } else if (moving !== undefined) {
+                if (!moveAgent) throw new Error("Moving agents is unavailable in this ib watch");
+                const output = await moveAgent(peer, parseMoveAgentRequest(moving), {
+                  signal: controller.signal, onProgress,
+                  // Asked before the move retires or writes anything, and again right
+                  // before an import's ref update: a cancel the CLI recorded counts at once.
+                  verifyClient: () => {
+                    verifyClient();
+                    if (!ownsEndpoint() || existsSync(join(dir, "cancel")) || existsSync(join(dir, "timeout"))) {
+                      throw new Error("Move interrupted");
                     }
                   },
                 });
@@ -665,6 +708,6 @@ type UsageScanPoll = (scan: UsageScan, log: (line: string) => void, ownsEndpoint
 export type PeerOutboxPoll = ((
   send: Send, log: (line: string) => void, ownsEndpoint?: () => boolean, dispatchFinished?: () => void,
   runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch, checkMove?: MoveCheck,
-  carryCommits?: CarryCommits,
+  carryCommits?: CarryCommits, scanUsage?: UsageScan, moveAgent?: MoveAgent,
 ) => Promise<void>) & { pollUsageScans?: UsageScanPoll };
 export const pollPeerOutbox: PeerOutboxPoll = createPeerOutboxPoll();

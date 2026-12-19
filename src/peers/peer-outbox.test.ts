@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetUserHome, setUserHome } from "../home";
 import { waitFor } from "../test-utils";
-import { createPeerOutboxPoll, handoffMoveCheck, handoffMoveCommits, handoffRemoteMessage, handoffUsageScan, handoffWatchLog, peerClaimWindowCtx, textHeader, pollPeerOutbox } from "./peer-outbox";
-import { MOVE_COMMITS_INTERRUPTED } from "./move-check";
+import { createPeerOutboxPoll, handoffMoveAgent, handoffMoveCheck, handoffMoveCommits, handoffRemoteMessage, handoffUsageScan, handoffWatchLog, peerClaimWindowCtx, textHeader, pollPeerOutbox } from "./peer-outbox";
+import { MOVE_AGENT_INTERRUPTED, MOVE_COMMITS_INTERRUPTED } from "./move-check";
 import { MAX_HEADER_BYTES } from "./transfer-limits";
 
 let home: string;
@@ -812,4 +812,38 @@ test("a carry request with an unknown direction is refused without carrying", as
     async () => { carries++; return ""; });
   expect(await Bun.file(join(base, ".claimed", id + `@${process.pid}-100`, "result.json")).json()).toEqual({ ok: false, error: "Unknown carry direction" });
   expect(carries).toBe(0);
+});
+
+test("a move goes to ib watch's mover, with its progress, and what it reports comes back", async () => {
+  await Bun.write(join(home, ".itsybitsy", "peer", "endpoint.lock"), String(process.pid));
+  const request = { direction: "pull" as const, repo: "app", id: "worker-1", shared: "a".repeat(40) };
+  const client = handoffMoveAgent("peer", "laptop-b", request, new AbortController().signal);
+  await waitFor(async () => (await fs.readdir(base).catch(() => [])).some(name => !name.startsWith(".")));
+  const seen: unknown[] = [];
+  const report = JSON.stringify({ message: "Rehired agent: worker-1", resumed: true, warnings: [] });
+  const claimedDir = async () => join(base, ".claimed", (await fs.readdir(join(base, ".claimed"))).find(name => !name.startsWith("."))!);
+  const sequence = async () => (await Bun.file(join(await claimedDir(), "progress")).json().catch(() => null))?.sequence ?? 0;
+  await createPeerOutboxPoll()(async () => "", () => {}, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    async (peer, moving, transfer) => {
+      seen.push([peer, moving]);
+      transfer.verifyClient!();
+      // A heartbeat reports no new bytes, yet each renews the CLI's wait.
+      transfer.onProgress!(0);
+      await waitFor(async () => await sequence() === 1);
+      transfer.onProgress!(0);
+      await waitFor(async () => await sequence() === 2);
+      return report;
+    });
+  expect(seen).toEqual([["peer", request]]);
+  expect(await client).toEqual({ ok: true, exitCode: 0, stderr: "", stdout: report });
+});
+
+test("a move whose ib watch died after claiming it says to check both machines", async () => {
+  const { client, ready, claimed } = await readyRequest();
+  await Bun.write(join(ready, "request.json"), JSON.stringify({ peer: "peer", moveAgent: { direction: "push", repo: "app", id: "w", shared: "a".repeat(40) } }));
+  await mkdir(join(base, ".claimed"), { recursive: true });
+  await fs.rename(ready, claimed);
+  processStartEpochSecondsCtx.set(pid => pid === process.pid ? 201 : client.start);
+  await createPeerOutboxPoll().recover();
+  expect(await Bun.file(join(claimed, "result.json")).json()).toEqual({ ok: false, error: MOVE_AGENT_INTERRUPTED });
 });

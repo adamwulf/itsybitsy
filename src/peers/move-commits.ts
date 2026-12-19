@@ -77,11 +77,15 @@ export const MAX_MOVE_BUNDLE_BYTES = 256 * 1024 * 1024;
 export const bundleTooLarge = (id: string): string => `The commits of ${id} make a bundle over ${MAX_MOVE_BUNDLE_BYTES / 1024 / 1024} MiB`;
 
 /** The head of agent `id`'s branch in bundle `file`, which must hold exactly that branch. */
-async function bundleHead(run: RunCommand, repoPath: string, id: string, file: string, signal?: AbortSignal): Promise<string> {
+/** How the messages name `ref`: the agent's branch as `agent/<id>`, any other ref as itself. */
+const refLabel = (ref: string, id: string): string => ref === agentBranchRef(id) ? `agent/${id}` : ref;
+
+async function bundleHead(run: RunCommand, repoPath: string, id: string, file: string, signal?: AbortSignal,
+  ref = agentBranchRef(id)): Promise<string> {
   const listed = await run(["git", "-C", repoPath, "bundle", "list-heads", file], signal);
   const heads = listed.stdout.split("\n").filter(Boolean);
   const match = listed.exitCode === 0 && heads.length === 1 ? /^([0-9a-f]{40}|[0-9a-f]{64}) (\S+)$/.exec(heads[0]!) : null;
-  if (!match || match[2] !== agentBranchRef(id)) throw new Error(`The bundle does not hold exactly the branch of ${id}`);
+  if (!match || match[2] !== ref) throw new Error(`The bundle does not hold exactly the ${ref === agentBranchRef(id) ? "branch" : "commits"} of ${id}`);
   return match[1]!;
 }
 
@@ -109,7 +113,7 @@ export const partialCloneLacks = (id: string): string =>
   `This repo is a partial clone that lacks objects the commits of ${id} need: fetch them here (check out or diff those commits), then carry again`;
 
 /** `git merge-base --is-ancestor`: 0 yes, 1 no, anything else git's own failure. */
-const isAncestor = async (run: RunCommand, repoPath: string, older: string, newer: string, signal?: AbortSignal) =>
+export const isAncestor = async (run: RunCommand, repoPath: string, older: string, newer: string, signal?: AbortSignal) =>
   (await run(["git", "-C", repoPath, "merge-base", "--is-ancestor", older, newer], signal)).exitCode;
 
 /**
@@ -119,18 +123,20 @@ const isAncestor = async (run: RunCommand, repoPath: string, older: string, newe
  * receiving machine then already has. The head is the one the bundle holds:
  * the branch can move while git packs it, so it is checked again. A bundle
  * that grows past {@link MAX_MOVE_BUNDLE_BYTES} while git writes it is stopped.
+ * `ref` is the agent's branch unless given: a move bundles the ref a
+ * retirement keeps its HEAD under.
  */
 export async function createAgentBundle(run: RunCommand, repoPath: string, id: string, shared: string, file: string,
-  signal?: AbortSignal): Promise<{ head: string; empty: boolean }> {
-  const ref = agentBranchRef(id);
+  signal?: AbortSignal, ref = agentBranchRef(id)): Promise<{ head: string; empty: boolean }> {
+  const label = refLabel(ref, id);
   const tip = (await run(["git", "-C", repoPath, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], signal)).stdout.trim();
-  if (!OBJECT_ID.test(tip)) throw new Error(`Branch agent/${id} was not found`);
-  if (!await hasCommit(run, repoPath, shared, signal)) throw new Error(`Commit ${shared.slice(0, 10)} is not in the history of agent/${id}`);
+  if (!OBJECT_ID.test(tip)) throw new Error(ref === agentBranchRef(id) ? `Branch agent/${id} was not found` : `${ref} was not found`);
+  if (!await hasCommit(run, repoPath, shared, signal)) throw new Error(`Commit ${shared.slice(0, 10)} is not in the history of ${label}`);
   const covered = await isAncestor(run, repoPath, tip, shared, signal);
   if (covered === 0) return { head: tip, empty: true };
   const behind = covered === 1 ? await isAncestor(run, repoPath, shared, tip, signal) : covered;
-  if (behind === 1) throw new Error(`Commit ${shared.slice(0, 10)} is not in the history of agent/${id}`);
-  if (behind !== 0) throw new Error(`Could not find commit ${shared.slice(0, 10)} in the history of agent/${id}`);
+  if (behind === 1) throw new Error(`Commit ${shared.slice(0, 10)} is not in the history of ${label}`);
+  if (behind !== 0) throw new Error(`Could not find commit ${shared.slice(0, 10)} in the history of ${label}`);
   // Git writes the bundle to `<file>.lock`, then renames it.
   const tooLarge = new AbortController();
   const measure = setInterval(() => {
@@ -156,9 +162,9 @@ export async function createAgentBundle(run: RunCommand, repoPath: string, id: s
     const lacks = MISSING_OBJECT.test(made.stderr) && await isPartialClone(run, repoPath, signal);
     throw new Error(lacks ? partialCloneLacks(id) : `Could not bundle the commits of ${id}`);
   }
-  const head = await bundleHead(run, repoPath, id, file, signal);
+  const head = await bundleHead(run, repoPath, id, file, signal, ref);
   if (head !== tip && await isAncestor(run, repoPath, shared, head, signal) !== 0) {
-    throw new Error(`Branch agent/${id} changed while it was bundled; try again`);
+    throw new Error(`${ref === agentBranchRef(id) ? `Branch agent/${id}` : ref} changed while it was bundled; try again`);
   }
   return { head, empty: false };
 }
@@ -185,6 +191,8 @@ async function checkBundleHeader(file: string, id: string): Promise<void> {
 }
 
 export interface ImportOptions {
+  /** The ref the bundle holds: the agent's branch unless given (a move's holds its retained HEAD's ref). */
+  ref?: string;
   /** The head the other machine announced; a bundle that holds another is refused before anything is stored. */
   expectedHead?: string;
   /** The commit the bundle was asked to start after: the head must have it in its history. */
@@ -213,7 +221,7 @@ export async function storeAgentBundle(run: RunCommand, repoPath: string, id: st
   if ((await run(["git", "-C", repoPath, "bundle", "verify", "-q", file], signal)).exitCode !== 0) {
     throw new Error("This repo cannot take the bundle: it lacks the commits the bundle starts from, or the bundle is malformed");
   }
-  const head = await bundleHead(run, repoPath, id, file, signal);
+  const head = await bundleHead(run, repoPath, id, file, signal, options.ref);
   const whole = `The commits of ${id} did not arrive whole`;
   if (options.expectedHead !== undefined && head !== options.expectedHead) throw new Error(whole);
   // `shared` must be a commit already here, that very object: not a tag naming
@@ -249,8 +257,8 @@ export async function storeAgentBundle(run: RunCommand, repoPath: string, id: st
  * the ref's lock file behind and refuse the next carry. A caller that stops
  * waiting for it reports an unknown outcome, since it may still land.
  */
-export async function keepIncomingRef(run: RunCommand, repoPath: string, id: string, head: string): Promise<void> {
-  const target = incomingCommitsRef(id);
+export async function keepIncomingRef(run: RunCommand, repoPath: string, id: string, head: string,
+  target = incomingCommitsRef(id)): Promise<void> {
   if ((await run(["git", "-c", "core.hooksPath=/dev/null", "-C", repoPath, "update-ref", target, head])).exitCode !== 0) {
     throw new Error(`Could not keep the commits of ${id} as ${target}`);
   }

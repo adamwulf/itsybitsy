@@ -375,6 +375,9 @@ function padToWidth(str: string, width: number): string {
 /** The right pane's text for a selected remote-only repo header, in every mode but TREE (SPEC §20.5). */
 export const REMOTE_RIGHT_PANE_TEXT = "Not available for remote agents";
 
+/** The header's red notice for a Ctrl+C with a move of an agent under way ({@link Dashboard.ctrlC}). */
+export const MOVE_IN_PROGRESS_NOTICE = "Move in progress (Ctrl+C again to force quit)";
+
 /** How long quitting waits for its peer step (`shutdownPeerTransfers`): the 2 s its Telegram and scheduler steps get too. */
 export const PEER_QUIT_BOUND_MS = 2_000;
 
@@ -2290,19 +2293,25 @@ export class DashboardComponent implements Component {
   }
 
   /**
-   * The quit path's peer step: `stopRemoteSends()` and the service's shutdown,
-   * waited for up to {@link PEER_QUIT_BOUND_MS}, after which `quitDashboard`
+   * The quit path's peer step. First a move of an agent under way finishes or
+   * undoes itself, with the link up (`drainMoves`, up to 120 s; `say` tells
+   * the terminal it waits): cut off half way, a move can leave its agent
+   * retired on both machines. Then `stopRemoteSends()` and the service's
+   * shutdown, waited for up to {@link PEER_QUIT_BOUND_MS}, after which `quitDashboard`
    * exits. A send or fan-out still delivering or cleaning up then is cut off:
    * the remote staging it leaves (owned by this process) is removed by the
    * next startup's transfer recovery (`sweepOutgoingDirectories`), and a
    * fan-out's unaccepted local copy under /tmp is left to OS cleanup, as a
    * published snapshot is (SPEC §4.1.2). `setTimer` is a test seam.
    */
-  async shutdownPeerTransfers(service: Pick<PeerService, "shutdown">, setTimer = quitBoundTimer) {
+  async shutdownPeerTransfers(service: Pick<PeerService, "shutdown"> & Partial<Pick<PeerService, "drainMoves">>, setTimer = quitBoundTimer,
+    say?: (line: string) => void, force = false) {
+    // A forced quit (a second Ctrl+C, {@link ctrlC}) does not wait for a move.
+    if (!force) await service.drainMoves?.(say).catch(() => {});
     let clear: (() => void) | undefined;
     try {
       await Promise.race([
-        Promise.allSettled([this.stopRemoteSends(), service.shutdown()]),
+        Promise.allSettled([this.stopRemoteSends(), service.shutdown(force)]),
         new Promise<void>(resolve => { clear = setTimer(PEER_QUIT_BOUND_MS, resolve); }),
       ]);
     } finally { clear?.(); }
@@ -2837,6 +2846,23 @@ export class DashboardComponent implements Component {
         if (next) this.openDialog(next);
       });
     }
+  }
+
+  /** Until when a second Ctrl+C forces the quit: while the move-in-progress notice shows. */
+  private forceQuitUntil = 0;
+
+  /**
+   * What a Ctrl+C does. With a move of an agent under way, in either
+   * direction (`moving`), the first only says so, in red in the header, and
+   * quits nothing; a second while that notice shows forces the quit, without
+   * waiting for the move. With none, it quits.
+   */
+  ctrlC(moving: boolean, now = Date.now()): "warn" | "quit" | "force" {
+    if (!moving) return "quit";
+    if (now < this.forceQuitUntil) return "force";
+    this.forceQuitUntil = now + this.noticeMs;
+    this.setNotice(MOVE_IN_PROGRESS_NOTICE, "error");
+    return "warn";
   }
 
   setNotice(text: string, kind: "info" | "error") {
@@ -5423,7 +5449,8 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   let scheduler: Scheduler | null = null;
   /** The startup + hourly orphan scan (SPEC §8.3): started at the end of this function. */
   let orphanScanTimer: OrphanScanTimer | null = null;
-  const quitDashboard = (pauseRepoCoordinators: boolean): void => {
+  /** `force`: a second Ctrl+C with a move of an agent under way, which the quit does not wait for. */
+  const quitDashboard = (pauseRepoCoordinators: boolean, force = false): void => {
     if (quitting) return;
     quitting = true;
     const finishBounce = !pauseRepoCoordinators && tgToken && bounceStarted
@@ -5513,7 +5540,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     // close() can take about a second, and a stuck one must not hold up the
     // exit. What a send or fan-out cut off at the bound leaves behind is
     // described at shutdownPeerTransfers.
-    const stopPeers = dashboard.shutdownPeerTransfers(peerService);
+    const stopPeers = dashboard.shutdownPeerTransfers(peerService, undefined, line => terminalOutput.writeControl(`${line}\n`), force);
     // Flush layout save to disk before exiting, then release coordinator
     Promise.all([
       finishBounce,
@@ -5549,7 +5576,11 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   });
   installDashboardInput(tui, {
     onInput: (data) => dashboard.handleInput(data),
-    onQuit: () => quitDashboard(true),
+    // A move under way: the first Ctrl+C only says so; a second forces the quit.
+    onQuit: () => {
+      const action = dashboard.ctrlC(peerService.movesUnderWay());
+      if (action !== "warn") quitDashboard(true, action === "force");
+    },
     filterTerminalResponse: colorDetection.inputFilter,
     typePickerKeyboard,
   });

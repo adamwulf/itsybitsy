@@ -34,6 +34,9 @@ export const MAX_MOVE_CHECK_LINE_CHARS = 300;
 export const MOVE_CHECK_NOT_RUNNING = "Moving agents needs ib watch running on this machine";
 /** A move check whose ib watch here stopped after taking it (recovery, or a shutdown). */
 export const MOVE_CHECK_INTERRUPTED = "ib watch stopped during the move check";
+/** This machine's ib watch stopped while it moved an agent: check both machines for it. */
+export const MOVE_AGENT_INTERRUPTED = "ib watch stopped while moving the agent; it may have landed on the other machine, and is paused on the " +
+  "one it came from: check the other machine (ib list there); if it is there, ib retire it where it came from; if not, ib resume it there or move it again";
 /** This machine's ib watch stopped while it carried commits: the receiving machine may have them already. */
 export const MOVE_COMMITS_INTERRUPTED = "ib watch stopped while carrying commits; the receiving machine may already have them";
 /** Ids, nicknames and type names are file and directory names here: at most 255 characters. */
@@ -102,7 +105,25 @@ export interface MoveAgentFacts {
    * relayed by an ib watch from before them), which sends the base alone.
    */
   history?: string[];
+  /**
+   * Whether the volume of the agent's repo tells file names apart by case
+   * ({@link volumeCaseSensitive}). The receiving machine refuses the move when
+   * its own volume differs, or when this is absent (an ib that does not say).
+   */
+  caseSensitive?: boolean;
 }
+
+/**
+ * Whether the volume `repoPath` is on tells file names apart by case: its
+ * `.GIT` is looked up, which only a case-insensitive volume finds (as
+ * `.git`). Null when that could not be read.
+ */
+export async function volumeCaseSensitive(deps: Pick<MoveCheckDeps, "pathState">, repoPath: string): Promise<boolean | null> {
+  const state = await deps.pathState(join(repoPath, ".GIT"));
+  return state === "unreadable" ? null : state === "missing";
+}
+
+const caseKind = (sensitive: boolean) => sensitive ? "case-sensitive" : "case-insensitive";
 
 /** Why the move cannot happen (`problems`), and what would change if it did (`warnings`). */
 export interface MoveCheckFindings {
@@ -154,6 +175,12 @@ export interface MoveCheckDeps {
   run(cmd: string[], signal?: AbortSignal): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   /** The transcript a rehire resumes (`findClaudeTranscript`); throws when one is there but cannot be opened. */
   findTranscript(meta: AgentMeta, checkout: string): Promise<string | undefined>;
+  /**
+   * What a retirement of agent `id` would drop from its worktree, one line
+   * each (`readWorktreeProblems`), or null when git could not say. Stops
+   * its git once `signal` aborts.
+   */
+  worktreeProblems(worktree: string, id: string, signal?: AbortSignal): Promise<string[] | null>;
   /** Why a retirement of the agent could not start (its own preconditions), or null. Stops its git once `signal` aborts. */
   retirementProblem(agentDir: string, worktree: string, signal?: AbortSignal): Promise<string | null>;
   /** The repo's id, or null when none was assigned yet; never assigns one. Throws when it cannot be read. */
@@ -169,6 +196,14 @@ export interface MoveCheckDeps {
   /** Why this machine cannot run an agent's kernel sandbox (not macOS, no sandbox-exec), or null. */
   sandboxUnavailable(): string | null;
 }
+
+/**
+ * An agent type a move can carry: a type file's name (letters, digits, `.`,
+ * `_`, `-`; not a `_` layer), not a coordinator's. The check on both
+ * machines and the import use this one rule.
+ */
+export const isMovableTypeName = (value: unknown): value is string =>
+  typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value) && !value.includes("..") && !isCoordinatorType(value);
 
 const repoInput = (repo: RepoEntry): RepoReadInput => ({ path: repo.path, name: repoDisplayName(repo), registryName: repo.name });
 
@@ -231,14 +266,22 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   const agentType = typeof meta.agentType === "string" && meta.agentType ? meta.agentType : null;
   if (agentType === null && !isCoordinatorType(meta.agentType)) {
     problems.push(`${agent.id} has no agent type: a move derives its sandbox policy from its type`);
+  } else if (agentType !== null && !isCoordinatorType(agentType) && !isMovableTypeName(agentType)) {
+    problems.push(`${agent.id}'s agent type ${agentType} is not a type name a move can carry`);
   }
   const agentDir = agent.storageDir ?? join(runtimeNames.agentsDir(agent.repoPath), agent.id);
   const worktree = join(agentDir, "repo");
   if (meta.worktree !== false) {
     const retirement = await deps.retirementProblem(agentDir, worktree, signal);
     if (retirement) problems.push(`${agent.id} cannot be retired: ${retirement}`);
-    // Tracked changes are not probed: comparing their contents runs the
-    // repo's clean filters (Git LFS's among them), which write.
+    signal?.throwIfAborted();
+    // Work a retirement would drop, found now as the move finds it again once
+    // the agent is paused (it can change meanwhile). Its status takes no
+    // index lock; a clean filter it runs (Git LFS's) may store content in its
+    // own cache, as the move's own scan does.
+    const lost = await deps.worktreeProblems(worktree, agent.id, signal).catch(() => null);
+    if (lost === null) problems.push(`Could not read the state of ${agent.id}'s worktree`);
+    else problems.push(...lost.map(problem => `${agent.id} cannot move: ${problem}`));
     signal?.throwIfAborted();
     if (cli === "claude") {
       try {
@@ -265,7 +308,19 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   if (base !== null && await isPartialClone(deps.run, agent.repoPath, signal)) {
     warnings.push(`${agent.repoRegistryName} here is a partial clone: a carry needs every object in the commits it sends (fetch them, then carry)`);
   }
+  // The bundle carries LFS pointers, not their content: the receiving
+  // machine's checkout fetches that from the LFS server.
+  if (meta.worktree !== false && (await deps.run(["git", "-C", agent.repoPath, "grep", "-q", "-I", "-e", "filter=lfs",
+    `refs/heads/agent/${agent.id}`, "--", ":(glob)**/.gitattributes"], signal)).exitCode === 0) {
+    warnings.push(`${agent.repoRegistryName} uses Git LFS: a move carries LFS files as pointers, so commit them and push their content ` +
+      `first (git lfs push --all <remote> agent/${agent.id})`);
+  }
   if (meta.manager) warnings.push(`${agent.id} would no longer be managed by ${meta.manager}`);
+  // Names that differ only in case, or a rename that changes only case, do
+  // not survive a move between volumes that differ in this: the receiving
+  // machine refuses one.
+  const caseSensitive = await volumeCaseSensitive(deps, agent.repoPath);
+  if (caseSensitive === null) problems.push(`Could not tell whether the volume of ${agent.repoRegistryName} here tells file names apart by case`);
   return {
     problems, warnings,
     agent: {
@@ -275,6 +330,7 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
       repo: agent.repoRegistryName,
       base,
       history,
+      ...caseSensitive !== null && { caseSensitive },
     },
   };
 }
@@ -315,9 +371,22 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
     return { problems, warnings, shared: null };
   }
   const repo = matching[0]!;
+  // Only between volumes alike in telling names apart by case: across them,
+  // files whose names differ only in case could be lost or merged.
+  const caseSensitive = await volumeCaseSensitive(deps, repo.path);
+  if (facts.caseSensitive === undefined) {
+    problems.push("The agent's machine did not say whether its volume tells file names apart by case: update ib there");
+  } else if (caseSensitive === null) {
+    problems.push(`Could not tell whether the volume of ${repo.name} here tells file names apart by case`);
+  } else if (caseSensitive !== facts.caseSensitive) {
+    problems.push(`${repo.name} is on a ${caseKind(caseSensitive)} volume here and a ${caseKind(facts.caseSensitive)} one on the agent's machine: ` +
+      "a move between them could lose files whose names differ only in case");
+  }
   // The type gives the agent its sandbox policy here (a move derives it again),
   // and an enabled sandbox needs Seatbelt on this machine.
-  if (facts.agentType !== null) {
+  if (facts.agentType !== null && !isMovableTypeName(facts.agentType)) {
+    problems.push(`Agent type ${facts.agentType} is not a type name a move can carry`);
+  } else if (facts.agentType !== null) {
     let sandboxed = false;
     try { sandboxed = await deps.typeSandbox(facts.agentType); }
     catch { problems.push(`Agent type ${facts.agentType} could not be loaded here, with its inherits chain`); }
@@ -439,16 +508,18 @@ const isRepoName = (value: unknown): value is string => isStoredRepoName(value) 
 
 function parseFacts(raw: unknown): MoveAgentFacts | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const { id, nickname, agentType, repo, base, history } = raw as Record<string, unknown>;
+  const { id, nickname, agentType, repo, base, history, caseSensitive } = raw as Record<string, unknown>;
   if (!isAgentId(id) || !isRepoName(repo)) return null;
+  if (caseSensitive !== undefined && typeof caseSensitive !== "boolean") return null;
+  const volume = caseSensitive === undefined ? {} : { caseSensitive };
   if (nickname !== null && !isLineText(nickname, MAX_ID_CHARS)) return null;
   if (agentType !== null && (!isLineText(agentType, MAX_ID_CHARS) || agentType.includes("/"))) return null;
   if (base !== null && (typeof base !== "string" || !OBJECT_ID.test(base))) return null;
   // An ib from before bundles sends no history: the merge base alone, then, and the absence is kept.
-  if (history === undefined) return { id, nickname, agentType, repo, base };
+  if (history === undefined) return { id, nickname, agentType, repo, base, ...volume };
   if (!Array.isArray(history) || history.length > MAX_SAMPLED_COMMITS || (base === null && history.length) ||
       !history.every(commit => typeof commit === "string" && OBJECT_ID.test(commit))) return null;
-  return { id, nickname, agentType, repo, base, history: [...history] };
+  return { id, nickname, agentType, repo, base, history: [...history], ...volume };
 }
 
 /** A `move-check` request, from the trusted link or the peer outbox. Every field is checked before anything is read. */
@@ -552,7 +623,7 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
     { queueDirForKey }, { readMachineName }] =
     await Promise.all([import("../agents"), import("../registry"), import("../agent-types"), import("../agent-transcript"),
       import("../repo-id"), import("../resolve-target"), import("../outbox"), import("../machine-name")]);
-  return {
+  const local: MoveCheckDeps = {
     listRepos,
     readAgents: async repos => {
       const { agents, errors } = await readAgentsOfRepos(repos, false);
@@ -601,6 +672,8 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
       }
     },
     findTranscript: findClaudeTranscript,
+    worktreeProblems: async (worktree, id, signal) =>
+      (await import("./move-agent")).readWorktreeProblems(cmd => local.run(cmd, signal), worktree, id),
     retirementProblem: localRetirementProblem,
     repoId: storedRepoId,
     queueDir: queueDirForKey,
@@ -613,4 +686,5 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
     sandboxUnavailable: () => process.platform !== "darwin" ? `Seatbelt requires macOS (this machine is ${process.platform})`
       : Bun.which("sandbox-exec") ? null : "sandbox-exec was not found",
   };
+  return local;
 }

@@ -14340,6 +14340,48 @@ describe("Unified peer repos in the Agents tree", () => {
     } finally { stagingRoot.mockRestore(); processStartEpochSecondsCtx.reset(); resetUserHome(); await rm(home, { recursive: true, force: true }); }
   });
 
+  test("Ctrl+C with a move under way says so in red and quits nothing; a second while that shows forces the quit", () => {
+    const { dashboard } = setup();
+    // No move: it quits.
+    expect(dashboard.ctrlC(false, 1_000)).toBe("quit");
+    expect(dashboard.ctrlC(true, 1_000)).toBe("warn");
+    expect(dashboard.notice).toBe("Move in progress (Ctrl+C again to force quit)");
+    expect((dashboard as unknown as { lastSentNoticeKind: string }).lastSentNoticeKind).toBe("error");
+    expect(dashboard.ctrlC(true, 1_000 + dashboard.noticeMs - 1)).toBe("force");
+    // Once the notice is gone, the next one only warns again.
+    expect(dashboard.ctrlC(true, 1_000 + dashboard.noticeMs)).toBe("warn");
+  });
+
+  test("a forced quit does not wait for a move: the service's shutdown is told to abandon it", async () => {
+    const { dashboard } = setup();
+    const steps: string[] = [];
+    await dashboard.shutdownPeerTransfers({
+      drainMoves: async () => { steps.push("drain"); },
+      shutdown: async abandon => { steps.push(`shutdown ${abandon}`); },
+    }, () => () => {}, undefined, true);
+    expect(steps).toEqual(["shutdown true"]);
+  });
+
+  test("quitting waits for a move of an agent under way before the peer step's 2 s bound starts", async () => {
+    const { dashboard } = setup();
+    const moving = Promise.withResolvers<void>();
+    const steps: string[] = [];
+    const bounds: number[] = [];
+    const said: string[] = [];
+    let returned = false;
+    const quitting = dashboard.shutdownPeerTransfers({
+      drainMoves: async say => { steps.push("drain"); say?.("Waiting up to 120 s for a move of an agent to finish…"); await moving.promise; },
+      shutdown: async () => { steps.push("shutdown"); },
+    }, ms => { bounds.push(ms); return () => {}; }, line => said.push(line)).then(() => { returned = true; });
+    await Bun.sleep(10);
+    // The move holds the quit: no shutdown, and no bound armed, until it ends.
+    expect({ steps, bounds, returned }).toEqual({ steps: ["drain"], bounds: [], returned: false });
+    expect(said).toEqual(["Waiting up to 120 s for a move of an agent to finish…"]);
+    moving.resolve();
+    await quitting;
+    expect({ steps, bounds }).toEqual({ steps: ["drain", "shutdown"], bounds: [2000] });
+  });
+
   test("a mixed-case local registry root resolves a relative reference for the peer", async () => {
     const project = await mkdtemp(join(tmpdir(), "ib-project-case-"));
     try {

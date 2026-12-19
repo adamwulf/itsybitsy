@@ -5,10 +5,11 @@ import { resolveRepo, type RepoEntry } from "../registry";
 import * as runtimeNames from "../runtime-names";
 import type { ResolvedSendTarget } from "../resolve-target";
 import {
-  checkMoveSource, checkMoveTarget, MOVE_CHECK_HOST_DEADLINE_MS, MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, MOVE_COMMITS_INTERRUPTED, parseMoveCheckReply,
+  checkMoveSource, checkMoveTarget, MOVE_CHECK_HOST_DEADLINE_MS, MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, MOVE_AGENT_INTERRUPTED, MOVE_COMMITS_INTERRUPTED, parseMoveCheckReply,
   isMergeBaseCarriedWarning, type MoveAgentFacts, type MoveCheckDeps, type MoveCheckFindings, type MoveCheckReply, type MoveCheckRequest,
 } from "./move-check";
 import { parseCarriedCommits, type MoveCommitsRequest } from "./move-bundle";
+import { parseImportedAgent, type MoveAgentRequest } from "./move-agent";
 import { incomingCommitsRef } from "./move-commits";
 import { remoteLifecycleDenial } from "./remote-start-caller";
 import { cleanPeerName, type Peer } from "./store";
@@ -20,11 +21,12 @@ import { cleanPeerName, type Peer } from "./store";
  * agent; the machine that would receive it checks that it can. This machine
  * runs its own half and asks the paired machine for the other half through
  * its `ib watch`. `--commits` then carries the agent's commits to the other
- * machine as a git bundle (SPEC §20.4 "Carrying commits"). Moving the agent
- * itself does not exist yet: without one of those the command refuses.
+ * machine as a git bundle (SPEC §20.4 "Carrying commits"). Without a flag the
+ * agent itself moves: retired where it is, its archive and commits carried,
+ * and rehired on the other machine.
  */
 
-export const MOVE_USAGE = "Usage: ib move <agent> <machine> --check | --commits";
+export const MOVE_USAGE = "Usage: ib move <agent> <machine> [--check | --commits]";
 
 export interface MoveCliDeps {
   /** The remote lifecycle commands' caller decision: a human outside tmux. Null allows. */
@@ -41,6 +43,8 @@ export interface MoveCliDeps {
   handoff(peer: string, machine: string, request: MoveCheckRequest, signal: AbortSignal): Promise<IbCommandResult>;
   /** Carry the agent's commits through this machine's `ib watch` (`handoffMoveCommits`): its stdout is the carried commits as JSON. */
   carry(peer: string, machine: string, request: MoveCommitsRequest, signal: AbortSignal): Promise<IbCommandResult>;
+  /** Move the agent through this machine's `ib watch` (`handoffMoveAgent`): its stdout is what the move reports, as JSON. */
+  move(peer: string, machine: string, request: MoveAgentRequest, signal: AbortSignal): Promise<IbCommandResult>;
 }
 
 type Machine = { name: string; peer?: string };
@@ -169,14 +173,11 @@ export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSi
   cancelGraceMs = MOVE_CANCEL_GRACE_MS, localDeadlineMs = MOVE_CHECK_HOST_DEADLINE_MS): Promise<IbCommandResult> {
   const parsed = parseMoveArgs(args);
   if ("error" in parsed) return fail(parsed.error);
-  if (!parsed.check && !parsed.commits) {
-    return fail(`ib move only checks a move, or carries an agent's commits, so far: add --check to see whether ${parsed.agent} can move to ${parsed.machine}, or --commits to carry its commits there`);
-  }
   // Once a carry is handed to ib watch, Ctrl-C cannot say whether it landed.
   const carrying: CarryState = {};
   const stopped = (): IbCommandResult => carrying.started ? carryCancelled(carrying.started) : cancelled();
   try {
-    const mode = parsed.commits ? "commits" : "check";
+    const mode = parsed.commits ? "commits" : parsed.check ? "check" : "move";
     const result = await untilAborted(check(parsed, deps, signal, localDeadlineMs, mode, carrying), signal, cancelGraceMs);
     // A carry handed over reports its own outcome, Ctrl-C or not.
     return signal.aborted && !carrying.started ? stopped() : result;
@@ -187,15 +188,18 @@ export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSi
 }
 
 /**
- * The carry this run handed to ib watch, if any: the agent, the machine that
- * would receive its commits, and the check's findings, which follow any
- * outcome, a cancelled one included.
+ * The carry or move this run handed to ib watch, if any: the agent, the
+ * machines, and the check's findings, which follow any outcome, a cancelled
+ * one included.
  */
-type CarryState = { started?: { id: string; to: string; notes: string[] } };
+type CarryState = { started?: { kind: "carry" | "move"; id: string; from: string; to: string; notes: string[] } };
 
-const carryCancelled = ({ id, to, notes }: { id: string; to: string; notes: string[] }): IbCommandResult => ({
+const carryCancelled = ({ kind, id, from, to, notes }: NonNullable<CarryState["started"]>): IbCommandResult => ({
   ok: false, exitCode: 130, stdout: "",
-  stderr: [`Carry cancelled: ${to} may already have the commits of ${id} (check ${incomingCommitsRef(id)} there)`, ...notes].join("\n"),
+  stderr: [kind === "move"
+    ? `Move cancelled: ${id} may have landed on ${to} (or still be landing there), and is paused on ${from}. Check ${to} ` +
+      `(ib list on ${to}): if it is there, ib retire ${id} on ${from}; if not, ib resume ${id} on ${from} starts it, or move it again`
+    : `Carry cancelled: ${to} may already have the commits of ${id} (check ${incomingCommitsRef(id)} there)`, ...notes].join("\n"),
 });
 
 /**
@@ -245,7 +249,7 @@ async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, carrying: Ca
   // Only a commit the agent's machine offered: the merge base or its sample.
   if (shared !== facts.base && !facts.history.includes(shared)) return cannot(`${to.name} named a commit the agent's history was not sampled at`);
   const other = (from.peer ? from : to) as Required<Machine>;
-  carrying.started = { id, to: to.name, notes: refused };
+  carrying.started = { kind: "carry", id, from: from.name, to: to.name, notes: refused };
   const result = await deps.carry(other.peer, other.name, { direction: from.peer ? "pull" : "push", repo: facts.repo, id, shared }, signal);
   if (!result.ok) {
     // Ctrl-C before the request was taken is a carry that never started;
@@ -277,6 +281,55 @@ async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, carrying: Ca
   return { ok: true, exitCode: 0, stdout: done, stderr: notes.join("\n") };
 }
 
+/**
+ * The move itself: with both halves of the check passed, hand the move to
+ * this machine's ib watch, from the shared commit the receiving half named.
+ */
+async function moveAgentNow(deps: MoveCliDeps, signal: AbortSignal, carrying: CarryState, id: string, from: Machine, to: Machine,
+  facts: MoveAgentFacts, shared: string | null | undefined, halves: { machine: string; findings: MoveCheckFindings }[],
+  targetChecked: boolean): Promise<IbCommandResult> {
+  const problems = halves.flatMap(({ machine, findings }) => findings.problems.map(text => `  ${machine}: ${text}`));
+  if (problems.length || !targetChecked) return report(id, from.name, to.name, halves);
+  const oldIb = (machine: string) => fail(`${machine} runs an ib without moves, or this machine's ib watch predates them: update ib there, or restart ib watch here`);
+  if (shared === undefined) return oldIb(to.name);
+  if (facts.history === undefined) return oldIb(from.name);
+  if (shared === null) return fail(`${id} cannot move from ${from.name} to ${to.name}: ${to.name} named no commit to start a bundle from`);
+  if (shared !== facts.base && !facts.history.includes(shared)) {
+    return fail(`${id} cannot move from ${from.name} to ${to.name}: ${to.name} named a commit the agent's history was not sampled at`);
+  }
+  // The move carries the merge base when the receiving machine lacks it: that warning is the move's to keep.
+  const warnings = halves.flatMap(({ machine, findings }) => findings.warnings
+    .filter(text => !(facts.base !== null && shared !== facts.base && isMergeBaseCarriedWarning(text, facts.base)))
+    .map(text => `Warning: ${machine}: ${text}`));
+  const other = (from.peer ? from : to) as Required<Machine>;
+  carrying.started = { kind: "move", id, from: from.name, to: to.name, notes: warnings };
+  const result = await deps.move(other.peer, other.name, { direction: from.peer ? "pull" : "push", repo: facts.repo, id, shared }, signal);
+  if (!result.ok) {
+    if (signal.aborted && result.exitCode === 130) {
+      return result.stderr === "cancelled before sending"
+        ? { ok: false, exitCode: 130, stdout: "", stderr: ["Move cancelled before it started", ...warnings].join("\n") }
+        : carryCancelled(carrying.started);
+    }
+    const own = moveWatchFailure(result.stderr);
+    return fail([own ?? `Could not move ${id} from ${from.name} to ${to.name}: ${result.stderr || result.stdout || "no result"}`, ...warnings].join("\n"));
+  }
+  let raw: unknown;
+  try { raw = JSON.parse(result.stdout); } catch { raw = null; }
+  const moved = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? parseImportedAgent(raw as Record<string, unknown>) : null;
+  if (!moved) return fail([`Moved ${id}, but its result was malformed: check ${to.name} for it`, ...warnings].join("\n"));
+  const done = moved.resumed ? `Moved ${id} from ${from.name} to ${to.name}`
+    : moved.paused ? `Moved ${id} from ${from.name} to ${to.name}, paused as it was: ib resume ${id} on ${to.name} starts it`
+    : `Moved ${id} from ${from.name} to ${to.name}, but it is stopped on ${to.name}: ${moved.stopped ?? `ib resume ${id} there starts it`}`;
+  return { ok: true, exitCode: 0, stdout: done, stderr: [...warnings, ...moved.warnings.map(line => `Warning: ${to.name}: ${line}`)].join("\n") };
+}
+
+/** {@link ownWatchFailure} for a move, whose stopped or too-old ib watch reads as the move's. */
+function moveWatchFailure(stderr: string): string | null {
+  if (stderr === "Invalid peer-outbox request") return "This machine's ib watch predates moving agents: restart ib watch here";
+  if (stderr === "Watcher shutting down" || stderr === "Endpoint stopped" || stderr === MOVE_AGENT_INTERRUPTED) return MOVE_AGENT_INTERRUPTED;
+  return ownWatchFailure(stderr);
+}
+
 /** {@link ownWatchFailure} for a carry, whose stopped or too-old ib watch reads as the carry's. */
 function carryWatchFailure(stderr: string): string | null {
   if (stderr === "Invalid peer-outbox request") return MOVE_COMMITS_OLD_WATCH;
@@ -285,7 +338,7 @@ function carryWatchFailure(stderr: string): string | null {
 }
 
 async function check(parsed: { agent: string; machine: string }, deps: MoveCliDeps, signal: AbortSignal, localDeadlineMs: number,
-  mode: "check" | "commits" = "check", carrying: CarryState = {}): Promise<IbCommandResult> {
+  mode: "check" | "commits" | "move" = "check", carrying: CarryState = {}): Promise<IbCommandResult> {
   const denial = await deps.denial();
   if (denial !== null) return fail(remoteLifecycleDenial(denial, "move"));
   const [local, peers, repos] = await Promise.all([deps.readMachineName(), deps.readPeers(), deps.listRepos()]);
@@ -348,6 +401,7 @@ async function check(parsed: { agent: string; machine: string }, deps: MoveCliDe
     }
     if (signal.aborted) return cancelled();
     if (mode === "commits" && source.agent) return carryCommits(deps, signal, carrying, id, from, to, source.agent, shared, halves, targetChecked);
+    if (mode === "move" && source.agent) return moveAgentNow(deps, signal, carrying, id, from, to, source.agent, shared, halves, targetChecked);
     return report(id, from.name, to.name, halves);
   }
   // The paired machine has the agent; this machine would receive it.
@@ -365,12 +419,13 @@ async function check(parsed: { agent: string; machine: string }, deps: MoveCliDe
   }
   if (signal.aborted) return cancelled();
   if (mode === "commits" && source.agent) return carryCommits(deps, signal, carrying, id, from, to, source.agent, shared, halves, targetChecked);
+  if (mode === "move" && source.agent) return moveAgentNow(deps, signal, carrying, id, from, to, source.agent, shared, halves, targetChecked);
   return report(id, from.name, to.name, halves);
 }
 
 /** This machine's dependencies, loaded on use so `ib move` alone pays for them. */
 export async function localMoveCliDeps(): Promise<MoveCliDeps> {
-  const [{ readMachineName }, { readPeers }, { listRepos }, { resolveAgentTarget }, { localMoveCheckDeps }, { handoffMoveCheck, handoffMoveCommits },
+  const [{ readMachineName }, { readPeers }, { listRepos }, { resolveAgentTarget }, { localMoveCheckDeps }, { handoffMoveCheck, handoffMoveCommits, handoffMoveAgent },
     { lifecycleCliCaller }, { hasLivePeerWatcher }] =
     await Promise.all([import("../machine-name"), import("./store"), import("../registry"), import("../resolve-target"),
       import("./move-check"), import("./peer-outbox"), import("./cli-lifecycle"), import("./endpoint-lock")]);
@@ -381,5 +436,6 @@ export async function localMoveCliDeps(): Promise<MoveCliDeps> {
     checkDeps: localMoveCheckDeps,
     handoff: handoffMoveCheck,
     carry: handoffMoveCommits,
+    move: handoffMoveAgent,
   };
 }

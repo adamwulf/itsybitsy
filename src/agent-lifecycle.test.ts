@@ -26,6 +26,7 @@ import {
   orphanScanSpawnCtx,
   orphanScanProcessCtx,
   isBunTestCommand,
+  snapshotAgentArchive,
 } from "./agent-lifecycle";
 import { isPidAliveCtx, killPidCtx, sleepMsCtx } from "./agents";
 import { setWatchLogPath, resetWatchLogPath } from "./watch-log";
@@ -464,6 +465,62 @@ describe("agent-lifecycle", () => {
         } finally { resetUserHome(); await rm(dir, { recursive: true, force: true }); }
       });
     }
+    test("a snapshot is a retirement's archive of an agent that stays as it is, its HEAD retained until released", async () => {
+      const dir = await makeTempDir();
+      const repo = join(dir, "repo");
+      await mkdir(repo);
+      const git = async (cwd: string, ...args: string[]) => {
+        const proc = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+        const text = await new Response(proc.stdout).text();
+        expect(await proc.exited).toBe(0);
+        return text.trim();
+      };
+      try {
+        await git(repo, "init", "-q", "-b", "main");
+        await Bun.write(join(repo, "a.txt"), "one\n");
+        await git(repo, "add", "a.txt");
+        await git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "base");
+        const agentDir = join(repo, ".itsybitsy", "agents", "agent-test");
+        const worktree = join(agentDir, "repo");
+        await mkdir(agentDir, { recursive: true });
+        await git(repo, "worktree", "add", "-q", "-b", "agent/agent-test", worktree);
+        await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id: "agent-test", worktree: true }));
+        await Bun.write(join(agentDir, "prompt.txt"), "work\n");
+        await Bun.write(join(agentDir, "output.log"), "scrollback\n");
+        // Work in progress: a tracked edit and an untracked file.
+        await Bun.write(join(worktree, "a.txt"), "two\n");
+        await mkdir(join(worktree, "notes"));
+        await Bun.write(join(worktree, "notes", "todo.txt"), "todo\n");
+        const head = await git(worktree, "rev-parse", "HEAD");
+
+        const folder = join(dir, "snapshot");
+        const snapshot = await snapshotAgentArchive(repo, "agent-test", agentDir, folder);
+        const ref = `refs/itsybitsy/retired/${snapshot.archiveKey}/head`;
+        expect(snapshot.manifest).toMatchObject({ agentId: "agent-test", worktree: true, gitHead: head, headRef: ref,
+          untrackedFiles: ["notes/todo.txt"], prunedTeams: [] });
+        expect(JSON.parse(await Bun.file(join(folder, "retirement.json")).text())).toEqual(snapshot.manifest);
+        expect(await Bun.file(join(folder, "meta.json")).json()).toEqual({ id: "agent-test", worktree: true });
+        expect(await Bun.file(join(folder, "prompt.txt")).text()).toBe("work\n");
+        expect(await Bun.file(join(folder, "output.log")).text()).toBe("scrollback\n");
+        expect(await Bun.file(join(folder, "worktree.patch")).text()).toContain("+two");
+        expect(await Bun.file(join(folder, "untracked", "notes", "todo.txt")).text()).toBe("todo\n");
+        expect(await git(repo, "rev-parse", ref)).toBe(head);
+        // The agent itself is as it was: its worktree, its work, its branch and files.
+        expect(await Bun.file(join(worktree, "a.txt")).text()).toBe("two\n");
+        expect(await Bun.file(join(worktree, "notes", "todo.txt")).text()).toBe("todo\n");
+        expect(await git(repo, "rev-parse", "agent/agent-test")).toBe(head);
+        expect(await Bun.file(join(agentDir, "meta.json")).exists()).toBe(true);
+        expect(await Bun.file(join(agentDir, "output.log")).exists()).toBe(true);
+        expect(await readdir(join(repo, ".itsybitsy", "archive")).catch(() => [])).toEqual([]);
+        // Released: the ref and the prepared payload go; a retirement can be prepared again.
+        await snapshot.release();
+        expect(await git(repo, "for-each-ref", "--format=%(refname)", ref)).toBe("");
+        expect(await readdir(agentDir)).not.toContain(".retirement");
+        const again = await snapshotAgentArchive(repo, "agent-test", agentDir, join(dir, "again"));
+        await again.release();
+      } finally { await rm(dir, { recursive: true, force: true }); }
+    });
+
     test("validates safe relative paths and rejects traversal", () => {
       expect(isSafeRetirementRelativePath("nested/file.txt")).toBe(true);
       expect(isSafeRetirementRelativePath("../escape")).toBe(false);

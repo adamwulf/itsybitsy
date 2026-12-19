@@ -75,10 +75,15 @@ import { finishRecovery, sweepDiffCopies, sweepOutgoingDirectories } from "./tra
 
 import { createPeerOutboxPoll, type pollPeerOutbox } from "./peer-outbox";
 import type { AttachmentEntry, SendHeader } from "./send-frame";
-import { PEER_CLOSE, cleanRemoteText, closeQuietly, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestMergePush, requestMoveBundle, requestMoveBundleFetch, requestMoveCheck, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
-import { acceptMoveCheck, localMoveCheckDeps, MOVE_COMMITS_INTERRUPTED, type MoveCheckDeps, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
+import { singleLine } from "./single-line";
+import { PEER_CLOSE, PeerErrorReply, cleanRemoteText, closeQuietly, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestMergePush, requestMoveBundle, requestMoveBundleFetch, requestMoveCheck, requestMoveExport, requestMoveImport, requestMoveLanded, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
 import {
-  bundleAgentCommits, MOVE_BUNDLE_FETCH_OP, MOVE_BUNDLE_OP, pullAgentBundle, receiveMoveBundle,
+  exportForMove, importMovedAgent, localMoveAgentDeps, MOVE_EXPORT_OP, MOVE_IMPORT_OP, pausedText, receiveMoveImport, retireMovedAgent,
+  type ImportedAgent, type MoveAgentDeps, type MoveAgentRequest, type MoveExportRequest, type MoveLandedRequest, type RetiredCopy,
+} from "./move-agent";
+import { acceptMoveCheck, localMoveCheckDeps, MOVE_AGENT_INTERRUPTED, MOVE_COMMITS_INTERRUPTED, type MoveCheckDeps, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
+import {
+  bundleAgentCommits, MOVE_BUNDLE_FETCH_OP, MOVE_BUNDLE_OP, prepareScratch, pullAgentBundle, receiveMoveBundle, removeScratch, writeWhole,
   type CarriedCommits, type MoveBundleDeps, type MoveBundleRequest, type MoveCommitsRequest,
 } from "./move-bundle";
 import type { RemoteSnapshotReply } from "./remote-snapshot";
@@ -217,6 +222,8 @@ export interface PeerServiceDeps {
   moveCheck?: () => Promise<MoveCheckDeps>;
   /** Carrying an agent's commits as a bundle (move-bundle.ts), made per request. Without it both bundle ops are refused. */
   moveBundles?: () => Promise<MoveBundleDeps>;
+  /** Moving an agent (move-agent.ts), made per request. Without it both move ops are refused. */
+  moveAgents?: () => Promise<MoveAgentDeps>;
   remoteQuestions?: RemoteQuestionDeps;
   remotePermissions?: RemotePermissionDeps;
   /** [Send Esc] from a paired dashboard on this machine's agents (SPEC §20.4 "Remote Esc"). */
@@ -285,6 +292,7 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
     },
     moveCheck: localMoveCheckDeps,
     moveBundles: localMoveCheckDeps,
+    moveAgents: localMoveAgentDeps,
     remoteQuestions: { listRepos, acknowledgeQuestion, notice },
     remotePermissions: { listRepos, effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, notice },
     remoteEsc: { listRepos, sendTmuxEscape, prepareCoordinatorEscape: () => prepareCoordinatorEscape(IB_COORDINATOR_SESSION, machine, log), notice },
@@ -420,6 +428,24 @@ export function describePaths(paths: readonly IrohPath[]): { key: string; text: 
   const shown = paths.find((path) => !path.relay) ?? paths[0];
   if (shown === undefined) return { key: "none", text: "no open path" };
   return { key: `open\0${shown.relay}`, text: `${describe(shown)} (none selected, ${paths.length} open)` };
+}
+
+/** How long ib watch waits on quitting for a move under way (SPEC §20.4 "Moving an agent"). */
+export const MOVE_SHUTDOWN_WAIT_MS = 120_000;
+
+/**
+ * What to do about a move whose outcome is open: the agent is retired
+ * `where`, and may be on `machine` (or still landing there).
+ */
+function moveUnresolved(id: string, machine: string): string {
+  return `${id} is paused here and may have landed on ${machine}: check ${machine} (ib list on ${machine}); ` +
+    `if it is there, ib retire ${id} here; if not, ib resume ${id} here starts it, or move it again`;
+}
+
+/** A paused copy left on the machine the agent came from, said as a warning of a move that landed. */
+function copyLeft(id: string, machine: string | null, copy: RetiredCopy): string {
+  const where = machine === null ? "here" : `on ${machine}`;
+  return `${id}'s paused copy ${where} was not retired: ${copy.detail}; ib retire ${id}${machine === null ? "" : ` on ${machine}`} removes it`;
 }
 
 /** `transfer` with `progress` also told of each of its progress reports. */
@@ -564,6 +590,15 @@ export class PeerService {
   private readonly headerReaders = new Set<import("./pairing").PairStream>();
   private readonly agentTypePublishSlot = { busy: false };
   private readonly moveBundleSlot = { busy: false };
+  /** Moves under way here, in either direction: {@link drainMoves} lets them finish or undo themselves first. */
+  private readonly moves = new Set<Promise<void>>();
+  /** Set once quitting starts: no new move, in or out (a rollback still comes in). */
+  private movesClosed = false;
+  /** The one drain of moves, once quitting starts ({@link drainMoves}). */
+  private draining: Promise<void> | undefined;
+  /** Sent exports, each held until the machine that took it says how its import ended, or a while has passed. */
+  /** The packs this ib watch's exports may have sent whole (`sentMove`), by archive key: a `move-landed` for one retires its paused copy. */
+  private readonly sentMoves = new Map<string, MoveLandedRequest>();
   /** The `ib peer attach` socket, from a successful bind until closeEndpoint. */
   private terminalRelay: Promise<TerminalRelay | null> | null = null;
   private readonly paneReaders = new Set<string>();
@@ -1289,6 +1324,178 @@ export class PeerService {
     } finally { slot.busy = false; }
   }
 
+  /**
+   * Move an agent to or from paired machine `peerId`, for the CLI's handoff
+   * (SPEC §20.4 "Moving an agent"): retire and pack this machine's agent and
+   * push it there, or take the paired machine's agent and rehire it here.
+   * A move that did not land rehires the agent where it was, when nothing
+   * says it may have landed.
+   */
+  async moveAgent(peerId: string, request: MoveAgentRequest,
+    transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<ImportedAgent> {
+    return this.trackMove(this.runMove(peerId, request, transfer));
+  }
+
+  private async runMove(peerId: string, request: MoveAgentRequest,
+    transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<ImportedAgent> {
+    const name = await this.peerName(peerId);
+    transfer?.signal?.throwIfAborted();
+    if (name === null) throw new Error("Machine is no longer paired");
+    const machine = cleanPeerName({ id: peerId, name });
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error(`${machine} is disconnected`);
+    if (!this.deps.moveAgents) throw new Error("Moving agents is unavailable");
+    if (this.movesClosed) throw new Error("ib watch is quitting; the move did not start");
+    const slot = this.moveBundleSlot;
+    if (slot.busy) throw new Error("Another carry of commits or move is running in this ib watch; try again");
+    slot.busy = true;
+    const dropped = connectionGone(conn, machine);
+    const moving = { ...transfer, signal: transfer?.signal ? AbortSignal.any([transfer.signal, dropped]) : dropped };
+    // Asked right before the agent is stopped: the CLI and the pairing still hold.
+    const allowed = async () => {
+      if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
+      await transfer?.verifyClient?.();
+      transfer?.signal?.throwIfAborted();
+    };
+    // While a phase runs here, the CLI's wait starts again every 10 s.
+    const onBeat = () => transfer?.onProgress?.(0);
+    try {
+      const deps = await this.deps.moveAgents();
+      const { direction, ...wanted } = request;
+      if (direction === "pull") return await this.pullMovedAgent(peerId, name, machine, conn, wanted, deps, moving, transfer);
+      const exported = await exportForMove(wanted, deps, { signal: moving.signal, setTimer: this.deps.setTimer, allowed, onBeat });
+      let landed: ImportedAgent;
+      try {
+        const header = { op: MOVE_IMPORT_OP, ...wanted, archiveKey: exported.archiveKey, size: exported.size, sha256: exported.sha256 } as const;
+        landed = await this.transfers.track({ peerId, peerName: name, op: MOVE_IMPORT_OP, direction: "to", files: 1, bytes: exported.size },
+          progress => requestMoveImport(conn, header, exported.dir, machine, this.deps.setTimer, reportingTo(progress, moving)));
+      } catch (err) {
+        const why = err instanceof Error ? err.message : String(err);
+        // The agent is paused here, whatever became of the pack: after FIN it may have landed there too.
+        if (why.startsWith("outcome unknown")) throw new Error(`${why}: ${moveUnresolved(wanted.id, machine)}`, { cause: err });
+        throw new Error(`${why}; ${pausedText(wanted.id, null, exported.running)}`, { cause: err });
+      } finally {
+        void exported.cleanup();
+      }
+      // Landed there: the paused copy here is retired (its archive stays here).
+      const copy = await retireMovedAgent(wanted, deps);
+      return copy.retired ? landed : { ...landed, warnings: [...landed.warnings, copyLeft(wanted.id, null, copy)] };
+    } catch (err) {
+      if (this.shuttingDown || stoppedHere(err)) throw new Error(MOVE_AGENT_INTERRUPTED, { cause: err });
+      throw err;
+    } finally { slot.busy = false; }
+  }
+
+  /**
+   * Keep `move` among the moves {@link shutdown} waits for: an import cut off
+   * half way can leave a half-made agent behind.
+   */
+  private trackMove<T>(move: Promise<T>): Promise<T> {
+    const settled = move.then(() => {}, () => {});
+    this.moves.add(settled);
+    void settled.then(() => this.moves.delete(settled));
+    return move;
+  }
+
+  /**
+   * The pull half of {@link moveAgent}: the paired machine's pack, imported
+   * and rehired here. `moving` ends with the connection; once the whole pack
+   * is here the import needs only `caller` (the CLI, this ib watch).
+   */
+  private async pullMovedAgent(peerId: string, name: string, machine: string, conn: PairConnection, wanted: MoveExportRequest,
+    deps: MoveAgentDeps, moving: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">,
+    caller?: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<ImportedAgent> {
+    await moving.verifyClient?.();
+    const scratch = await prepareScratch(deps, wanted.repo, wanted.id, moving.signal, this.deps.setTimer);
+    /** The archive the paired machine's export made, once its frame is read: `move-landed` names exactly it. */
+    let archiveKey: string | undefined;
+    /** Whether the agent was running there: paused there, or stopped as it was, when the move did not land. */
+    let running = true;
+    let fetched = false;
+    let active: ActiveTransfer | undefined;
+    // The paired machine's spaces while it packs: the CLI's wait starts again,
+    // and the link counts as busy for the slow-link rules.
+    const beat = () => { this.transfers.heartbeat(peerId); moving.onProgress?.(0); };
+    try {
+      try {
+        await requestMoveExport(conn, wanted, chunk => writeWhole(scratch.handle, chunk), machine, this.deps.setTimer, {
+          signal: moving.signal, verifyClient: moving.verifyClient, onBeat: beat,
+          onHeader: (bytes, key, wasRunning) => {
+            archiveKey = key;
+            running = wasRunning;
+            active = this.transfers.begin({ peerId, peerName: name, op: MOVE_EXPORT_OP, direction: "from", files: 1, bytes });
+            moving.onProgress?.(0);
+          },
+          onProgress: bytes => { active?.progress(bytes); moving.onProgress?.(bytes); },
+        });
+      } finally { await scratch.handle.close(); }
+      fetched = true;
+      active?.ok();
+      moving.onProgress?.(0);
+      const moved = await importMovedAgent(scratch.file, { ...wanted, archiveKey: archiveKey! }, deps, {
+        signal: caller?.signal, setTimer: this.deps.setTimer, scratchDir: scratch.dir,
+        onPhase: () => moving.onProgress?.(0), onBeat: () => moving.onProgress?.(0),
+        allowed: async () => {
+          if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
+          await caller?.verifyClient?.();
+          caller?.signal?.throwIfAborted();
+        },
+      });
+      this.deps.log(`peer link: moved ${wanted.id} here from ${singleLine(name)}, into ${wanted.repo}`);
+      // Landed: the paired machine retires the paused copy it kept (its archive stays there).
+      const link = this.poller.connectedConnection(peerId);
+      const copy: RetiredCopy = link === null ? { retired: false, detail: `${machine} is disconnected` }
+        : await requestMoveLanded(link, { repo: wanted.repo, id: wanted.id, archiveKey: archiveKey! }, machine, this.deps.setTimer)
+          .catch((err: unknown) => ({ retired: false, detail: err instanceof Error ? err.message : String(err) }));
+      return copy.retired ? moved : { ...moved, warnings: [...moved.warnings, copyLeft(wanted.id, machine, copy)] };
+    } catch (err) {
+      active?.failed(err);
+      // A refusal before the pack: it says what became of the agent there (resumed, or never stopped).
+      if (!fetched && err instanceof PeerErrorReply) throw err;
+      const why = err instanceof Error ? err.message : String(err);
+      // Nothing landed here. With the frame read, the agent is paused there;
+      // without it, the export may have stopped it or not.
+      if (archiveKey === undefined) {
+        throw new Error(`${why}; ${wanted.id} may be paused on ${machine}: check it there (ib list on ${machine}); ` +
+          `ib resume ${wanted.id} on ${machine} starts it, or move it again`, { cause: err });
+      }
+      throw new Error(`${why}; nothing landed here, and ${pausedText(wanted.id, machine, running)}`, { cause: err });
+    } finally {
+      void removeScratch(scratch.dir);
+    }
+  }
+
+  /**
+   * Stop taking moves, and wait up to {@link MOVE_SHUTDOWN_WAIT_MS} for those
+   * under way here, in either direction, to finish: an import cut off half
+   * way can leave a half-made agent behind (the machine it came from keeps
+   * it paused either way).
+   * Quitting ib watch calls it first (the dashboard, then {@link shutdown}),
+   * with the link and every claim still up; `say` hears that it waits.
+   */
+  /** Whether a move of an agent is under way here, in either direction (a Ctrl+C then asks for a second one). */
+  movesUnderWay(): boolean {
+    return this.moves.size > 0;
+  }
+
+  drainMoves(say?: (line: string) => void): Promise<void> {
+    this.movesClosed = true;
+    // One drain, one deadline: a second call (shutdown after the dashboard's) waits for the same one.
+    return this.draining ??= (async () => {
+      if (!this.moves.size) return;
+      this.deps.log(`peering: waiting up to ${MOVE_SHUTDOWN_WAIT_MS / 1000} s for a move of an agent to finish`);
+      say?.(`Waiting up to ${MOVE_SHUTDOWN_WAIT_MS / 1000} s for a move of an agent to finish…`);
+      let waited: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<"late">(resolve => { waited = setTimeout(() => resolve("late"), MOVE_SHUTDOWN_WAIT_MS); });
+      try {
+        // A rollback admitted meanwhile (a move-restore) is waited for too.
+        while (this.moves.size) {
+          if (await Promise.race([Promise.allSettled([...this.moves]).then(() => "done" as const), deadline]) === "late") return;
+        }
+      } finally { clearTimeout(waited); }
+    })();
+  }
+
   /** The pull half of {@link carryMoveCommits}: the paired machine's bundle, stored here once the CLI, the claim and the pairing still hold. */
   private async pullMoveCommits(peerId: string, name: string, machine: string, conn: PairConnection, wanted: MoveBundleRequest,
     deps: MoveBundleDeps, transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<CarriedCommits> {
@@ -1519,7 +1726,13 @@ export class PeerService {
    * ib watch is exiting: cancel a pending retry and any pairing, stop the
    * poller, close the endpoint, release the lock.
    */
-  async shutdown(): Promise<void> {
+  async shutdown(abandonMoves = false): Promise<void> {
+    // First, with the link and the claims still up. With no move under way
+    // nothing is awaited, so what follows starts at once, as it always did.
+    // A forced quit (a second Ctrl+C) does not wait for one.
+    this.movesClosed = true;
+    if (abandonMoves && this.moves.size) this.deps.log("peering: quitting with a move of an agent under way, not waiting for it (forced)");
+    else if (this.moves.size || this.draining) await this.drainMoves();
     this.shuttingDown = true;
     clearInterval(this.recoveryTimer);
     this.stopLateTimer();
@@ -1735,7 +1948,11 @@ export class PeerService {
           }).then(reply => JSON.stringify(reply)),
           (peer, request, transfer) => this.carryMoveCommits(peer, request, {
             ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
-          }).then(carried => JSON.stringify(carried))));
+          }).then(carried => JSON.stringify(carried)),
+          undefined,
+          (peer, request, transfer) => this.moveAgent(peer, request, {
+            ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
+          }).then(moved => JSON.stringify(moved))));
         const scanPoll = poll.pollUsageScans;
         if (scanPoll) dispatch(scanDispatches, 1, finished => scanPoll(
           (peer, transfer) => this.scanPeerUsage(peer, {
@@ -1811,6 +2028,29 @@ export class PeerService {
             receiveMoveBundle(header, body, options, stillPaired, await this.deps.moveBundles!(), received, phaseDone)),
           bundleAgentCommits: this.deps.moveBundles && (async (request, signal) =>
             bundleAgentCommits(request, await this.deps.moveBundles!(), signal, this.deps.setTimer)),
+          receiveMoveImport: this.deps.moveAgents && (async (header, body, options, stillPaired, received, phaseDone, beat) =>
+            receiveMoveImport(header, body, options, stillPaired, await this.deps.moveAgents!(), received, phaseDone, beat)),
+          exportForMove: this.deps.moveAgents && (async (request, options) => exportForMove(request, await this.deps.moveAgents!(), options)),
+          sentMove: sent => { this.sentMoves.set(sent.archiveKey, sent); },
+          landedMove: this.deps.moveAgents && (async landed => {
+            const sent = this.sentMoves.get(landed.archiveKey);
+            // Only a pack this ib watch sent, for that agent: never another copy of it.
+            if (!sent || sent.repo !== landed.repo || sent.id !== landed.id) {
+              return { retired: false, detail: `this machine's ib watch did not send archive ${landed.archiveKey} (restarted since?)` };
+            }
+            this.sentMoves.delete(landed.archiveKey);
+            const copy = await retireMovedAgent(landed, await this.deps.moveAgents!());
+            this.deps.log(copy.retired ? `peer link: retired ${landed.id} here: it landed on the paired machine (archive ${landed.archiveKey})`
+              : `peer link: ${landed.id} landed on the paired machine; its paused copy here was not retired: ${singleLine(copy.detail)}`);
+            return copy;
+          }),
+          // Each served move, held until its reply is written; none once quitting starts.
+          holdMove: () => {
+            if (this.movesClosed) return null;
+            const held = Promise.withResolvers<void>();
+            void this.trackMove(held.promise);
+            return () => held.resolve();
+          },
           notifyMergePush: (peerId, result, signal) => this.notifyMergePush(peerId, result, signal),
           receiveMergePush: (peerId, result) => this.acceptMergePush(peerId, result),
           acknowledgeQuestion: this.deps.remoteQuestions && ((repo, id, readPeerName) =>

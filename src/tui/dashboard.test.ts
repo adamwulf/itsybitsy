@@ -1904,6 +1904,44 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(dashboard.focus).toBe("agent-tree");
   });
 
+  test("scheduled messages: editing a file path prompts before saving and cancellation preserves the draft", async () => {
+    const { enqueueOutbox, agentOutboxDir, readOutbox } = await import("../outbox");
+    const agent = await setupDashboardWithAgent();
+    const dir = agentOutboxDir(agent);
+    const original = await enqueueOutbox(dir, { message: "check", fromAgent: "", raw: false, deliverAtMs: Date.now() + 60_000 });
+    const folder = await mkdtemp(join(process.cwd(), ".test-scheduled-"));
+    const restore = useAttachmentTemp(folder);
+    try {
+      const file = join(folder, "doc.txt");
+      await Bun.write(file, "attachment");
+      await dashboard.refreshScheduledMessages();
+      dashboard.jumpToMode("STATUS");
+      dashboard.handleInput("p");
+      dashboard.handleInput("\r");
+      const edit = assertDialog(dashboard.dialog, "textarea");
+      for (const ch of " " + file) dashboard.handleInput(ch);
+      edit.onSubmit(edit.buffer.getText());
+      await waitFor(() => dashboard.dialog?.type === "multi-select");
+      dashboard.handleInput("\x1b");
+      await dashboard.flushPendingActions();
+      expect(dashboard.dialog).toBe(edit);
+      expect(edit.buffer.getText()).toBe("check " + file);
+      expect(await readOutbox(dir)).toEqual([original]);
+      edit.onSubmit(edit.buffer.getText());
+      await waitFor(() => dashboard.dialog?.type === "multi-select");
+      await assertDialog(dashboard.dialog, "multi-select").onSubmit([0]);
+      await dashboard.flushPendingActions();
+      const [saved] = await readOutbox(dir);
+      expect(saved!.message).toContain(folder + "/itsybitsy-attachments-");
+      expect(saved!.message).not.toContain(file);
+      expect(saved!.deliverAtMs).toBe(original.deliverAtMs);
+      expect(dashboard.dialog).toBeNull();
+    } finally {
+      restore();
+      await rm(folder, { recursive: true, force: true });
+    }
+  });
+
   test("scheduled messages: both coordinator views support editing the correct queue", async () => {
     const { enqueueOutbox, agentOutboxDir } = await import("../outbox");
     const { getCoordinatorHome } = await import("../coordinator");

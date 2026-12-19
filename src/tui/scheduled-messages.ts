@@ -1,4 +1,5 @@
 import { Key, matchesKey, truncateToWidth } from "@mariozechner/pi-tui";
+import { rm } from "node:fs/promises";
 import type { Agent } from "../agents";
 import { BOUNCE_COMMAND, getCoordinatorHome, isCoordinatorRestartCommand } from "../coordinator";
 import { agentOutboxDir, mutateScheduledMessage, readOutbox, type OutboxMessage } from "../outbox";
@@ -10,6 +11,7 @@ import { localAgentKey } from "./row-keys";
 import { TextBuffer } from "./text-buffer";
 import { SYSTEM_COORDINATOR_ID } from "./agent-tree";
 import { wordWrapLines } from "./wrap";
+import { promptAndStageAttachmentsIfNeeded } from "./attachment-prompt";
 
 type Scheduled = OutboxMessage & { deliverAtMs: number };
 type Queue = { dir: string; messages: Scheduled[]; error?: string };
@@ -116,13 +118,32 @@ export class ScheduledMessages {
     // refresh may move the cursor while the user is editing or confirming.
     const system = this.key === SYSTEM_COORDINATOR_ID;
     const when = time.format(row.deliverAtMs);
-    const apply = (change: { message: string; deliverAtMs: number } | null, editor?: Editor) => {
+    const agent = ctx.rightPane.agent ?? ctx.rightPane.repoCoordinatorAgent;
+    const apply = (edit?: { message: string; minutes?: number; editor: Editor }) => {
+      const editor = edit?.editor;
       this.saving = true;
       if (editor) editor.inFlight = true;
       void ctx.executeAndRefresh(async () => {
+        let stagedDir: string | undefined;
         try {
+          let message = edit?.message;
+          if (message && message !== row.message && agent && editor) {
+            const ready = await promptAndStageAttachmentsIfNeeded({
+              text: message, baseDir: agent.repoPath,
+              showDialog: dialog => ctx.showDialog(dialog),
+              closeDialog: () => { ctx.closeDialog(); ctx.showDialog(editor); },
+              setNotice: (text, kind) => ctx.setNotice(text, kind),
+              onConfirm: (text, directory) => { message = text; stagedDir = directory; },
+            });
+            if (!ready) return;
+          }
+          const change = edit ? {
+            message: message!,
+            deliverAtMs: edit.minutes ? Date.now() + edit.minutes * 60_000 : row.deliverAtMs,
+          } : null;
           const changed = await mutateScheduledMessage(queue.dir, row, change);
           if (changed) {
+            stagedDir = undefined;
             if (editor) ctx.closeDialog();
             ctx.setNotice(change ? "Scheduled message updated" : "Scheduled message deleted", "info");
           } else {
@@ -132,6 +153,7 @@ export class ScheduledMessages {
         } finally {
           this.saving = false;
           if (editor) editor.inFlight = false;
+          if (stagedDir) await rm(stagedDir, { recursive: true, force: true });
         }
       });
     };
@@ -139,7 +161,7 @@ export class ScheduledMessages {
       ctx.showDialog({
         type: "confirm", prompt: `Delete scheduled message for ${when}?\n\n${truncateToWidth(previewText(row), 100, "…")}`,
         focusedButton: "cancel", confirmLabel: "Delete", confirmColor: RED,
-        onYes: () => { ctx.closeDialog(); apply(null); },
+        onYes: () => { ctx.closeDialog(); apply(); },
       });
       return true;
     }
@@ -154,7 +176,7 @@ export class ScheduledMessages {
           ctx.setNotice("Cannot schedule a restart", "error");
           return;
         }
-        apply({ message, deliverAtMs: minutes ? Date.now() + minutes * 60_000 : row.deliverAtMs }, editor);
+        apply({ message, minutes, editor });
       },
     };
     ctx.showDialog(editor);

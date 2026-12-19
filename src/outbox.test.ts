@@ -7,6 +7,7 @@ import {
   enqueueOutbox,
   readOutbox,
   rewriteOutboxRemoving,
+  mutateScheduledMessage,
   deleteAgentOutbox,
   acquireOutboxLock,
   releaseOutboxLock,
@@ -159,6 +160,75 @@ describe("outbox queue", () => {
     const msgs = await readOutbox(dir);
     expect(msgs.map((m) => m.id)).toEqual(["late"]);
   });
+
+  test("editing and deleting a scheduled message preserves its position, metadata and other messages", async () => {
+    await enqueueOutbox(dir, { id: "first", message: "immediate", fromAgent: "", raw: false });
+    const scheduled = await enqueueOutbox(dir, {
+      id: "scheduled", message: "reminder", fromAgent: "", raw: true,
+      enqueuedAtMs: 1, deliverAtMs: 200, team: "backend", noPassthrough: true,
+    });
+    await enqueueOutbox(dir, { id: "last", message: "later", fromAgent: "", raw: false, deliverAtMs: 400 });
+    const before = await readOutbox(dir);
+    const change = { message: "updated reminder", deliverAtMs: 300 };
+    expect(await mutateScheduledMessage(dir, scheduled, change)).toBe(true);
+    const edited = { ...before[1]!, ...change };
+    expect(await readOutbox(dir)).toEqual([before[0]!, edited, before[2]!]);
+    expect(await mutateScheduledMessage(dir, edited, null)).toBe(true);
+    expect(await readOutbox(dir)).toEqual([before[0]!, before[2]!]);
+    expect(await Bun.file(outboxLockPath(dir)).exists()).toBe(false);
+  });
+
+  test("stale message text or deadline cannot overwrite or cancel a scheduled message", async () => {
+    const scheduled = await enqueueOutbox(dir, { message: "reminder", fromAgent: "", raw: false, deliverAtMs: 200 });
+    const original = await readFile(outboxPath(dir), "utf8");
+    for (const stale of [{ ...scheduled, message: "old" }, { ...scheduled, deliverAtMs: 100 }]) {
+      expect(await mutateScheduledMessage(dir, stale, { message: "edited", deliverAtMs: 300 })).toBe(false);
+      expect(await mutateScheduledMessage(dir, stale, null)).toBe(false);
+    }
+    expect(await readFile(outboxPath(dir), "utf8")).toBe(original);
+  });
+
+  test("missing, already delivered and immediate messages cannot be mutated", async () => {
+    const immediate = await enqueueOutbox(dir, { message: "immediate", fromAgent: "", raw: false });
+    expect(await mutateScheduledMessage(dir, immediate, null)).toBe(false);
+    const scheduled = await enqueueOutbox(dir, { message: "reminder", fromAgent: "", raw: false, deliverAtMs: 200 });
+    await rewriteOutboxRemoving(dir, new Set([immediate.id, scheduled.id]));
+    expect(await mutateScheduledMessage(dir, scheduled, null)).toBe(false);
+    expect(await Bun.file(outboxPath(dir)).exists()).toBe(false);
+    const absent = join(dir, "absent");
+    expect(await mutateScheduledMessage(absent, scheduled, null)).toBe(false);
+    await expect(stat(absent)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("deleting the only scheduled message removes the queue file", async () => {
+    const scheduled = await enqueueOutbox(dir, { message: "reminder", fromAgent: "", raw: false, deliverAtMs: 200 });
+    expect(await mutateScheduledMessage(dir, scheduled, null)).toBe(true);
+    expect(await Bun.file(outboxPath(dir)).exists()).toBe(false);
+  });
+
+  test("scheduled mutation surfaces rewrite failures and releases the delivery lock", async () => {
+    const scheduled = await enqueueOutbox(dir, { message: "reminder", fromAgent: "", raw: false, deliverAtMs: 200 });
+    const original = await readFile(outboxPath(dir), "utf8");
+    const spy = spyOn(fs, "rename").mockRejectedValue(new Error("rewrite failed"));
+    try {
+      await expect(mutateScheduledMessage(dir, scheduled, { message: "edited", deliverAtMs: 300 })).rejects.toThrow("rewrite failed");
+      expect(await readFile(outboxPath(dir), "utf8")).toBe(original);
+      expect(await Bun.file(outboxLockPath(dir)).exists()).toBe(false);
+    } finally { spy.mockRestore(); }
+  });
+
+  test("scheduled mutation times out while a delivery holds the lock", async () => {
+    const scheduled = await enqueueOutbox(dir, { message: "reminder", fromAgent: "", raw: false, deliverAtMs: 200 });
+    const lock = await acquireOutboxLock(dir);
+    expect(lock).not.toBeNull();
+    const original = await readFile(outboxPath(dir), "utf8");
+    try {
+      await expect(mutateScheduledMessage(dir, scheduled, null)).rejects.toThrow("Timed out waiting for outbox delivery lock");
+      expect(await readFile(outboxPath(dir), "utf8")).toBe(original);
+      expect(await readFile(outboxLockPath(dir), "utf8")).toBe(`${process.pid}:${lock!.token}`);
+    } finally { await releaseOutboxLock(lock); }
+    expect(await mutateScheduledMessage(dir, scheduled, null)).toBe(true);
+  }, 12_000);
 
   test("deleteAgentOutbox removes both the queue and the lock", async () => {
     await enqueueOutbox(dir, { message: "x", fromAgent: "", raw: false });

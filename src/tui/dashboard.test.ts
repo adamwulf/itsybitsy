@@ -1957,6 +1957,11 @@ describe("DashboardComponent dialog and action handlers", () => {
       const [rescheduled] = await readOutbox(dir);
       expect(rescheduled!.noPassthrough).toBe(true);
       expect(rescheduled!.deliverAtMs!).toBeGreaterThan(original.deliverAtMs!);
+      await rm(file);
+      dashboard.handleInput("\r");
+      assertDialog(dashboard.dialog, "textarea").onSubmit(live + " when ready");
+      await dashboard.flushPendingActions();
+      expect((await readOutbox(dir))[0]).toMatchObject({ message: live + " when ready", noPassthrough: true });
     } finally {
       restore();
       await rm(folder, { recursive: true, force: true });
@@ -13155,6 +13160,18 @@ describe("Unified peer repos in the Agents tree", () => {
         "STATUS": "worker-abc ok",
       };
       for (const mode of PANE_MODES.filter((m) => m !== "TREE" && !FULL_WIDTH_MODES.has(m))) {
+        if (mode === "SCHEDULED MESSAGES") {
+          // Peer rows have no local outbox. Neither a jump nor cycling
+          // forward from STATUS should open another recipient's queue.
+          dashboard.jumpToMode("STATUS");
+          dashboard.jumpToMode(mode);
+          expect(dashboard.currentMode).toBe("STATUS");
+          dashboard.handleInput("p");
+          expect(dashboard.currentMode).toBe("PROXY LOG");
+          dashboard.handleInput("n");
+          expect(dashboard.currentMode).toBe("STATUS");
+          continue;
+        }
         dashboard.jumpToMode(mode);
         await waitFor(() => paneText(dashboard.render(WIDTH), 1) === splitText[mode], { message: `${mode}'s content` });
         const lines = dashboard.render(WIDTH);

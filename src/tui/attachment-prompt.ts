@@ -57,22 +57,21 @@ export function isTmpPath(path: string, resolvedPath?: string): boolean {
 export async function checkCandidateFile(
   ref: PathReference,
   baseDir?: string,
-  includeTmp = false,
 ): Promise<{ path: string; source: string; end: number } | null> {
   let path = ref.path;
   let end = ref.end;
 
-  if (!includeTmp && isTmpPath(path)) return null;
+  if (isTmpPath(path)) return null;
 
   for (;;) {
     const resolved = resolveCandidatePath(path, baseDir);
-    if (!includeTmp && isTmpPath(path, resolved)) return null;
+    if (isTmpPath(path, resolved)) return null;
 
     try {
       const info = await stat(resolved);
       if (!info.isFile()) return null;
       const realSource = await realpath(resolved);
-      if (!includeTmp && isTmpPath(realSource)) return null;
+      if (isTmpPath(realSource)) return null;
       return { path, source: realSource, end };
     } catch {
       if (!ref.quote && /[.,;:!\)\]}]$/.test(path)) {
@@ -128,8 +127,11 @@ export async function startsWithAttachment(text: string): Promise<boolean> {
   if (!text.startsWith("/")) return false;
   try {
     const first = references(text)[0];
-    // Recognize existing /tmp paths too, including copies made by the picker.
-    return first?.start === 0 && !!await checkCandidateFile(first, undefined, true);
+    if (first?.start !== 0) return false;
+    // Multi-component paths (including staged copies) and filenames with
+    // extensions stay text even if the file moves before the user edits.
+    if (first.path.includes("/", 1) || /\.\w/.test(first.path)) return true;
+    return !!await checkCandidateFile(first);
   } catch {
     // As in findCandidateAttachments, incomplete path syntax is ordinary text.
     return false;

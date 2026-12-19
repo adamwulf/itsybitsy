@@ -2950,7 +2950,9 @@ export class DashboardComponent implements Component {
 
   jumpToMode(mode: PaneMode, forceRefresh = false) {
     if (this.remoteSelection?.kind === "remote-coordinator") return;
+    if (mode === "SCHEDULED MESSAGES" && this.remoteSelection) return;
     jumpToMode(this, mode, forceRefresh);
+    if (mode === "SCHEDULED MESSAGES") this.focusManager.setFocus("right-pane");
     // Entering/leaving REPO mode changes whether the per-repo coordinator pane
     // is visible — pause/resume its poller to match.
     this.updatePaneVisibility();
@@ -4416,7 +4418,6 @@ export class DashboardComponent implements Component {
       (this.rightPane.mode === "SCHEDULED MESSAGES" || (this.rightPane.mode === "REPO" && this.rightPane.scheduled.available))) {
       const opening = this.rightPane.mode === "REPO";
       this.jumpToMode(opening ? "SCHEDULED MESSAGES" : "REPO");
-      if (opening) this.focusManager.setFocus("right-pane");
       this.syncSelectedAgent();
     } else {
       this.cyclePaneMode(delta);

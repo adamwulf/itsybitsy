@@ -99,6 +99,7 @@ export interface SendControls {
 
 /** The send dialog's {@link SendControls}: it also hears when the recipient accepts. */
 export interface SendDialogControls extends SendControls {
+  delayMinutes?: number;
   accepted(): void;
 }
 
@@ -272,8 +273,11 @@ function stageLocal(ctx: HandleCtx, agent: Agent, text: string, cancelNotice: st
  * true once the queue accepts it; a failure shows `Send failed: <reason>` and
  * resolves false, so the dialog keeps the draft.
  */
-async function deliverLocal(ctx: HandleCtx, agent: Agent, text: string): Promise<boolean> {
-  const result = await sendStagedMessage(agent, text, { cwd: "/", attachmentBaseDir: agent.repoPath });
+async function deliverLocal(ctx: HandleCtx, agent: Agent, text: string, delayMinutes?: number): Promise<boolean> {
+  const result = await sendStagedMessage(agent, text, {
+    cwd: "/", attachmentBaseDir: agent.repoPath,
+    ...(delayMinutes && { deliverAtMs: Date.now() + delayMinutes * 60_000 }),
+  });
   if (!result.ok) ctx.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
   return result.ok;
 }
@@ -410,9 +414,10 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
     sendLabel: agent.id,
     send: (text, controls) => ctx.executeAndRefresh(async () => {
       // The `s` dialog comes back when its path dialog closes, so a cancel or a failure leaves its draft to retry.
-      if (!await stageLocal(ctx, agent, text, "Send cancelled", (staged) => deliverLocal(ctx, agent, staged), true)) return;
+      const { delayMinutes } = controls;
+      if (!await stageLocal(ctx, agent, text, "Send cancelled", (staged) => deliverLocal(ctx, agent, staged, delayMinutes), true)) return;
       controls.accepted();
-      ctx.setNotice(`Sent to ${agent.id}`, "info");
+      ctx.setNotice(delayMinutes ? `Scheduled for ${agent.id} in ${delayMinutes} min` : `Sent to ${agent.id}`, "info");
     }),
     sendEsc: () => {
       ctx.closeDialog();

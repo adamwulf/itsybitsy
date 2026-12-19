@@ -3624,6 +3624,20 @@ describe("auto-retire on completion (SPEC §21.3)", () => {
     return existsSync(path) ? readFileSync(path, "utf-8") : "";
   }
 
+  test("auto-retire leaves a completed agent available for its scheduled message", async () => {
+    const w1 = onDisk("scheduled", "complete", { auto_retire: true });
+    const dir = agentOutboxDir(w1);
+    await enqueueOutbox(dir, { fromAgent: "", message: "check", raw: false, deliverAtMs: nowMs + 60_000 });
+    await tick([w1]);
+    expect(spawns).toHaveLength(0);
+    nowMs += 60_000;
+    await tick([w1]);
+    expect(spawns).toHaveLength(0);
+    rmSync(join(dir, OUTBOX_FILENAME));
+    await tick([w1]);
+    expect(spawns).toHaveLength(1);
+  });
+
   test("complete with auto_retire runs `ib retire <id> --force` once, detached, from the agent's repo", async () => {
     const w1 = onDisk("w1", "complete", { auto_retire: true });
     expect(w1.meta.auto_retire).toBeUndefined();

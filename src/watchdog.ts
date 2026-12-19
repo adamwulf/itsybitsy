@@ -1024,8 +1024,11 @@ async function autoRetireIfRequested(agent: Agent, tracker: AgentTracker): Promi
   const ageSeconds = Math.floor(nowFn() / 1000) - completedAt;
   if (ageSeconds < AUTO_RETIRE_SETTLE_SECONDS) return false;
 
+  // Retirement deletes the queue. Keep this agent available for a scheduled
+  // user message, including one that is due but hasn't succeeded yet.
+  const queued = await readOutbox(agentOutboxDir({ ...agent, meta }));
+  if (queued.some(message => message.deliverAtMs !== undefined)) return false;
   if (isCodexBackedCli(metadataCliOrClaude(meta.model))) {
-    const queued = await readOutbox(agentOutboxDir({ ...agent, meta }));
     if (queued.some(({ codexShellWakeup }) => codexShellWakeup?.sessionId === meta.transcript?.sessionId &&
         codexShellWakeup?.waitingSince === completedAt)) return false;
   }

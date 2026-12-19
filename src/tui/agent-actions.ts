@@ -1273,6 +1273,7 @@ export function handleMerge(ctx: ActionCtx) {
  * agent the fan-out its `To:` field can pick instead.
  */
 interface SendDialogTarget {
+  allowSchedule?: boolean;
   /** The dialog's title: `Send message to <target>:`. */
   title: string;
   /**
@@ -1317,15 +1318,17 @@ function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
   const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
     type: "textarea",
     prompt: target.title,
+    allowSchedule: target.allowSchedule,
     buffer: new TextBuffer(),
     focusedButton: "text",
     ...(target.fanOut ? { target: newSendTargetField() } : {}),
     ...(target.sendEsc ? { onSendEsc: target.sendEsc } : {}),
-    onSubmit: (message: string) => {
+    onSubmit: (message: string, delayMinutes?: number) => {
       if (dialog.inFlight) return;
       const trimmed = message.trim();
       if (!trimmed) { ctx.closeDialog(); ctx.setNotice("Send cancelled", "info"); return; }
       if (trimmed === BOUNCE_COMMAND) {
+        if (delayMinutes) { ctx.setNotice("Cannot schedule a dashboard restart", "error"); return; }
         ctx.closeDialog();
         void handleWatchBounce(ctx);
         return;
@@ -1333,6 +1336,7 @@ function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
       let pending = false;
       let accepted = false;
       const controls: SendDialogControls = {
+        delayMinutes,
         setCancel: (cancel) => { dialog.onCancelInFlight = cancel; },
         setNote: (note) => { dialog.inFlightNote = note; },
         pending: () => {
@@ -1578,6 +1582,7 @@ export function handleSend(ctx: ActionCtx) {
   const handle = localAgentHandle(ctx, agent);
   showSendDialog(ctx, {
     title: `Send message to ${handle.sendLabel}:`,
+    allowSchedule: true,
     send: handle.send,
     fanOut: fanOutSend(ctx, agent.repoPath),
     sendEsc: handle.sendEsc,
@@ -1649,12 +1654,10 @@ function handleSendToTeam(ctx: ActionCtx, teamName: string) {
 }
 
 function handleSendToCoordinator(ctx: ActionCtx) {
-  ctx.showDialog({
-    type: "textarea",
-    prompt: "Send message to coordinator:",
-    buffer: new TextBuffer(),
-    focusedButton: "text",
-    onSendEsc: () => {
+  showSendDialog(ctx, {
+    title: "Send message to coordinator:",
+    allowSchedule: true,
+    sendEsc: () => {
       ctx.closeDialog();
       ctx.executeAndRefresh(async () => {
         const ok = await sendSystemCoordinatorEscape();
@@ -1662,18 +1665,14 @@ function handleSendToCoordinator(ctx: ActionCtx) {
         else ctx.setNotice("Failed to send Esc to coordinator", "error");
       });
     },
-    onSubmit: (message: string) => {
-      ctx.closeDialog();
-      const trimmed = message.trim();
-      if (!trimmed) { ctx.setNotice("Send cancelled", "info"); return; }
-      if (trimmed === BOUNCE_COMMAND) {
-        void handleWatchBounce(ctx);
-        return;
-      }
+    send: (trimmed, controls) => {
+      const { delayMinutes } = controls;
       // /restart and /respawn tear down and rebuild the system coordinator with
       // a FRESH session (cleared marker) rather than being typed into Claude's
       // prompt — parity with the Telegram dispatch and the coordinator chat box.
       if (isCoordinatorRestartCommand(trimmed)) {
+        if (delayMinutes) { ctx.setNotice("Cannot schedule a coordinator restart", "error"); return; }
+        controls.accepted();
         ctx.setNotice("Restarting coordinator (fresh)…", "info");
         ctx.executeAndRefresh(async () => {
           const ready = await restartSystemCoordinatorFresh();
@@ -1688,11 +1687,17 @@ function handleSendToCoordinator(ctx: ActionCtx) {
         return;
       }
       const sanitized = sanitizeTmuxInput(trimmed);
-      ctx.executeAndRefresh(async () => {
+      // Immediate coordinator sends close the panel on submission.
+      if (!delayMinutes) controls.pending();
+      return ctx.executeAndRefresh(async () => {
         const { sendToSystemCoordinator } = await import("../index");
-        const sendResult = await sendToSystemCoordinator(sanitized, { fromAgent: "", cwd: "/" });
-        if (sendResult.ok) ctx.setNotice("Sent to coordinator", "info");
-        else ctx.setNotice("Failed to send to coordinator", "error");
+        const sendResult = await sendToSystemCoordinator(sanitized, {
+          fromAgent: "", cwd: "/",
+          ...(delayMinutes && { deliverAtMs: Date.now() + delayMinutes * 60_000 }),
+        });
+        if (!sendResult.ok) { ctx.setNotice("Failed to send to coordinator", "error"); return; }
+        controls.accepted();
+        ctx.setNotice(delayMinutes ? `Scheduled for coordinator in ${delayMinutes} min` : "Sent to coordinator", "info");
       });
     },
   });
@@ -1708,6 +1713,7 @@ function handleSendToRepoCoordinator(ctx: ActionCtx, agent: Agent) {
   const handle = localAgentHandle(ctx, agent);
   showSendDialog(ctx, {
     title: `Send message to ${handle.sendLabel} (coordinator):`,
+    allowSchedule: true,
     send: handle.send,
     sendEsc: handle.sendEsc,
   });

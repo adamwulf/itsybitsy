@@ -5167,7 +5167,11 @@ export async function drainOutbox(
   const isSystemCoordinator = agent.id === IB_COORDINATOR_SESSION && agent.meta.tmux_session === IB_COORDINATOR_SESSION;
   try {
     do {
-      const batch = (await readOutbox(dir)).filter(message => !deferred.has(message.id));
+      // Skip future messages before any pane checks. A later immediate send
+      // can pass them, and an inline drain stops even with timers outstanding.
+      const now = Date.now();
+      const batch = (await readOutbox(dir)).filter(message =>
+        !deferred.has(message.id) && (message.deliverAtMs === undefined || message.deliverAtMs <= now));
       if (!batch.length) break;
       // A message's submit key would answer this startup menu and the message
       // would be lost. Leave the queue for the watchdog's next drain.
@@ -5407,6 +5411,8 @@ export async function sendMessage(
     fromAgent?: string;
     cwd?: string;
     raw?: boolean;
+    /** Queue for a later watchdog tick or coordinator poll. */
+    deliverAtMs?: number;
     outboxDir?: string;
     peerSend?: PeerEnqueueOptions;
     queueGuard?: import("./outbox").LocalQueueGuard;
@@ -5541,6 +5547,7 @@ export async function sendMessage(
       autoprompt: opts?.autoprompt,
       codexShellWakeup: opts?.codexShellWakeup,
       systemCommandTarget: opts?.systemCommandTarget,
+      deliverAtMs: opts?.deliverAtMs,
     }, reservedKey, opts?.peerSend?.signal ?? opts?.queueGuard?.signal, opts?.queueGuard);
     if (inlineLock) {
       return await drainOutbox(agent, queueDir, {
@@ -5556,6 +5563,9 @@ export async function sendMessage(
     return { ok: false, exitCode: 1, stdout: "", stderr: `Failed to enqueue message: ${err}` };
   }
 
+  if (opts?.deliverAtMs !== undefined) {
+    return { ok: true, exitCode: 0, stdout: `Scheduled for ${agent.id}`, stderr: "" };
+  }
   const stdout = fromId ? "" : `Sent to ${agent.id}`;
 
   async function drainIfNeeded(): Promise<IbCommandResult> {

@@ -96,6 +96,7 @@ import type { DialogState, DialogViewport } from "./dialog-handler";
 import {
   DIALOG_WIDTH, MULTI_SELECT_WIDTH, dialogTitleMaxWidth,
   handleDialogInput, syncNewAgentMachine, renderTextareaBlock, buildFolderBrowserContent, buildNewAgentFormContent,
+  canSchedule, SEND_DELAYS_MINUTES,
   buildSetupContent, buildPermissionsEditorContent, buildMultiSelectContent,
 } from "./dialog-handler";
 import { renderSendTargetLines } from "./send-target";
@@ -665,10 +666,19 @@ class DialogOverlayComponent implements Component {
         const leftSide = `  ${cancelLabel}   ${sendLabel}`;
         if (dialog.onSendEsc) {
           const escLabel = dialog.focusedButton === "esc" ? `${BOLD}${GREEN}[ Send Esc ]${RESET}` : `[ Send Esc ]`;
-          const rightPad = 2;
-          const used = visibleWidth(leftSide) + visibleWidth(escLabel) + rightPad;
-          const pad = Math.max(1, innerWidth - used);
-          lines.push(`${leftSide}${" ".repeat(pad)}${escLabel}${" ".repeat(rightPad)}`);
+          const schedule = dialog.focusedButton === "schedule" ? `${BOLD}${GREEN}[ Schedule ]${RESET}` : "[ Schedule ]";
+          const rightSide = canSchedule(dialog) ? `${schedule}   ${escLabel}` : escLabel;
+          const start = Math.max(0, innerWidth - visibleWidth(rightSide) - 2);
+          const gap = start - visibleWidth(leftSide);
+          if (gap < 1) lines.push(leftSide);
+          lines.push(`${gap < 1 ? "" : leftSide}${" ".repeat(gap < 1 ? start : gap)}${rightSide}`);
+          if (dialog.scheduleIndex !== undefined) {
+            SEND_DELAYS_MINUTES.forEach((minutes, i) => {
+              const label = minutes < 60 ? `in ${minutes} min` : `in ${minutes / 60} hr`;
+              const item = i === dialog.scheduleIndex ? `${BOLD}${GREEN}▶ ${label}${RESET}` : `  ${label}`;
+              lines.push(" ".repeat(start) + item);
+            });
+          }
         } else {
           lines.push(leftSide);
         }

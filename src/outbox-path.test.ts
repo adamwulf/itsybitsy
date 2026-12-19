@@ -1,4 +1,4 @@
-import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { test, expect, describe, beforeEach, afterEach, setSystemTime } from "bun:test";
 import { mkdir, readdir, rm } from "fs/promises";
 import { join } from "path";
 import { existsSync } from "fs";
@@ -36,6 +36,7 @@ describe("fully qualified agent queues", () => {
   });
 
   afterEach(async () => {
+    setSystemTime();
     resetSendSpawnRunner();
     resetUserHome();
     await cli.cleanup();
@@ -64,6 +65,38 @@ describe("fully qualified agent queues", () => {
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);
   }
+
+  test("scheduled sends survive inline drains and deliver once on the first eligible watchdog drain", async () => {
+    const agent = makeAgent({ id: "review", repoPath: repoA });
+    agent.meta.tmux_session = "session-A";
+    agent.meta.queue_key = "studio/alpha/review";
+    const planted = await plant(repoA, agent.id, "session-A", { key: agent.meta.queue_key });
+    const dir = agentOutboxDir(agent);
+    const typed = () => calls.filter(cmd => cmd.includes("send-keys") && cmd.includes("-l")).length;
+    const first = Date.now() + 60_000;
+    const last = first + 60_000;
+    for (const deliverAtMs of [last, first, first]) {
+      expect((await sendMessage(agent, "check", { cwd: "/", deliverAtMs })).ok).toBe(true);
+    }
+    setSystemTime(first - 1);
+    await drainOutbox(agent, dir);
+    expect(calls).toEqual([]);
+    // Lose the heartbeat. The inline send of the same text must pass both
+    // timers, preserve their deadlines on rewrite, and finish rechecking.
+    await rm(join(planted.agentDir, "meta.transient.json"));
+    expect((await sendMessage(agent, "check", { cwd: "/" })).ok).toBe(true);
+    expect(typed()).toBe(1);
+    expect((await readOutbox(dir)).map(m => m.deliverAtMs)).toEqual([last, first]);
+    setSystemTime(first);
+    await drainOutbox(agent, dir);
+    expect(typed()).toBe(2);
+    expect((await readOutbox(dir)).map(m => m.deliverAtMs)).toEqual([last]);
+    setSystemTime(last + 5000);
+    await drainOutbox(agent, dir);
+    await drainOutbox(agent, dir);
+    expect(typed()).toBe(3);
+    expect(await readOutbox(dir)).toEqual([]);
+  });
 
   test("cross-repo send, drain and archive isolate identically named agents", async () => {
     const a = await plant(repoA, "review", "session-A", { key: "studio/alpha/review" });

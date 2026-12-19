@@ -140,6 +140,8 @@ export interface OutboxMessage {
   raw: boolean;
   /** Wall-clock ms at enqueue time (debugging / ordering aid). */
   enqueuedAtMs: number;
+  /** Earliest delivery time in Unix milliseconds. Omitted for immediate sends. */
+  deliverAtMs?: number;
   /** When set, this message was fanned out to team @<team>; deliverMessage renders "in @<team>" in the prefix. Resolved at drain time. */
   team?: string;
   /**
@@ -237,6 +239,7 @@ export async function enqueueOutbox(
         m.codexShellWakeup?.turnId === msg.codexShellWakeup?.turnId &&
         m.codexShellWakeup?.waitingSince === msg.codexShellWakeup?.waitingSince &&
         m.systemCommandTarget === msg.systemCommandTarget &&
+        m.deliverAtMs === msg.deliverAtMs &&
         m.message === msg.message &&
         m.raw === msg.raw &&
         m.team === msg.team &&
@@ -255,6 +258,7 @@ export async function enqueueOutbox(
       ...(msg.systemCommandTarget !== undefined && { systemCommandTarget: msg.systemCommandTarget }),
       raw: msg.raw,
       enqueuedAtMs: msg.enqueuedAtMs ?? Date.now(),
+      deliverAtMs: msg.deliverAtMs,
       team: msg.team,
       // Persist only when explicitly true so an ordinary record round-trips
       // identically to before (JSON.stringify drops the undefined key), keeping
@@ -301,6 +305,7 @@ function parseQueue(content: string) {
         typeof obj.message === "string" &&
         typeof obj.fromAgent === "string" &&
         typeof obj.raw === "boolean" &&
+        (obj.deliverAtMs === undefined || (Number.isSafeInteger(obj.deliverAtMs) && obj.deliverAtMs > 0)) &&
         (obj.systemCommandTarget === undefined ||
           (typeof obj.systemCommandTarget === "string" && /^(?:claude|codex):[a-f0-9]{64}$/.test(obj.systemCommandTarget)))
       ) {
@@ -340,6 +345,7 @@ function parseQueue(content: string) {
           ...(obj.systemCommandTarget !== undefined && { systemCommandTarget: obj.systemCommandTarget }),
           raw: obj.raw,
           enqueuedAtMs: typeof obj.enqueuedAtMs === "number" ? obj.enqueuedAtMs : 0,
+          deliverAtMs: obj.deliverAtMs,
           team: typeof obj.team === "string" ? obj.team : undefined,
           noPassthrough: obj.noPassthrough === true ? true : undefined,
         });

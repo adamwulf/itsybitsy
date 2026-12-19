@@ -1786,7 +1786,38 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(sentMessages[0]!.message).toBe("[sent by user]: hello");
   });
 
-  test("send textarea: Tab cycles forward through text → cancel → send → esc → target → text", async () => {
+  test("send textarea: Schedule keeps the draft on Escape and queues the selected delay on Enter", async () => {
+    const { readOutbox, agentOutboxDir } = await import("../outbox");
+    const agent = await setupDashboardWithAgent("waiting");
+    const render = () => stripAnsi((dashboard as any).dialogOverlay.render(80).join("\n"));
+    dashboard.handleInput("s");
+    for (const key of "check again") dashboard.handleInput(key);
+    for (let i = 0; i < 3; i++) dashboard.handleInput("\t");
+    expect(render()).toMatch(/\[ Schedule \]\s+\[ Send Esc \]/);
+    dashboard.handleInput("\r");
+    expect(render()).toContain("▶ in 1 min");
+    dashboard.handleInput("\x1b");
+    expect(render()).not.toContain("in 1 min");
+    expect(assertDialog(dashboard.dialog, "textarea").buffer.getText()).toBe("check again");
+    expect(await readOutbox(agentOutboxDir(agent))).toEqual([]);
+    dashboard.handleInput("\r");
+    dashboard.handleInput("\x1b[B");
+    expect(render()).toContain("▶ in 5 min");
+    const before = Date.now();
+    dashboard.handleInput("\r");
+    dashboard.handleInput("\r"); // cannot re-submit while the queue write is pending
+    await dashboard.flushPendingActions();
+    expect(dashboard.dialog).toBeNull();
+    expect(dashboard.notice).toContain("Scheduled for agent-test in 5 min");
+    expect(sentMessages).toEqual([]);
+    const queue = await readOutbox(agentOutboxDir(agent));
+    expect(queue).toHaveLength(1);
+    expect(queue[0]!.message).toBe("check again");
+    expect(queue[0]!.deliverAtMs!).toBeGreaterThanOrEqual(before + 300_000);
+    expect(queue[0]!.deliverAtMs!).toBeLessThanOrEqual(Date.now() + 300_000);
+  });
+
+  test("send textarea: Tab cycles forward through text → cancel → send → schedule → esc → target → text", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
     const d = assertDialog(dashboard.dialog, 'textarea');
@@ -1796,6 +1827,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\t");
+    expect(d.focusedButton).toBe("schedule");
+    dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("esc");
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("target");
@@ -1803,7 +1836,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(d.focusedButton).toBe("text");
   });
 
-  test("send textarea: Shift+Tab cycles backward through text → target → esc → send → cancel → text", async () => {
+  test("send textarea: Shift+Tab cycles backward through text → target → esc → schedule → send → cancel → text", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
     const d = assertDialog(dashboard.dialog, 'textarea');
@@ -1813,6 +1846,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(d.focusedButton).toBe("target");
     dashboard.handleInput("\x1b[Z");
     expect(d.focusedButton).toBe("esc");
+    dashboard.handleInput("\x1b[Z");
+    expect(d.focusedButton).toBe("schedule");
     dashboard.handleInput("\x1b[Z");
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\x1b[Z");
@@ -1832,6 +1867,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("esc");
     dashboard.handleInput("\x1b[9;2u");
+    expect(d.focusedButton).toBe("schedule");
+    dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("cancel");
@@ -1849,6 +1886,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     let invoked = false;
     d.onSendEsc = () => { invoked = true; dashboard.closeDialog(); };
 
+    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
@@ -7532,6 +7570,7 @@ describe("coordinator input field (Phase 49)", () => {
   test.each([
     ["inline", "hi", "[sent by user Adam]: hi"],
     ["s dialog", "hi", "[sent by user Adam]: hi"],
+    ["scheduled", "later", "[sent by user Adam]: later"],
     ["inline", "/login", "/login"],
     ["s dialog", " /login ", "/login"],
     ["s dialog", "!pwd", "!pwd"],
@@ -7566,7 +7605,22 @@ describe("coordinator input field (Phase 49)", () => {
         for (const character of message) dashboard.handleInput(character);
         dashboard.handleInput("\t"); // text → cancel
         dashboard.handleInput("\t"); // cancel → send
-        dashboard.handleInput("\r");
+        if (input === "scheduled") {
+          dashboard.handleInput("\t"); // send → schedule
+          dashboard.handleInput("\r");
+          dashboard.handleInput("\r"); // one minute
+          await dashboard.flushPendingActions();
+          const { coordinatorOutboxDrainCtx } = await import("../coordinator");
+          const { readOutbox } = await import("../outbox");
+          await coordinatorOutboxDrainCtx.fn(coordHome);
+          expect(sendKeys).toEqual([]);
+          const [queued] = await readOutbox(coordHome);
+          expect(queued!.deliverAtMs).toBeGreaterThan(Date.now());
+          setSystemTime(queued!.deliverAtMs!);
+          await coordinatorOutboxDrainCtx.fn(coordHome);
+        } else {
+          dashboard.handleInput("\r");
+        }
         expect(dashboard.dialog).toBeNull();
       }
 
@@ -7579,6 +7633,7 @@ describe("coordinator input field (Phase 49)", () => {
       // And an Enter to the same session.
       expect(sendKeys.some((c) => c[3] === "=" + IB_COORDINATOR_SESSION + ":" && c[c.length - 1] === "Enter")).toBe(true);
     } finally {
+      setSystemTime();
       resetSystemCoordinatorHasSessionFn();
       resetCoordinatorHome();
       resetUserConfigPath();

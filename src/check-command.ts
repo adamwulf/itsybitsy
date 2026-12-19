@@ -3,7 +3,6 @@ import { basename, join } from "path";
 import { buildAgentTree, classifySpawnLogCtx, isAbandonedLifecycleStaging, isPidIdentityCurrentCtx, isRecentlyCreated,
   isRecentlyCreatedDirCtx, readAgentFileWindow, readRepoAgents, SPAWN_IN_PROGRESS_WINDOW_MS, type Agent } from "./agents";
 import { hasUnfinishedRetirement, PREPARED_RETIREMENT_FILE, RETIREMENT_PAYLOAD_DIR, spawnCtx } from "./agent-lifecycle";
-import { isCoordinatorType } from "./coordinator-type-names";
 import { runBoundedGitRead } from "./peers/agent-reads";
 import { moveGitEnv } from "./peers/move-check";
 import { storedRepoId } from "./repo-id";
@@ -118,27 +117,32 @@ async function checkRepo(repo: RepoEntry, sessions: Set<string> | null, repoId: 
       problems.push({ agent: id, severity: "error", kind: "metadata", message: agent.metadataError, target: join(dir, "meta.json") });
       continue; // Identity defaults on a broken record cannot establish checkout ownership.
     }
-    if (await hasUnfinishedRetirement(dir)) {
+    const unfinishedRetirement = await hasUnfinishedRetirement(dir);
+    if (unfinishedRetirement) {
       const path = join(dir, RETIREMENT_PAYLOAD_DIR);
       if (await retirementIsStale(path)) {
         problems.push({ agent: id, severity: "warning", kind: "unfinished_retirement", message: "Unfinished retirement", target: path });
       }
-      continue;
     }
-    if (agent.meta.worktree) {
+    if (!unfinishedRetirement && agent.meta.worktree) {
       const worktree = runtimeNames.agentWorktree(repo.path, id);
       const exists = await stat(worktree).then(info => info.isDirectory(), (error: NodeJS.ErrnoException) =>
         error.code === "ENOENT" || error.code === "ENOTDIR" ? false : null);
       const ref = `refs/heads/agent/${id}`;
       let branchPresent = await branchExists(repo.path, ref);
-      const legacyRef = repoId && isCoordinatorType(agent.meta.agentType) ? `${ref}-${repoId}` : null;
-      if (branchPresent === false && isCoordinatorType(agent.meta.agentType)) {
-        branchPresent = legacyRef ? await branchExists(repo.path, legacyRef) : null;
+      // Historical coordinator records can predate the current type names.
+      const legacyRef = repoId ? `${ref}-${repoId}` : null;
+      if (branchPresent === false && legacyRef) {
+        branchPresent = await branchExists(repo.path, legacyRef);
       }
-      if ((exists === false || branchPresent === false) && (await hasRecentTeardownLog(agent) || await isMissingPath(dir))) continue;
-      if (exists === false) problems.push({ agent: id, severity: "error", kind: "worktree", message: "Missing worktree directory", target: worktree });
-      if (branchPresent === false) {
-        problems.push({ agent: id, severity: "error", kind: "branch", message: legacyRef ? `Missing branch (also checked ${legacyRef})` : "Missing branch", target: ref });
+      if (exists === false || branchPresent === false) {
+        if (await isMissingPath(dir)) continue;
+        if (!await hasRecentTeardownLog(agent)) {
+          if (exists === false) problems.push({ agent: id, severity: "error", kind: "worktree", message: "Missing worktree directory", target: worktree });
+          if (branchPresent === false) {
+            problems.push({ agent: id, severity: "error", kind: "branch", message: legacyRef ? `Missing branch (also checked ${legacyRef})` : "Missing branch", target: ref });
+          }
+        }
       }
     }
     if (agent.orphaned) {

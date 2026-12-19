@@ -5,7 +5,6 @@ import { CREATING_GRACE_PERIOD_MS, isPidAliveCtx, isRecentlyCreatedDirCtx, LIFEC
   processStartEpochSecondsCtx, readRepoAgents, SPAWN_IN_PROGRESS_WINDOW_MS } from "./agents";
 import { PREPARED_RETIREMENT_FILE, RETIREMENT_PAYLOAD_DIR, spawnCtx } from "./agent-lifecycle";
 import { formatCheck, gatherCheck, runCheck } from "./check-command";
-import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { setUserHome, resetUserHome } from "./home";
 import { formatLogTimestamp } from "./log-timestamp";
 import { MOVE_CHECK_GIT_ENV } from "./peers/move-check";
@@ -75,29 +74,32 @@ test("checks worktree directories and exact branches with the move-check git env
     expect(opts?.cwd).toBe(repo);
     expect(opts?.env).toMatchObject(MOVE_CHECK_GIT_ENV);
     checked.push(cmd[4]!);
-    return cmd[4] === "refs/heads/agent/missing-branch" ? makeSpawnResult(1, "", "") : makeSpawnResult(0, "a".repeat(40), "");
+    return cmd[4] === "refs/heads/agent/missing-tree" ? makeSpawnResult(0, "a".repeat(40), "") : makeSpawnResult(1, "", "");
   });
   const result = await report();
-  expect(checked.sort()).toEqual(["refs/heads/agent/missing-branch", "refs/heads/agent/missing-tree"]);
+  expect(checked.sort()).toEqual(["refs/heads/agent/missing-branch", `refs/heads/agent/missing-branch-${repoId}`, "refs/heads/agent/missing-tree"]);
   expect(result.repos[0]!.problems).toEqual([
-    { agent: "missing-branch", kind: "branch", severity: "error", message: "Missing branch", target: "refs/heads/agent/missing-branch" },
+    { agent: "missing-branch", kind: "branch", severity: "error", message: `Missing branch (also checked refs/heads/agent/missing-branch-${repoId})`, target: "refs/heads/agent/missing-branch" },
     { agent: "missing-tree", kind: "worktree", severity: "error", message: "Missing worktree directory", target: missing.sessionCwd },
   ]);
 });
 
 test("accepts the legacy suffixed branch for a worktree coordinator", async () => {
-  await fixture.addAgent(repo, "coordinator", { agentType: REPO_COORDINATOR_TYPE });
+  await fixture.addAgent(repo, "coordinator", { agentType: "coordinator" });
+  await fixture.addAgent(repo, "untagged");
   await fixture.addAgent(repo, "worker", { agentType: "worker" });
   const checked: string[] = [];
   spawnCtx.set(cmd => {
     if (cmd[0] === "tmux") return makeSpawnResult(0, "", "");
     checked.push(cmd[4]!);
-    return cmd[4] === `refs/heads/agent/coordinator-${repoId}` ? makeSpawnResult(0, "a".repeat(40), "") : makeSpawnResult(1, "", "");
+    return [`refs/heads/agent/coordinator-${repoId}`, `refs/heads/agent/untagged-${repoId}`].includes(cmd[4]!)
+      ? makeSpawnResult(0, "a".repeat(40), "") : makeSpawnResult(1, "", "");
   });
   const result = await report();
-  expect(checked.sort()).toEqual(["refs/heads/agent/coordinator", `refs/heads/agent/coordinator-${repoId}`, "refs/heads/agent/worker"]);
+  expect(checked.sort()).toEqual(["refs/heads/agent/coordinator", `refs/heads/agent/coordinator-${repoId}`,
+    "refs/heads/agent/untagged", `refs/heads/agent/untagged-${repoId}`, "refs/heads/agent/worker", `refs/heads/agent/worker-${repoId}`]);
   expect(result.repos[0]!.problems).toEqual([
-    { agent: "worker", kind: "branch", severity: "error", message: "Missing branch", target: "refs/heads/agent/worker" },
+    { agent: "worker", kind: "branch", severity: "error", message: `Missing branch (also checked refs/heads/agent/worker-${repoId})`, target: "refs/heads/agent/worker" },
   ]);
 });
 
@@ -180,11 +182,16 @@ test("rehire and move-in get the full spawn window for unpublished metadata, wit
   }
 });
 
-test("recent and abandoned retirement payloads suppress checkout errors, using the manifest timestamp or mtime", async () => {
+test("retirement payloads suppress checkout errors but preserve manager and session checks, using the manifest timestamp or mtime", async () => {
   const now = Date.now();
   const old = new Date(now - SPAWN_IN_PROGRESS_WINDOW_MS - 10_000);
+  const epoch = Math.floor(now / 1000);
+  const pid = 12345;
+  isPidAliveCtx.set(value => value === pid);
+  processStartEpochSecondsCtx.set(value => value === pid ? epoch : null);
   const payload = async (id: string, date?: Date) => {
-    const agent = await fixture.addAgent(repo, id, { manager: "gone" });
+    const agent = await fixture.addAgent(repo, id, { manager: "gone", tmux_session: session(id),
+      ...(date && { claude_pid: String(pid), claude_pid_epoch: epoch }) });
     await rm(agent.sessionCwd, { recursive: true });
     const path = join(agent.agentDir, RETIREMENT_PAYLOAD_DIR);
     await mkdir(path);
@@ -206,9 +213,15 @@ test("recent and abandoned retirement payloads suppress checkout errors, using t
   expect(result.exitCode).toBe(0);
   expect(commands).toEqual([["tmux", "list-sessions", "-F", "#{session_name}"]]);
   expect(JSON.parse(result.stdout)).toEqual({ repos: [{ name: "app", path: repo, problems: [
+    { agent: "recent-manifest", severity: "warning", kind: "missing_manager", message: "Missing manager", target: "gone" },
+    { agent: "recent-manifest", severity: "warning", kind: "missing_session", message: "Agent process 12345 is alive but its tmux session is gone", target: session("recent-manifest") },
+    { agent: "recent-unpublished", severity: "warning", kind: "missing_manager", message: "Missing manager", target: "gone" },
+    { agent: "stale-manifest", severity: "warning", kind: "missing_manager", message: "Missing manager", target: "gone" },
+    { agent: "stale-manifest", severity: "warning", kind: "missing_session", message: "Agent process 12345 is alive but its tmux session is gone", target: session("stale-manifest") },
     { agent: "stale-manifest", severity: "warning", kind: "unfinished_retirement", message: "Unfinished retirement", target: staleManifest },
+    { agent: "stale-unpublished", severity: "warning", kind: "missing_manager", message: "Missing manager", target: "gone" },
     { agent: "stale-unpublished", severity: "warning", kind: "unfinished_retirement", message: "Unfinished retirement", target: staleUnpublished },
-  ] }], summary: { errors: 0, warnings: 2 } });
+  ] }], summary: { errors: 0, warnings: 8 } });
   expect(await Bun.file(join(staleManifest, PREPARED_RETIREMENT_FILE)).exists()).toBe(true);
   expect((await stat(staleUnpublished)).isDirectory()).toBe(true);
 });
@@ -223,15 +236,15 @@ test("closing retire, merge and nuke operations skip checkout errors after the r
     ["stale", `[${old}] Agent retired\n`],
     ["rehired", `[${recent}] Agent retired\n[${recent}] [rehire] Reconstructed from archive\n`],
   ] as const) {
-    const agent = await fixture.addAgent(repo, id);
+    const agent = await fixture.addAgent(repo, id, id === "retiring" ? { manager: "gone" } : {});
     await rm(agent.sessionCwd, { recursive: true });
     await Bun.write(join(agent.agentDir, "agent.log"), log);
   }
   spawnCtx.set(cmd => makeSpawnResult(cmd[0] === "tmux" ? 0 : 1, "", ""));
   const result = await report();
-  expect(result.summary).toEqual({ errors: 4, warnings: 0 });
+  expect(result.summary).toEqual({ errors: 4, warnings: 1 });
   expect(result.repos[0]!.problems.map(({ agent, kind }) => [agent, kind])).toEqual([
-    ["rehired", "branch"], ["rehired", "worktree"], ["stale", "branch"], ["stale", "worktree"],
+    ["rehired", "branch"], ["rehired", "worktree"], ["retiring", "missing_manager"], ["stale", "branch"], ["stale", "worktree"],
   ]);
 });
 

@@ -7571,6 +7571,7 @@ describe("coordinator input field (Phase 49)", () => {
     ["inline", "hi", "[sent by user Adam]: hi"],
     ["s dialog", "hi", "[sent by user Adam]: hi"],
     ["scheduled", "later", "[sent by user Adam]: later"],
+    ["after failed inline drain", "retry", "[sent by user Adam]: retry"],
     ["inline", "/login", "/login"],
     ["s dialog", " /login ", "/login"],
     ["s dialog", "!pwd", "!pwd"],
@@ -7586,6 +7587,7 @@ describe("coordinator input field (Phase 49)", () => {
     const sendKeys: string[][] = [];
     setSendSpawnRunner((cmd: string[]) => {
       sendKeys.push(cmd);
+      if (input === "after failed inline drain" && sendKeys.length === 1) return makeSpawnResult(1);
       return makeSpawnResult();
     });
 
@@ -7626,6 +7628,12 @@ describe("coordinator input field (Phase 49)", () => {
 
       await dashboard.flushPendingActions();
 
+      if (input === "after failed inline drain") {
+        expect(dashboard.notice).toContain("Failed to send to coordinator");
+        expect(dashboard.dialog).toBeNull();
+        const { coordinatorOutboxDrainCtx } = await import("../coordinator");
+        await coordinatorOutboxDrainCtx.fn(coordHome);
+      }
       const literal = sendKeys.find(
         (c) => c[0] === "tmux" && c[1] === "send-keys" && c[3] === "=" + IB_COORDINATOR_SESSION + ":" && c[4] === "-l" && c[5] === "--",
       );

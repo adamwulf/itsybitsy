@@ -1687,8 +1687,9 @@ function handleSendToCoordinator(ctx: ActionCtx) {
         return;
       }
       const sanitized = sanitizeTmuxInput(trimmed);
-      // Immediate coordinator sends close the panel on submission.
-      if (!delayMinutes) controls.pending();
+      // Keep immediate sends closed even on failure. An inline drain can
+      // fail after enqueue, leaving the coordinator poll to retry delivery.
+      if (!delayMinutes) controls.accepted();
       return ctx.executeAndRefresh(async () => {
         const { sendToSystemCoordinator } = await import("../index");
         const sendResult = await sendToSystemCoordinator(sanitized, {
@@ -1696,7 +1697,7 @@ function handleSendToCoordinator(ctx: ActionCtx) {
           ...(delayMinutes && { deliverAtMs: Date.now() + delayMinutes * 60_000 }),
         });
         if (!sendResult.ok) { ctx.setNotice("Failed to send to coordinator", "error"); return; }
-        controls.accepted();
+        if (delayMinutes) controls.accepted();
         ctx.setNotice(delayMinutes ? `Scheduled for coordinator in ${delayMinutes} min` : "Sent to coordinator", "info");
       });
     },

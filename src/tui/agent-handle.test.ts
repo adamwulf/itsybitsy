@@ -169,7 +169,7 @@ describe("agent handle: capability sets", () => {
     expect(sorted(handle.capabilities)).toEqual([
       ...REMOTE_ROW_CAPABILITIES,
       "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans",
-      "merge", "retire", "pause", "resume", "permissions", "diff", "nickname", "nuke", "reassign", "diff-vs-manager",
+      "merge", "retire", "pause", "resume", "move", "permissions", "diff", "nickname", "nuke", "reassign", "diff-vs-manager",
       "snapshot",
     ].sort() as Capability[]);
     for (const local of ["input", "worktree", "ghostty", "clone-here"] as const) {
@@ -181,7 +181,7 @@ describe("agent handle: capability sets", () => {
   test("a remote repo coordinator keeps send, scroll, questions, terminal, mark and ERRORS' keys, but no lifecycle action", () => {
     const handle = remoteAgentHandle(makeCtx().ctx, remoteRow({ agentType: "repo-coordinator" }));
     expect(sorted(handle.capabilities)).toEqual([...REMOTE_ROW_CAPABILITIES, "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans"].sort() as Capability[]);
-    for (const action of ["merge", "retire", "pause", "resume", "permissions", "diff", "nickname", "nuke", "reassign", "diff-vs-manager", "snapshot"] as const) {
+    for (const action of ["merge", "retire", "pause", "resume", "move", "permissions", "diff", "nickname", "nuke", "reassign", "diff-vs-manager", "snapshot"] as const) {
       expect(handle.capabilities.has(action)).toBe(false);
       expect(handle.refusal(action)).toEqual(READ_ONLY);
     }

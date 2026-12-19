@@ -10,6 +10,7 @@ import type { ActionCtx, RemoteSendHooks } from "./agent-actions";
 import type { RemoteEntry } from "../agents";
 import type { RemoteMessageEntry } from "./peer-repos";
 import { fuzzyFilterIndices, handleDialogInput, type DialogCtx, type DialogState } from "./dialog-handler";
+import type { IbCommandResult } from "../ib-commands";
 import { newSendTargetField } from "./send-target";
 import type { PendingFanOut } from "./send-fanout";
 import { PeerErrorReply, SEND_UNKNOWN, type OutgoingTransfer } from "../peers/peer-link";
@@ -27,7 +28,7 @@ import { assertDialog } from "./test-helpers";
 import { setStagedSenderForTests, resetStagedSenderForTests } from "./message-send";
 import type { StagedSendOptions, StagedTeamSendOptions } from "./message-send";
 import {
-  handleRetire, handleNuke, handleNukeAll, handleResume, handlePause,
+  handleRetire, handleNuke, handleNukeAll, handleResume, handlePause, handleMove,
   handleSend, handleNewAgent, handleScrollUp, handleScrollDown,
   handleHelp, handleResizeLeft, handleFuzzyAgent, handleGoToQuestionAgent, handleRename,
   handleSnapshot,
@@ -839,6 +840,99 @@ describe("handlePause", () => {
   });
 });
 
+describe("handleMove", () => {
+  const moved = { ok: true, exitCode: 0, stdout: "Moved agent-1 from laptop-a to laptop-b", stderr: "" };
+  /** A paired machine's link, as the peer service lists it. */
+  const link = (id: string, name: string, connected: boolean) => ({ id, name, connected }) as never;
+
+  function moving(agent: Agent | null, links: unknown[], result: IbCommandResult = moved) {
+    const m = makeMockCtx({ agent });
+    m.ctx.peerService = { view: () => ({ links }) } as unknown as ActionCtx["peerService"];
+    const runs: Array<[string, string, string | null]> = [];
+    m.ctx.runMove = async (address, label, machine) => { runs.push([address, label, machine]); return result; };
+    return { ...m, runs };
+  }
+
+  test("an agent here goes to a connected paired machine: the dialog picks it, Move runs ib move from ib watch", async () => {
+    const agent = makeAgent({ id: "agent-1", repoRegistryName: "app" });
+    const { ctx, dialogs, notices, runs } = moving(agent, [link("a".repeat(64), "laptop-b", true), link("b".repeat(64), "laptop-c", false)]);
+    handleMove(ctx);
+    const dialog = assertDialog(dialogs[0]!, "move-agent");
+    // Only the connected machine: never the agent's own.
+    expect(dialog.machines).toEqual([{ name: "laptop-b", label: "laptop-b" }]);
+    expect(dialog.agentLabel).toBe("agent-1");
+    expect(dialog.focused).toBe("machine");
+    dialog.onMove("laptop-b", "laptop-b");
+    await Bun.sleep(0);
+    expect(runs).toEqual([["@app/agent-1", "agent-1", "laptop-b"]]);
+    expect(notices).toEqual(["Moved agent-1 from laptop-a to laptop-b"]);
+    expect(dialogs).toHaveLength(1);
+  });
+
+  test("a paired machine's agent comes only here; a move the check refuses shows every problem", async () => {
+    const refused = { ok: false, exitCode: 1, stdout: "", stderr: "worker-abc cannot move from Laptop B to laptop-a:\n  laptop-a: An agent worker-abc is already active in itsybitsy" };
+    const { ctx, dialogs, notices, runs } = moving(null, [link("a".repeat(64), "laptop-c", true)], refused);
+    ctx.remoteSelection = {
+      kind: "remote-agent", peerId: "peer-b", peerName: "Laptop B", connector: "", linkStatus: "connected", orphaned: false,
+      remote: {
+        id: "worker-abc", nickname: null, repoName: "itsybitsy", repoRegistryName: "itsybitsy", repoPath: "/remote/itsybitsy", state: "running",
+        agentType: "worker", manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const,
+      },
+    };
+    handleMove(ctx);
+    const dialog = assertDialog(dialogs[0]!, "move-agent");
+    expect(dialog.machines).toEqual([{ name: null, label: "This machine" }]);
+    dialog.onMove(null, "This machine");
+    await Bun.sleep(0);
+    expect(runs).toEqual([["Laptop B/itsybitsy/worker-abc", "Laptop B/itsybitsy/worker-abc", null]]);
+    expect(notices).toEqual(["worker-abc cannot move from Laptop B to laptop-a:"]);
+    const shown = assertDialog(dialogs[1]!, "cleanup-warnings");
+    expect(shown.title).toBe("Move");
+    expect(shown.text).toBe(refused.stderr);
+  });
+
+  test("with no paired machine connected, or no agent, there is nothing to move", () => {
+    const none = moving(makeAgent({ id: "agent-1" }), [link("a".repeat(64), "laptop-b", false)]);
+    handleMove(none.ctx);
+    expect(none.notices).toEqual(["No paired machine is connected"]);
+    expect(none.dialogs).toEqual([]);
+    const empty = moving(null, []);
+    handleMove(empty.ctx);
+    expect(empty.notices).toEqual(["No agent selected"]);
+  });
+
+  test("the dialog: arrows change the machine, Tab reaches the buttons, Enter on Move moves, Esc cancels", () => {
+    const chosen: Array<string | null> = [];
+    let closed = 0;
+    const dialog: Extract<NonNullable<DialogState>, { type: "move-agent" }> = {
+      type: "move-agent", agentLabel: "agent-1", focused: "machine", machine: 0,
+      machines: [{ name: "laptop-b", label: "laptop-b" }, { name: "laptop-c", label: "laptop-c" }],
+      onMove: machine => { chosen.push(machine); },
+    };
+    const dialogCtx: DialogCtx = { _dialog: dialog, repos: [], tui: null, closeDialog: () => { closed++; } };
+    handleDialogInput(dialogCtx, "\x1b[C");
+    expect(dialog.machine).toBe(1);
+    handleDialogInput(dialogCtx, "\x1b[C");
+    expect(dialog.machine).toBe(0);
+    handleDialogInput(dialogCtx, "\x1b[D");
+    expect(dialog.machine).toBe(1);
+    handleDialogInput(dialogCtx, "\t");
+    expect(dialog.focused).toBe("cancel");
+    handleDialogInput(dialogCtx, "\t");
+    expect(dialog.focused).toBe("move");
+    handleDialogInput(dialogCtx, "\r");
+    expect(chosen).toEqual(["laptop-c"]);
+    expect(closed).toBe(0);
+    handleDialogInput(dialogCtx, "\x1b[D");
+    expect(dialog.focused).toBe("cancel");
+    handleDialogInput(dialogCtx, "\r");
+    expect(closed).toBe(1);
+    handleDialogInput(dialogCtx, "\x1b");
+    expect(closed).toBe(2);
+    expect(chosen).toEqual(["laptop-c"]);
+  });
+});
+
 describe("handleSend", () => {
   test("a send dialog runs /bounce locally and shows the watcher outcome", async () => {
     let requested = 0;
@@ -1332,6 +1426,7 @@ describe("handleHelp", () => {
       row("x / !", "retire / nuke (all if none selected)"),
       row("R", "resume"),
       row("P", "pause"),
+      row("M", "move to another machine"),
       row("r", "reassign"),
       row("N", "nickname agent"),
       row(".", "favorite/unfavorite agent (★, Favorites tab)"),

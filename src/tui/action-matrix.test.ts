@@ -391,6 +391,7 @@ const KEYS: readonly KeyCase[] = [
   k("!", { local: ran("handleNuke"), remote: "A" }),
   k("R", { local: ran("handleResume"), remote: "A" }),
   k("P", { local: ran("handlePause"), remote: "A" }),
+  k("M", { local: ran("handleMove"), remote: "A" }),
   k("r", { local: ran("handleReassign"), remote: "A", on: { "local-header": ran("handleRenameRepo") } }),
   k("N", { local: ran("handleRename"), remote: "A" }),
   // Favorite an agent; pin a header. Elsewhere `.` says "Select an agent or repo header" (toggleFavorite).
@@ -456,6 +457,7 @@ const PALETTE: readonly PaletteCase[] = [
   { label: "force kill agent — !", local: ran("handleNuke"), remote: "A" },
   { label: "resume agent — R", local: ran("handleResume"), remote: "A" },
   { label: "pause agent — P", local: ran("handlePause"), remote: "A" },
+  { label: "move agent to another machine — M", local: ran("handleMove"), remote: "A" },
   { label: "reassign manager — r", local: ran("handleReassign"), remote: "A" },
   { label: "nickname agent — N", local: ran("handleRename"), remote: "A" },
   { label: "new agent — a", local: ran("handleNewAgent"), remote: ALL },

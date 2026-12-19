@@ -109,7 +109,21 @@ export type DialogState =
       searchItems?: string[];
       filteredIndices: number[]; filteredItems: string[]; selectedIndex: number; onSelect: (originalIndex: number) => void;
     } & DialogCommon)
-  | ({ type: "cleanup-warnings"; text: string; offset: number } & DialogCommon)
+  | ({ type: "cleanup-warnings"; text: string; offset: number;
+      /** Its title: "Cleanup warnings" unless another use names it (`M`'s outcome: "Move"). */
+      title?: string } & DialogCommon)
+  | ({
+      /** `M`: the machine to move an agent to (SPEC §20.4 "Moving an agent"). */
+      type: "move-agent";
+      /** The agent as the dialog names it: its id here, `<peer>/<repo>/<id>` on a paired machine. */
+      agentLabel: string;
+      /** Where it can go: each connected paired machine for an agent here, this machine (name null) for a paired machine's. */
+      machines: { name: string | null; label: string }[];
+      /** The index of the chosen machine. */
+      machine: number;
+      focused: "machine" | "cancel" | "move";
+      onMove: (machine: string | null, label: string) => void;
+    } & DialogCommon)
   | ({ type: "help"; lines: string[] } & DialogCommon)
   | ({
       type: "textarea";
@@ -498,6 +512,10 @@ export function handleDialogInput(ctx: DialogCtx, data: string): boolean {
     return handleNewAgentFormDialog(ctx, dialog, data);
   }
 
+  if (dialog.type === "move-agent") {
+    return handleMoveAgentDialog(ctx, dialog, data);
+  }
+
   if (dialog.type === "scheduled-task-form") {
     return handleScheduledTaskFormInput(ctx, dialog, data);
   }
@@ -655,6 +673,54 @@ export function syncNewAgentMachine(form: Extract<DialogState, { type: "new-agen
 
 function canCreateAgent(form: Extract<DialogState, { type: "new-agent-form" }>): boolean {
   return !!form.machine && (form.machine.id === null || (form.remoteStartDenial === null && !form.otherRemoteStartPending)) && !!form.buffer.getText().trim();
+}
+
+/**
+ * `M`'s dialog: the machine (←/→, Space, Shift+Space or ↑/↓ to change it),
+ * then [ Cancel ] and [ Move ]; Tab moves between them, Esc cancels.
+ */
+function handleMoveAgentDialog(
+  ctx: DialogCtx,
+  d: Extract<NonNullable<DialogState>, { type: "move-agent" }>,
+  data: string,
+): boolean {
+  const order: Array<typeof d.focused> = ["machine", "cancel", "move"];
+  const focus = (delta: 1 | -1) => {
+    d.focused = order[(order.indexOf(d.focused) + delta + order.length) % order.length]!;
+  };
+  const count = d.machines.length;
+  if (matchesKey(data, Key.escape)) { ctx.closeDialog(); return true; }
+  if (matchesKey(data, Key.tab)) focus(1);
+  else if (matchesKey(data, Key.shift("tab"))) focus(-1);
+  else if (d.focused === "machine") {
+    if (matchesKey(data, Key.left) || matchesKey(data, Key.up) || matchesKey(data, Key.shift("space"))) d.machine = (d.machine - 1 + count) % count;
+    else if (matchesKey(data, Key.right) || matchesKey(data, Key.down) || matchesKey(data, Key.space)) d.machine = (d.machine + 1) % count;
+    else if (matchesKey(data, Key.enter)) d.focused = "move";
+  } else if (matchesKey(data, Key.left) || matchesKey(data, Key.right)) {
+    d.focused = d.focused === "move" ? "cancel" : "move";
+  } else if (matchesKey(data, Key.enter)) {
+    if (d.focused === "cancel") ctx.closeDialog();
+    else {
+      const chosen = d.machines[d.machine]!;
+      d.onMove(chosen.name, chosen.label);
+    }
+  }
+  ctx.tui?.requestRender();
+  return true;
+}
+
+/** The content of `M`'s dialog. */
+export function buildMoveAgentContent(dialog: Extract<NonNullable<DialogState>, { type: "move-agent" }>, innerWidth: number): DialogContent {
+  const chosen = dialog.machines[dialog.machine]!;
+  const focused = dialog.focused === "machine";
+  const cycle = dialog.machines.length > 1 ? ` ${DIM}[←/→ to change]${RESET}` : "";
+  const machine = focused ? `${BOLD}${GREEN}To: ‹ ${chosen.label} ›${RESET}${cycle}` : `${DIM}To:${RESET} ‹ ${chosen.label} ›`;
+  const cancel = dialog.focused === "cancel" ? `${BOLD}${GREEN}[ Cancel ]${RESET}` : `[ Cancel ]`;
+  const move = dialog.focused === "move" ? `${BOLD}${GREEN}[ Move ]${RESET}` : `[ Move ]`;
+  return {
+    title: `Move ${dialog.agentLabel}`,
+    contentLines: [truncateToWidth(machine, innerWidth, ""), "", `  ${cancel}   ${move}`],
+  };
 }
 
 function handleNewAgentFormDialog(

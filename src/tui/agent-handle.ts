@@ -389,6 +389,7 @@ function remoteAgentCapabilities(row: RemoteAgentEntry): ReadonlySet<Capability>
       "retire",
       "pause",
       "resume",
+      "move",
       "permissions",
       "diff",
       "nickname",

@@ -18984,6 +18984,7 @@ describe("footer and palette regressions (plan Phase 6)", () => {
       "force kill agent — !",
       "resume agent — R",
       "pause agent — P",
+      "move agent to another machine — M",
       "reassign manager — r",
       "nickname agent — N",
       "new agent — a",

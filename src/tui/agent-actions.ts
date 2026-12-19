@@ -35,6 +35,7 @@ import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { resolveDefaultAgentType } from "./default-agent-type";
 import type { DialogState, SetupItem, ConfigDialogItem } from "./dialog-handler";
 import { cleanRemoteText } from "../peers/peer-link";
+import { cleanPeerName } from "../peers/store";
 import { newPeersDialog, type PeersDialogService } from "./peers-dialog";
 import { sendStagedMessage } from "./message-send";
 import type { StagedTeamSendOptions, TeamSendResult } from "./message-send";
@@ -175,6 +176,8 @@ export interface ActionCtx {
   peerService: PeersDialogService | null;
   remoteSelection: RemoteEntry | null;
   runRemoteRowCommand(row: Extract<RemoteEntry, { kind: "remote-agent" }>, options: Pick<import("../peers/remote-lifecycle").RemoteLifecycleRequest, "action" | "checkOnly" | "keep">): Promise<string>;
+  /** `M`'s move, from this ib watch (`DashboardComponent.runMove`): `machine` null is this machine. */
+  runMove?(address: string, label: string, machine: string | null): Promise<IbCommandResult>;
   /** `b` on a remote agent: read (no change) or change its permissions on its machine (SPEC §20.4). */
   runRemotePermissions(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: Pick<import("../peers/remote-permissions").RemotePermissionRequest, "allow" | "canSpawnChildren">): Promise<import("../peers/remote-permissions").RemotePermissionOutcome>;
   /** [Send Esc] in the selected peer recipient's dialog (SPEC §20.4 "Remote Esc"). */
@@ -577,6 +580,54 @@ export function handleResume(ctx: ActionCtx) {
 }
 
 const PAUSE_STOPPED_NOTICE = "Can only pause running, waiting, or complete agents";
+
+/**
+ * `M` — move the selected agent to another machine (SPEC §20.4 "Moving an
+ * agent"). One end of a move is this machine: an agent here can go to each
+ * connected paired machine, a paired machine's agent only here. The dialog
+ * picks the machine; [ Move ] runs `ib move` from this ib watch, and its
+ * outcome is a notice, with the whole text in a dialog when it has more
+ * (the check's problems, or warnings).
+ */
+export function handleMove(ctx: ActionCtx) {
+  const handle = selectedAgentHandle(ctx);
+  const local = handle?.where === "local" ? ctx.agentTree.selectedAgent : null;
+  if (!handle || (handle.where === "local" && !local)) {
+    ctx.setNotice("No agent selected", "error");
+    return;
+  }
+  const address = local ? `@${local.repoRegistryName}/${local.id}` : handle.label;
+  const machines = local
+    ? (ctx.peerService?.view().links ?? []).filter(link => link.connected).map(link => {
+      const name = cleanPeerName({ id: link.id, name: link.name });
+      return { name, label: name };
+    })
+    : [{ name: null, label: "This machine" }];
+  if (!machines.length) {
+    ctx.setNotice("No paired machine is connected", "error");
+    return;
+  }
+  ctx.showDialog({
+    type: "move-agent", agentLabel: handle.label, machines, machine: 0, focused: "machine",
+    onMove: (machine, label) => {
+      ctx.closeDialog();
+      void moveFromDashboard(ctx, address, handle.label, machine, label);
+    },
+  });
+}
+
+/** Run `M`'s move and show its outcome. */
+async function moveFromDashboard(ctx: ActionCtx, address: string, agentLabel: string, machine: string | null, machineLabel: string) {
+  if (!ctx.runMove) {
+    ctx.setNotice("Moving agents is unavailable", "error");
+    return;
+  }
+  const result = await ctx.runMove(address, agentLabel, machine);
+  const text = [result.stdout, result.stderr].map(part => part.trim()).filter(Boolean).join("\n");
+  const first = (result.ok ? result.stdout : result.stderr).trim().split("\n")[0] || `Could not move ${agentLabel} to ${machineLabel}`;
+  ctx.setNotice(first, result.ok ? "info" : "error");
+  if (text.includes("\n")) ctx.showDialog({ type: "cleanup-warnings", title: "Move", text, offset: 0 });
+}
 
 export function handlePause(ctx: ActionCtx) {
   const handle = selectedAgentHandle(ctx);

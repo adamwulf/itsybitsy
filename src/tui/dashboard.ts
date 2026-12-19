@@ -95,7 +95,7 @@ import type { Team } from "../teams";
 import type { DialogState, DialogViewport } from "./dialog-handler";
 import {
   DIALOG_WIDTH, MULTI_SELECT_WIDTH, dialogTitleMaxWidth,
-  handleDialogInput, syncNewAgentMachine, renderTextareaBlock, buildFolderBrowserContent, buildNewAgentFormContent,
+  handleDialogInput, syncNewAgentMachine, renderTextareaBlock, buildFolderBrowserContent, buildMoveAgentContent, buildNewAgentFormContent,
   canSchedule, SEND_DELAYS_MINUTES,
   buildSetupContent, buildPermissionsEditorContent, buildMultiSelectContent,
 } from "./dialog-handler";
@@ -648,7 +648,7 @@ class DialogOverlayComponent implements Component {
         const content = rows.slice(dialog.offset, dialog.offset + height);
         const hint = rows.length > height ? "↑/↓ scroll · Esc close" : "Esc close";
         content.push(`${DIM}${truncateToWidth(hint, innerWidth, "")}${RESET}`);
-        return { title: "Cleanup warnings", contentLines: content };
+        return { title: dialog.title ?? "Cleanup warnings", contentLines: content };
       }
       case "help": {
         const lines = dialog.lines.map((line) => truncateToWidth(line, innerWidth, ""));
@@ -691,6 +691,9 @@ class DialogOverlayComponent implements Component {
       }
       case "new-agent-form": {
         return buildNewAgentFormContent(dialog, innerWidth);
+      }
+      case "move-agent": {
+        return buildMoveAgentContent(dialog, innerWidth);
       }
       case "scheduled-task-form": {
         return buildScheduledTaskFormContent(dialog, innerWidth);
@@ -2856,6 +2859,30 @@ export class DashboardComponent implements Component {
         const next = this.pendingCleanupWarnings.shift();
         if (next) this.openDialog(next);
       });
+    }
+  }
+
+  /**
+   * `M`'s move (SPEC §20.4 "Moving an agent"): `ib move <address> <machine>`
+   * run from this ib watch, as the CLI runs it (its check, then the move), with
+   * `moving <label> to <machine>…` in the header while it runs. `machine` null
+   * is this machine. The dashboard is the user's own: no caller is refused.
+   */
+  async runMove(address: string, label: string, machine: string | null): Promise<IbCommandResult> {
+    const key = Symbol("move");
+    try {
+      const [{ runMove, localMoveCliDeps }, { readMachineName }] = await Promise.all([import("../peers/cli-move"), import("../machine-name")]);
+      const target = machine ?? await readMachineName();
+      this.pendingLifecycle.set(key, `moving ${label} to ${target}…`);
+      this.invalidate();
+      this.tui?.requestRender();
+      return await runMove([address, target], { ...await localMoveCliDeps(), denial: async () => null });
+    } catch (err) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
+    } finally {
+      this.pendingLifecycle.delete(key);
+      this.invalidate();
+      this.tui?.requestRender();
     }
   }
 

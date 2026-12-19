@@ -188,6 +188,22 @@ describe("outbox queue", () => {
     expect(await readFile(outboxPath(dir), "utf8")).toBe(original);
   });
 
+  test("scheduled edits can set and clear noPassthrough and reject a stale flag", async () => {
+    const scheduled = await enqueueOutbox(dir, { message: "reminder", fromAgent: "", raw: false, deliverAtMs: 200 });
+    const change = { message: scheduled.message, deliverAtMs: scheduled.deliverAtMs! };
+    expect(await mutateScheduledMessage(dir, { ...scheduled, noPassthrough: false }, { ...change, noPassthrough: true })).toBe(true);
+    const [protectedMessage] = await readOutbox(dir);
+    expect(protectedMessage!.noPassthrough).toBe(true);
+    expect(await mutateScheduledMessage(dir, scheduled, change)).toBe(false);
+    expect(await mutateScheduledMessage(dir, scheduled, null)).toBe(false);
+    expect(await mutateScheduledMessage(dir, protectedMessage!, { ...change, noPassthrough: false })).toBe(true);
+    const [cleared] = await readOutbox(dir);
+    expect(cleared!.noPassthrough).toBeUndefined();
+    expect(await readFile(outboxPath(dir), "utf8")).not.toContain('"noPassthrough"');
+    expect(await mutateScheduledMessage(dir, protectedMessage!, null)).toBe(false);
+    expect(await mutateScheduledMessage(dir, { ...cleared!, noPassthrough: false }, null)).toBe(true);
+  });
+
   test("missing, already delivered and immediate messages cannot be mutated", async () => {
     const immediate = await enqueueOutbox(dir, { message: "immediate", fromAgent: "", raw: false });
     expect(await mutateScheduledMessage(dir, immediate, null)).toBe(false);

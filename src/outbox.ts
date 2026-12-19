@@ -398,7 +398,7 @@ async function rewritePinnedQueue(parent: string, remaining: OutboxMessage[]) {
 export async function mutateScheduledMessage(
   dir: string,
   expected: OutboxMessage,
-  change: { message: string; deliverAtMs: number } | null,
+  change: { message: string; deliverAtMs: number; noPassthrough?: boolean } | null,
 ): Promise<boolean> {
   if (expected.deliverAtMs === undefined) return false;
   let lock: OutboxLock | null = null;
@@ -409,13 +409,19 @@ export async function mutateScheduledMessage(
     return await withQueueMutation(dir, false, undefined, async parent => {
       const current = await readPinnedQueue(parent);
       const index = current.findIndex(m => m.id === expected.id &&
-        m.message === expected.message && m.deliverAtMs === expected.deliverAtMs);
+        m.message === expected.message && m.deliverAtMs === expected.deliverAtMs &&
+        (m.noPassthrough === true) === (expected.noPassthrough === true));
       if (index < 0) return false;
       if (change) {
         if (!Number.isSafeInteger(change.deliverAtMs) || change.deliverAtMs <= 0) {
           throw new Error("Invalid scheduled message deadline");
         }
-        current[index] = { ...current[index]!, message: change.message, deliverAtMs: change.deliverAtMs };
+        current[index] = {
+          ...current[index]!,
+          message: change.message,
+          deliverAtMs: change.deliverAtMs,
+          ...(change.noPassthrough !== undefined && { noPassthrough: change.noPassthrough ? true : undefined }),
+        };
       } else {
         current.splice(index, 1);
       }

@@ -1,5 +1,5 @@
 import { lstat, open, readdir, readlink } from "fs/promises";
-import { basename, isAbsolute, join } from "path";
+import { isAbsolute, join } from "path";
 import { metadataCli, parseModel } from "../agent-cli";
 import type { Agent, AgentMeta, RepoReadInput } from "../agents";
 import { isCoordinatorType } from "../coordinator-type-names";
@@ -125,18 +125,6 @@ export async function volumeCaseSensitive(deps: Pick<MoveCheckDeps, "pathState">
 
 const caseKind = (sensitive: boolean) => sensitive ? "case-sensitive" : "case-insensitive";
 
-/**
- * The agents that could not be read in `repoPaths`, and why, as a problem's
- * tail (` (<id>: <why>; …)`, at most 5 named), so the folder to fix is named;
- * empty when the reader did not say.
- */
-function unreadableNamed(read: { unreadableAgents?: Record<string, string[]> }, repoPaths: string[]): string {
-  const named = Object.entries(read.unreadableAgents ?? {})
-    .filter(([path]) => repoPaths.some(repoPath => sameRepoPath(path, repoPath))).flatMap(([, entries]) => entries);
-  if (!named.length) return "";
-  return ` (${named.slice(0, 5).join("; ")}${named.length > 5 ? `; and ${named.length - 5} more` : ""})`;
-}
-
 /** Why the move cannot happen (`problems`), and what would change if it did (`warnings`). */
 export interface MoveCheckFindings {
   problems: string[];
@@ -170,7 +158,7 @@ export type PathState = "missing" | "present" | "unreadable";
 export interface MoveCheckDeps {
   listRepos(): Promise<RepoEntry[]>;
   /** The active agents of these repos (no archives), and the repo paths with an agent directory that could not be read. */
-  readAgents(repos: RepoReadInput[]): Promise<{ agents: Agent[]; unreadableRepos: string[]; unreadableAgents?: Record<string, string[]> }>;
+  readAgents(repos: RepoReadInput[]): Promise<{ agents: Agent[] }>;
   /**
    * One registered repo's agent `id` (exact id or nickname), as `ib retire`
    * would find it. `incompleteVisibility` when an agent directory of the repo
@@ -304,14 +292,9 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
     }
   }
   signal?.throwIfAborted();
-  const read = await deps.readAgents([{ path: agent.repoPath, name: agent.repoName, registryName: agent.repoRegistryName }]);
-  const { agents, unreadableRepos } = read;
-  // Only this agent's children concern the move: another agent that could
-  // not be read is named, in case it is one, and does not stop the move.
-  if (unreadableRepos.some(path => sameRepoPath(path, agent.repoPath))) {
-    warnings.push(`Could not read some agents of ${agent.repoRegistryName}${unreadableNamed(read, [agent.repoPath])}: ` +
-      `one that ${agent.id} manages would no longer be managed by it`);
-  }
+  // Only this agent and its children concern the move: the agents read here
+  // are for its children. One that could not be read is not counted.
+  const { agents } = await deps.readAgents([{ path: agent.repoPath, name: agent.repoName, registryName: agent.repoRegistryName }]);
   const managed = agents.filter(other => other.id !== agent.id && other.meta.manager === agent.id).map(other => other.id).sort();
   if (managed.length) {
     problems.push(`${agent.id} manages ${managed.join(", ")}: merge, retire or reassign ${managed.length === 1 ? "it" : "them"} first`);
@@ -643,29 +626,10 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
   const local: MoveCheckDeps = {
     listRepos,
     readAgents: async repos => {
-      const { agents, errors } = await readAgentsOfRepos(repos, false);
-      const active = agents.filter(agent => !agent.archived);
-      // A placeholder or repaired record (an unreadable meta.json, a spawn still
-      // writing it) has no manager or nickname to check: its repo is not fully read.
-      const unread = (path: string) => active.some(agent => agent.metadataError && sameRepoPath(agent.repoPath, path)) ||
-        errors.some(error => error.agentDir === runtimeNames.agentsDir(path) || error.agentDir.startsWith(runtimeNames.agentsDir(path) + "/"));
-      // Which ones, and why, for the problem that names them.
-      const unreadableAgents: Record<string, string[]> = {};
-      for (const repo of repos) {
-        const inRepo = (dir: string) => dir === runtimeNames.agentsDir(repo.path) || dir.startsWith(runtimeNames.agentsDir(repo.path) + "/");
-        const named = [
-          ...active.filter(agent => agent.metadataError && sameRepoPath(agent.repoPath, repo.path))
-            .map(agent => `${agent.id}: ${agent.state === "creating" ? "still being created" : singleLine(agent.metadataError!)}`),
-          ...errors.filter(error => inRepo(error.agentDir))
-            .map(error => `${error.agentDir === runtimeNames.agentsDir(repo.path) ? "the agents folder" : basename(error.agentDir)}: ${singleLine(error.error)}`),
-        ];
-        if (named.length) unreadableAgents[repo.path] = named;
-      }
-      return {
-        agents: active.filter(agent => !agent.metadataError),
-        unreadableRepos: repos.filter(repo => unread(repo.path)).map(repo => repo.path),
-        unreadableAgents,
-      };
+      const { agents } = await readAgentsOfRepos(repos, false);
+      // A placeholder or repaired record (an unreadable meta.json, a spawn
+      // still writing it) has no manager or nickname to check: left out.
+      return { agents: agents.filter(agent => !agent.archived && !agent.metadataError) };
     },
     resolveAgent: (id, repo) => resolveAgentTarget(id, [repo], "/", "agent", true),
     typeSandbox: async name => {

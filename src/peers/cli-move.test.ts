@@ -44,7 +44,7 @@ function fixture(options: {
   const agents = options.agents ?? [localAgent("worker-1")];
   const check: MoveCheckDeps = {
     listRepos: async () => [REPO],
-    readAgents: async () => ({ agents, unreadableRepos: [] }),
+    readAgents: async () => ({ agents }),
     resolveAgent: async () => ({ agent: null }),
     typeSandbox: async () => false,
     worktreeProblems: async () => [],

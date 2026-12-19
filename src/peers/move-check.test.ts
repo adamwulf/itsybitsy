@@ -28,9 +28,6 @@ function agent(id: string, meta: Partial<AgentMeta> = {}, repoPath = REPO.path):
 function deps(options: {
   repos?: RepoEntry[];
   agents?: Agent[];
-  unreadableRepos?: string[];
-  /** Which agents could not be read, and why, by repo path. */
-  unreadableAgents?: Record<string, string[]>;
   /** The source lookup could not read every agent of the repo. */
   incomplete?: boolean;
   types?: string[];
@@ -53,8 +50,6 @@ function deps(options: {
     listRepos: async () => options.repos ?? [REPO],
     readAgents: async repos => ({
       agents: (options.agents ?? []).filter(a => repos.some(r => r.path === a.repoPath)),
-      unreadableRepos: (options.unreadableRepos ?? []).filter(path => repos.some(r => r.path === path)),
-      ...options.unreadableAgents && { unreadableAgents: options.unreadableAgents },
     }),
     resolveAgent: async (id, repo) => ({
       agent: (options.agents ?? []).find(a => a.repoPath === repo.path && (a.id === id || a.meta.nickname === id)) ?? null,
@@ -155,7 +150,7 @@ describe("checkMoveSource", () => {
     const worker = agent("worker-1", { manager: "boss" });
     const children = [agent("child-b", { manager: "worker-1" }), agent("child-a", { manager: "worker-1" }), agent("other", { manager: "boss" })];
     const { deps: d } = deps({
-      agents: [worker, ...children], transcript: "missing", unreadableRepos: [REPO.path],
+      agents: [worker, ...children], transcript: "missing",
       retirement: "untracked symlink escapes worktree: .env",
     });
     const found = await checkMoveSource(worker, d);
@@ -165,11 +160,7 @@ describe("checkMoveSource", () => {
       "worker-1 manages child-a, child-b: merge, retire or reassign them first",
       "Could not find the agent's merge base with main",
     ]);
-    // Another agent it could not read does not stop the move: it is named, in case it is one of this agent's.
-    expect(found.warnings).toEqual([
-      "Could not read some agents of app: one that worker-1 manages would no longer be managed by it",
-      "worker-1 would no longer be managed by boss",
-    ]);
+    expect(found.warnings).toEqual(["worker-1 would no longer be managed by boss"]);
     expect(found.agent).toEqual({ id: "worker-1", nickname: null, agentType: "worker", repo: "app", base: null, history: [], caseSensitive: true });
   });
 
@@ -192,16 +183,6 @@ describe("checkMoveSource", () => {
     ]);
     const unread = deps({ agents: [worker], commands: movable("worker-1"), lost: null });
     expect((await checkMoveSource(worker, unread.deps)).problems).toEqual(["Could not read the state of worker-1's worktree"]);
-  });
-
-  test("another agent that could not be read is named in a warning, and does not stop the move", async () => {
-    const worker = agent("worker-1");
-    const { deps: d } = deps({ agents: [worker], commands: movable("worker-1"), unreadableRepos: [REPO.path],
-      unreadableAgents: { [REPO.path]: ["old-agent: missing or invalid worktree flag"] } });
-    const found = await checkMoveSource(worker, d);
-    expect(found.problems).toEqual([]);
-    expect(found.warnings).toEqual(["Could not read some agents of app (old-agent: missing or invalid worktree flag): " +
-      "one that worker-1 manages would no longer be managed by it"]);
   });
 
   test("a session file that is there but cannot be opened is a problem that names no path", async () => {
@@ -380,23 +361,18 @@ describe("checkMoveTarget", () => {
       .toEqual([`app here has none of the agent's recent history (its merge base ${BASE.slice(0, 10)} and the commits sampled behind it): pull app first`]);
   });
 
-  test("a leftover or unreadable agent directory, or queue, is a problem; another agent that could not be read is not", async () => {
+  test("a leftover or unreadable agent directory, or queue, is a problem", async () => {
     const dir = `${REPO.path}/.itsybitsy/agents/worker-1`;
     const leftover = deps({ commands: ready, paths: { [dir]: "present" } });
     expect((await checkMoveTarget(facts, leftover.deps)).problems).toEqual(["The agent directory worker-1 already exists in app"]);
     const unreadable = deps({
-      commands: ready, unreadableRepos: [REPO.path],
+      commands: ready,
       paths: { [dir]: "unreadable", [`${QUEUE_ROOT}/laptop-a/app/worker-1`]: "unreadable" },
     });
     expect((await checkMoveTarget(facts, unreadable.deps)).problems).toEqual([
       "Could not read the agents directory of app",
       "Could not read the message queue laptop-a/app/worker-1",
     ]);
-  });
-
-  test("an agent that could not be read, in any repo here, does not stop the move here", async () => {
-    const { deps: d } = deps({ repos: [REPO, { path: "/repos/web", name: "web" } as RepoEntry], commands: ready, unreadableRepos: ["/repos/web", REPO.path] });
-    expect((await checkMoveTarget(facts, d)).problems).toEqual([]);
   });
 
   test("a repo with no id yet skips the tmux probe; an unreadable id or a failed probe is a problem", async () => {
@@ -487,7 +463,7 @@ describe("this machine's dependencies", () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
-  test("an agent that could not be read is named, with why, and does not stop a move here", async () => {
+  test("an agent that could not be read is left out, and does not stop a move here", async () => {
     const { dir, repo } = await gitRepo();
     try {
       // A record that parses but fails the reader's identity check (an old agent's, say).
@@ -495,8 +471,7 @@ describe("this machine's dependencies", () => {
       await writeFile(join(repo, ".itsybitsy", "agents", "old-agent", "meta.json"), JSON.stringify({ id: "old-agent" }));
       const real = await localMoveCheckDeps();
       const read = await real.readAgents([{ path: repo, name: "app", registryName: "app" }]);
-      expect(read.unreadableRepos).toEqual([repo]);
-      expect(read.unreadableAgents).toEqual({ [repo]: ["old-agent: missing or invalid worktree flag"] });
+      expect(read.agents).toEqual([]);
       const d: MoveCheckDeps = { ...real, listRepos: async () => [{ path: repo, name: "app" } as RepoEntry], machineName: async () => "laptop-a" };
       const found = await checkMoveTarget({ id: "worker-1", nickname: null, agentType: null, repo: "app", base: null, history: [],
         caseSensitive: await volumeCaseSensitive(d, repo) ?? true }, d);
@@ -559,7 +534,7 @@ describe("this machine's dependencies", () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
-  test("a damaged meta.json marks its repo unread, and a source lookup of it says so", async () => {
+  test("a damaged meta.json is left out of the agents read, and a source lookup of it says so", async () => {
     const { dir, repo } = await gitRepo();
     // An agent directory this new reads as a spawn still writing its meta.json.
     isRecentlyCreatedDirCtx.set(async () => false);
@@ -570,7 +545,7 @@ describe("this machine's dependencies", () => {
       const real = await localMoveCheckDeps();
       const entry = { path: repo, name: "app" } as RepoEntry;
       const d: MoveCheckDeps = { ...real, listRepos: async () => [entry] };
-      expect((await d.readAgents([{ path: repo, name: "app", registryName: "app" }])).unreadableRepos).toEqual([repo]);
+      expect((await d.readAgents([{ path: repo, name: "app", registryName: "app" }])).agents).toEqual([]);
       await expect(acceptMoveCheck({ role: "source", repo: "app", id: "scout" }, d)).rejects.toThrow(new Error("The metadata of scout could not be read"));
     } finally { isRecentlyCreatedDirCtx.reset(); await rm(dir, { recursive: true, force: true }); }
   });

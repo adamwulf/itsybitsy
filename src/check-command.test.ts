@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdir, rm, utimes } from "fs/promises";
 import { join } from "path";
-import { isPidAliveCtx, isRecentlyCreatedDirCtx, LIFECYCLE_LOCK_STALE_MS } from "./agents";
+import { isPidAliveCtx, isRecentlyCreatedDirCtx, LIFECYCLE_LOCK_STALE_MS, processStartEpochSecondsCtx } from "./agents";
 import { spawnCtx } from "./agent-lifecycle";
-import { formatCheck, gatherCheck } from "./check-command";
+import { formatCheck, gatherCheck, runCheck } from "./check-command";
 import { setUserHome, resetUserHome } from "./home";
 import { MOVE_CHECK_GIT_ENV } from "./peers/move-check";
 import { listRepos } from "./registry";
 import * as runtimeNames from "./runtime-names";
+import { setSandboxedProcessOverride } from "./sandbox-detect";
 import { createCliFixture, type CliFixture } from "./test-cli-runner";
 import { makeSpawnResult } from "./test-utils";
 
@@ -22,6 +23,7 @@ beforeEach(async () => {
   repo = await fixture.addRepo("app");
   await Bun.write(runtimeNames.repoIdFile(repo), repoId + "\n");
   isRecentlyCreatedDirCtx.set(async () => false);
+  setSandboxedProcessOverride(() => false);
   spawnCtx.set(cmd => {
     if (cmd[0] === "tmux") return makeSpawnResult(0, "", "");
     throw new Error(`Unexpected subprocess: ${cmd.join(" ")}`);
@@ -31,7 +33,9 @@ beforeEach(async () => {
 afterEach(async () => {
   spawnCtx.reset();
   isPidAliveCtx.reset();
+  processStartEpochSecondsCtx.reset();
   isRecentlyCreatedDirCtx.reset();
+  setSandboxedProcessOverride(null);
   resetUserHome();
   await fixture.cleanup();
 });
@@ -131,9 +135,7 @@ test("skips agents still being created, including one whose meta.json has not be
   expect((await report()).summary).toEqual({ errors: 0, warnings: 0 });
 });
 
-test("reports missing active sessions and only orphan sessions under the checked repo prefix", async () => {
-  await fixture.addAgent(repo, "active", { worktree: false, state: "complete", tmux_session: session("active") });
-  await fixture.addAgent(repo, "stopped", { worktree: false, state: "stopped", tmux_session: session("stopped") });
+test("reports only orphan sessions under the checked repo prefix", async () => {
   await fixture.addAgent(repo, "live", { worktree: false, state: "running", tmux_session: session("live") });
   const archived = join(runtimeNames.archiveDir(repo), "archived");
   await mkdir(archived, { recursive: true });
@@ -143,11 +145,50 @@ test("reports missing active sessions and only orphan sessions under the checked
     return makeSpawnResult(0, [session("live"), session("archived"), session("orphan"), "itsybitsy-deadbeef-other", "ib-coordinator", "personal"].join("\n"), "");
   });
   const result = await report();
-  expect(result.summary).toEqual({ errors: 1, warnings: 1 });
+  expect(result.summary).toEqual({ errors: 0, warnings: 1 });
   expect(result.repos[0]!.problems).toEqual([
-    { agent: "active", kind: "missing_session", severity: "error", message: "Missing tmux session for active agent", target: session("active") },
     { agent: "orphan", kind: "orphan_session", severity: "warning", message: "Orphan tmux session", target: session("orphan") },
   ]);
+});
+
+test("stale stored states, dead or missing PIDs, and unverifiable process identities are normal stopped agents", async () => {
+  const epoch = Math.floor(Date.now() / 1000);
+  const missingSession = async (id: string, meta: Record<string, unknown>) => fixture.addAgent(repo, id, {
+    worktree: false, tmux_session: session(id), claude_pid_epoch: epoch, ...meta,
+  });
+  await missingSession("complete", { state: "complete", claude_pid: "12345" });
+  await missingSession("running", { state: "running", claude_pid: "12346" });
+  await missingSession("empty", { state: "running", claude_pid: "" });
+  await missingSession("legacy", { state: "waiting", claude_pid: "12347", claude_pid_epoch: undefined });
+  await missingSession("unknown-start", { state: "running", claude_pid: "12348" });
+  await missingSession("recycled", { state: "complete", claude_pid: "12349" });
+  isPidAliveCtx.set(pid => pid >= 12347);
+  processStartEpochSecondsCtx.set(pid => pid === 12349 ? epoch - 120 : null);
+  expect(await runCheck([])).toEqual({ exitCode: 0, stdout: "Everything checked out.", stderr: "" });
+});
+
+test("warns about an affirmatively live CLI process with a missing session in the checked repo", async () => {
+  const pid = 12345;
+  const epoch = Math.floor(Date.now() / 1000);
+  isPidAliveCtx.set(value => value === pid);
+  processStartEpochSecondsCtx.set(value => value === pid ? epoch : null);
+  const meta = { worktree: false, state: "complete", claude_pid: String(pid), claude_pid_epoch: epoch };
+  await fixture.addAgent(repo, "stranded", { ...meta, tmux_session: session("stranded") });
+  await fixture.addAgent(repo, "present", { ...meta, tmux_session: session("present") });
+  await fixture.addAgent(repo, "other-prefix", { ...meta, tmux_session: "itsybitsy-deadbeef-other" });
+  await fixture.addAgent(repo, "creating", { ...meta, state: "creating", created_epoch: epoch, tmux_session: session("creating") });
+  spawnCtx.set(cmd => {
+    expect(cmd).toEqual(["tmux", "list-sessions", "-F", "#{session_name}"]);
+    return makeSpawnResult(0, session("present"), "");
+  });
+  const result = await runCheck(["--json"]);
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({ repos: [{ name: "app", path: repo, problems: [
+    { agent: "stranded", kind: "missing_session", severity: "warning", message: "Agent process 12345 is alive but its tmux session is gone", target: session("stranded") },
+  ] }], summary: { errors: 0, warnings: 1 } });
+  const text = await runCheck([]);
+  expect(text.exitCode).toBe(0);
+  expect(text.stdout).toBe(`app (${repo})\n  stranded\n    warning: Agent process 12345 is alive but its tmux session is gone — ${session("stranded")}\nSummary: 0 errors, 1 warning`);
 });
 
 test("unavailable external reads are skipped", async () => {

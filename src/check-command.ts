@@ -1,6 +1,6 @@
 import { readdir, stat } from "fs/promises";
 import { basename, join } from "path";
-import { buildAgentTree, classifySpawnLogCtx, isAbandonedLifecycleStaging, isRecentlyCreated,
+import { buildAgentTree, classifySpawnLogCtx, isAbandonedLifecycleStaging, isPidIdentityCurrentCtx, isRecentlyCreated,
   isRecentlyCreatedDirCtx, readRepoAgents, type Agent } from "./agents";
 import { spawnCtx } from "./agent-lifecycle";
 import { runBoundedGitRead } from "./peers/agent-reads";
@@ -93,9 +93,12 @@ async function checkRepo(repo: RepoEntry, sessions: Set<string> | null, repoId: 
       problems.push({ agent: id, severity: "warning", kind: "missing_manager", message: "Missing manager", target: agent.meta.manager! });
     }
     const expectedSession = agent.meta.tmux_session || (repoId && runtimeNames.tmuxSessionName(repoId, id));
+    const pid = Number(agent.meta.claude_pid);
     if (sessions && repoId && expectedSession?.startsWith(runtimeNames.tmuxSessionName(repoId, "")) &&
-        ["running", "waiting", "complete"].includes(agent.meta.state ?? "") && !sessions.has(expectedSession)) {
-      problems.push({ agent: id, severity: "error", kind: "missing_session", message: "Missing tmux session for active agent", target: expectedSession });
+        !sessions.has(expectedSession) && pid > 1 && isPidIdentityCurrentCtx.fn(pid, agent.meta.claude_pid_epoch)) {
+      // The stored state can survive a normal exit or reboot. Require fresh
+      // PID identity evidence before reporting a stranded CLI process.
+      problems.push({ agent: id, severity: "warning", kind: "missing_session", message: `Agent process ${pid} is alive but its tmux session is gone`, target: expectedSession });
     }
   }
 

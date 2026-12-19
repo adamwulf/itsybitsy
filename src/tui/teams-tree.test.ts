@@ -369,6 +369,10 @@ describe("teams-tree fully qualified keys (SPEC §17.1)", () => {
     expect(tree.render(60).join("\n")).not.toContain("★");
     tree.favoriteAgentIds = new Set(["studio/web/dup"]);
     expect(tree.render(60).join("\n")).toContain("★");
+    tree.scheduledAgentKeys = new Set([localAgentKey("studio", apiDup)]);
+    expect(tree.render(60).join("\n")).not.toContain("⏱");
+    tree.scheduledAgentKeys = new Set(["studio/web/dup"]);
+    expect(tree.render(60).join("\n")).toContain("web/dup ⏱");
   });
 });
 

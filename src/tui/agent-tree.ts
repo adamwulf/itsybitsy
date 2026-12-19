@@ -158,9 +158,13 @@ function rowNamePrefixWidth(row: Pick<AgentRowFields, "orphaned" | "icon" | "nam
   return visibleWidth(`${connector}${orphanedPrefix}${row.icon} ${favoriteStar(isFavorite)}${row.name}`);
 }
 
-/** Compute the visible width of the name prefix (connector + icon + star + repo/id) for an agent row */
-function agentNamePrefixWidth(agent: Agent, connector: string, isFavorite: boolean): number {
-  return rowNamePrefixWidth({ orphaned: !!agent.orphaned, icon: agentIcon(agent), name: agentDisplayName(agent) }, connector, isFavorite);
+/** Include the marker both when measuring the column and when drawing it. */
+export function scheduledName(name: string, scheduled: boolean): string {
+  return scheduled ? `${name} ⏱` : name;
+}
+
+function agentNamePrefixWidth(agent: Agent, connector: string, isFavorite: boolean, scheduled: boolean): number {
+  return rowNamePrefixWidth({ orphaned: !!agent.orphaned, icon: agentIcon(agent), name: scheduledName(agentDisplayName(agent), scheduled) }, connector, isFavorite);
 }
 
 /** Width threshold at or below which compact mode is used */
@@ -181,11 +185,12 @@ export function formatAgentRow(
   stateColWidth: number = MIN_STATE_COL_WIDTH,
   hasQuestion: boolean = false,
   isFavorite: boolean = false,
+  scheduled = false,
 ): string {
   const row: AgentRowFields = {
     orphaned: !!agent.orphaned,
     icon: agentIcon(agent),
-    name: agentDisplayName(agent),
+    name: scheduledName(agentDisplayName(agent), scheduled),
     state: agent.state,
     age: agent.age,
     model: agent.meta.model,
@@ -255,10 +260,11 @@ export function formatCoordinatorRow(
   width: number,
   nameColWidth: number,
   stateColWidth: number = MIN_STATE_COL_WIDTH,
+  scheduled = false,
 ): string {
   const displayedState = displayState(state);
   const stateColor = getStateColors()[displayedState] ?? getStateColors().unknown;
-  const namePrefix = "◆ coordinator";
+  const namePrefix = scheduledName("◆ coordinator", scheduled);
   const namePad = Math.max(0, nameColWidth - visibleWidth(namePrefix));
   const coloredState = `${stateColor}${displayedState}${RESET}${" ".repeat(Math.max(0, stateColWidth - displayedState.length))}`;
   const paddedAge = age.padStart(AGE_COL_WIDTH);
@@ -268,7 +274,7 @@ export function formatCoordinatorRow(
 }
 
 /** Sentinel ID used to persist selection on the system coordinator */
-const SYSTEM_COORDINATOR_ID = "__system-coordinator__";
+export const SYSTEM_COORDINATOR_ID = "__system-coordinator__";
 
 /**
  * The selection key of a row on the machine named `machine`, or null for an
@@ -431,6 +437,8 @@ export class AgentTreeComponent implements Component {
    * render red. A local agent's is its agentKey, a remote agent's its peerEntryKey.
    */
   questionAgentKeys: Set<string> = new Set();
+  scheduledAgentKeys: ReadonlySet<string> = new Set();
+  scheduledRepoPaths: ReadonlySet<string> = new Set();
   healthReports: Map<string, RepoHealthReport> = new Map();
   /** Pushes and pulls running per local repo path: the repo header shows `↑`, `↓` or `↕` after its name (SPEC.md §3.7). */
   repoSync: ReadonlyMap<string, RepoSyncState> = new Map();
@@ -1468,14 +1476,16 @@ export class AgentTreeComponent implements Component {
     // Under grouping, the agent connector is prefixed with repoIndent so the
     // width math and the rendered text agree (otherwise the state/age columns
     // misalign).
+    const systemScheduled = this.scheduledAgentKeys.has(SYSTEM_COORDINATOR_ID);
     let maxNameWidth = 0;
     for (let i = 0; i < visible.length; i++) {
       const item = visible[i]!;
       if (item.kind === "agent") {
         const isFavorite = this.isFavorite(item.agent);
-        maxNameWidth = Math.max(maxNameWidth, agentNamePrefixWidth(item.agent, repoIndent + item.connector, isFavorite));
+        const scheduled = this.scheduledAgentKeys.has(this.agentKey(item.agent));
+        maxNameWidth = Math.max(maxNameWidth, agentNamePrefixWidth(item.agent, repoIndent + item.connector, isFavorite, scheduled));
       } else if (item.kind === "system-coordinator") {
-        maxNameWidth = Math.max(maxNameWidth, visibleWidth("◆ coordinator"));
+        maxNameWidth = Math.max(maxNameWidth, visibleWidth(scheduledName("◆ coordinator", systemScheduled)));
       } else if (item.kind === "remote-coordinator") {
         maxNameWidth = Math.max(maxNameWidth, visibleWidth(PEER_BRANCH_LAST + item.peerName));
       } else if (item.kind === "remote-agent") {
@@ -1511,7 +1521,7 @@ export class AgentTreeComponent implements Component {
         lines.push(formatCoordinatorRow(
           item.state, item.age,
           selectionActive && i === this.selectedIndex,
-          width, maxNameWidth, stateColWidth,
+          width, maxNameWidth, stateColWidth, systemScheduled,
         ));
       } else if (item.kind === "parent-header") {
         // Parent-directory group header: the top level of the tree, sitting at
@@ -1532,15 +1542,17 @@ export class AgentTreeComponent implements Component {
         }
         const sync = this.repoSync.get(item.repoPath);
         const syncIndicator = sync ? ` ${repoSyncArrow(sync)}` : "";
-        const truncated = truncateToWidth(`${repoIndent}${BOLD}${triangle} ${item.repoName}${syncIndicator}${healthIndicator}${RESET}`, width, "");
+        const name = scheduledName(item.repoName, this.scheduledRepoPaths.has(item.repoPath));
+        const truncated = truncateToWidth(`${repoIndent}${BOLD}${triangle} ${name}${syncIndicator}${healthIndicator}${RESET}`, width, "");
         lines.push(highlightRow(truncated, selected, width));
       } else {
-        const hasQ = this.questionAgentKeys.has(this.agentKey(item.agent));
+        const key = this.agentKey(item.agent);
+        const hasQ = this.questionAgentKeys.has(key);
         // Indent the whole agent row with its repo subtree when grouping is
         // active (prefix the box-drawing connector), so agents render UNDER
         // their repo-header instead of left of it.
         const isFavorite = this.isFavorite(item.agent);
-        lines.push(formatAgentRow(item.agent, repoIndent + item.connector, selectionActive && i === this.selectedIndex, width, maxNameWidth, stateColWidth, hasQ, isFavorite));
+        lines.push(formatAgentRow(item.agent, repoIndent + item.connector, selectionActive && i === this.selectedIndex, width, maxNameWidth, stateColWidth, hasQ, isFavorite, this.scheduledAgentKeys.has(key)));
       }
     }
 

@@ -121,6 +121,25 @@ export async function candidatesAmong(
 /** Where a local send's copies go: `mkdtemp` makes a fresh `/tmp/itsybitsy-attachments-XXXX` for each. */
 export const LOCAL_ATTACHMENT_PREFIX = "/tmp/itsybitsy-attachments-";
 
+/** After the picker rewrites selected paths, a leading file must be delivered
+ * as user text. Keep slash commands such as /compact verbatim. */
+export async function startsWithAttachment(text: string): Promise<boolean> {
+  if (!text.startsWith("/")) return false;
+  try {
+    // A malformed path later in the prose cannot turn the leading file
+    // into a slash command.
+    const first = references(text, { firstOnly: true })[0];
+    if (first?.start !== 0) return false;
+    // Multi-component paths (including staged copies) and filenames with
+    // extensions stay text even if the file moves before the user edits.
+    if (first.path.includes("/", 1) || /\.\w/.test(first.path)) return true;
+    return !!await checkCandidateFile(first);
+  } catch {
+    // As in findCandidateAttachments, incomplete path syntax is ordinary text.
+    return false;
+  }
+}
+
 export async function stageSelectedAttachments(
   message: string,
   selectedPaths: Set<string>,

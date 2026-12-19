@@ -11,11 +11,20 @@ import {
   promptAndStageAttachmentsIfNeeded,
   resolveCandidatePath,
   stageSelectedAttachments,
+  startsWithAttachment,
 } from "./attachment-prompt";
 import { setUserHome, resetUserHome } from "../home";
 import { waitFor } from "../test-utils";
 import { dialogTitleMaxWidth, MULTI_SELECT_WIDTH, type DialogState } from "./dialog-handler";
 import { visibleWidth } from "@mariozechner/pi-tui";
+
+test("a malformed later path cannot change whether the leading path is an attachment", async () => {
+  for (const suffix of [' "/unfinished', " /unfinished\\"]) {
+    expect(await startsWithAttachment("/tmp/itsybitsy-attachments-123/0/doc.txt" + suffix)).toBe(true);
+    expect(await startsWithAttachment("/repo/future\\ file" + suffix)).toBe(true);
+    expect(await startsWithAttachment("/compact" + suffix)).toBe(false);
+  }
+});
 
 describe("choosePaths", () => {
   function open(paths: string[], checked?: boolean[]) {

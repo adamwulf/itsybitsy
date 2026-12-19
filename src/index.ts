@@ -250,7 +250,7 @@ export function buildSystemCoordinatorAgent(
  */
 export async function sendToSystemCoordinator(
   message: string,
-  opts?: { fromAgent?: string; cwd?: string; queueGuard?: import("./outbox").LocalQueueGuard; watchdogNotice?: import("./outbox").WatchdogNotice; autoprompt?: import("./outbox").AutopromptNotice; peerSend?: PeerEnqueueOptions; noPassthrough?: boolean; raw?: boolean; systemCommandTarget?: string },
+  opts?: { fromAgent?: string; cwd?: string; deliverAtMs?: number; queueGuard?: import("./outbox").LocalQueueGuard; watchdogNotice?: import("./outbox").WatchdogNotice; autoprompt?: import("./outbox").AutopromptNotice; peerSend?: PeerEnqueueOptions; noPassthrough?: boolean; raw?: boolean; systemCommandTarget?: string },
   probeOptions?: import("./peers/send-frame").FileBodyOptions,
 ): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
   const { IB_COORDINATOR_SESSION } = await import("./coordinator");
@@ -292,7 +292,7 @@ export async function sendToSystemCoordinator(
   const result = await sendMessage(syntheticAgent, message, sendOpts);
 
   if (result.ok) {
-    return { ok: true, exitCode: 0, stdout: "Sent to system coordinator", stderr: "" };
+    return { ok: true, exitCode: 0, stdout: opts?.deliverAtMs ? "Scheduled for system coordinator" : "Sent to system coordinator", stderr: "" };
   }
   return result;
 }

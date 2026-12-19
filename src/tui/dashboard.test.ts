@@ -1786,7 +1786,237 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(sentMessages[0]!.message).toBe("[sent by user]: hello");
   });
 
-  test("send textarea: Tab cycles forward through text → cancel → send → esc → target → text", async () => {
+  test("send textarea: Schedule keeps the draft on Escape and queues the selected delay on Enter", async () => {
+    const { readOutbox, agentOutboxDir } = await import("../outbox");
+    const agent = await setupDashboardWithAgent("waiting");
+    const render = () => stripAnsi((dashboard as any).dialogOverlay.render(80).join("\n"));
+    dashboard.handleInput("s");
+    for (const key of "check again") dashboard.handleInput(key);
+    for (let i = 0; i < 3; i++) dashboard.handleInput("\t");
+    expect(render()).toMatch(/\[ Schedule \]\s+\[ Send Esc \]/);
+    dashboard.handleInput("\r");
+    expect(render()).toContain("▶ in 1 min");
+    dashboard.handleInput("\x1b");
+    expect(render()).not.toContain("in 1 min");
+    expect(assertDialog(dashboard.dialog, "textarea").buffer.getText()).toBe("check again");
+    expect(await readOutbox(agentOutboxDir(agent))).toEqual([]);
+    dashboard.handleInput("\r");
+    dashboard.handleInput("\x1b[B");
+    expect(render()).toContain("▶ in 5 min");
+    const before = Date.now();
+    dashboard.handleInput("\r");
+    dashboard.handleInput("\r"); // cannot re-submit while the queue write is pending
+    await dashboard.flushPendingActions();
+    expect(dashboard.dialog).toBeNull();
+    expect(dashboard.notice).toContain("Scheduled for agent-test in 5 min");
+    expect(sentMessages).toEqual([]);
+    const queue = await readOutbox(agentOutboxDir(agent));
+    expect(queue).toHaveLength(1);
+    expect(queue[0]!.message).toBe("check again");
+    expect(queue[0]!.deliverAtMs!).toBeGreaterThanOrEqual(before + 300_000);
+    expect(queue[0]!.deliverAtMs!).toBeLessThanOrEqual(Date.now() + 300_000);
+  });
+
+  test("scheduled messages: cycle, select by due time, edit, reschedule, cancel and confirm deletion", async () => {
+    const { enqueueOutbox, agentOutboxDir, readOutbox } = await import("../outbox");
+    const agent = await setupDashboardWithAgent("waiting");
+    const dir = agentOutboxDir(agent);
+    const later = Date.now() + 3_600_000;
+    const pending = { raw: false, fromAgent: "", deliverAtMs: later };
+    const second = await enqueueOutbox(dir, { ...pending, message: "later" });
+    const first = await enqueueOutbox(dir, { ...pending, message: "earlier", deliverAtMs: later - 60_000 });
+    await dashboard.refreshScheduledMessages();
+    expect(dashboard.agentTree.scheduledAgentKeys.has(dashboard.agentTree.agentKey(agent))).toBe(true);
+    expect(dashboard.currentMode).toBe("AGENT LOG");
+    dashboard.handleInput("n");
+    expect(dashboard.currentMode).toBe("SCHEDULED MESSAGES");
+    dashboard.handleInput("p");
+    expect(dashboard.currentMode).toBe("AGENT LOG");
+    dashboard.handleInput("p");
+    expect(dashboard.currentMode).toBe("INITIAL PROMPT");
+    dashboard.handleInput("n");
+    dashboard.handleInput("n");
+    expect(dashboard.currentMode).toBe("SCHEDULED MESSAGES");
+    expect(dashboard.focus).toBe("right-pane");
+    const rendered = () => stripAnsi(dashboard.rightPane.render(55).join("\n"));
+    expect(rendered()).toMatch(/earlier[\s\S]*later/);
+    dashboard.handleInput("j");
+    dashboard.handleInput("\r");
+    const edit = assertDialog(dashboard.dialog, "textarea");
+    expect(edit.buffer.getText()).toBe("later");
+    dashboard.handleInput("!");
+    dashboard.handleInput("\t");
+    dashboard.handleInput("\t");
+    dashboard.handleInput("\r");
+    await dashboard.flushPendingActions();
+    expect(dashboard.dialog).toBeNull();
+    expect(await readOutbox(dir)).toEqual([{ ...second, message: "later!" }, first]);
+    dashboard.handleInput("k");
+    dashboard.handleInput("\r");
+    expect(assertDialog(dashboard.dialog, "textarea").buffer.getText()).toBe("earlier");
+    dashboard.handleInput("\x1b[Z"); // backwards to Schedule
+    dashboard.handleInput("\r");
+    const before = Date.now();
+    dashboard.handleInput("\r");
+    await dashboard.flushPendingActions();
+    const changed = (await readOutbox(dir))[1]!;
+    expect(changed.id).toBe(first.id);
+    expect(changed.deliverAtMs!).toBeGreaterThanOrEqual(before + 60_000);
+    expect(changed.deliverAtMs!).toBeLessThanOrEqual(Date.now() + 60_000);
+    dashboard.handleInput("\x1b[3~");
+    expect(assertDialog(dashboard.dialog, "confirm").focusedButton).toBe("cancel");
+    dashboard.handleInput("\r");
+    expect(await readOutbox(dir)).toHaveLength(2);
+    for (const key of ["\x1b[3~", "\x7f"]) {
+      dashboard.handleInput(key);
+      expect(assertDialog(dashboard.dialog, "confirm").confirmLabel).toBe("Delete");
+      dashboard.handleInput("\t");
+      dashboard.handleInput("\r");
+      await dashboard.flushPendingActions();
+      if (key === "\x1b[3~") expect((await readOutbox(dir)).map(m => m.id)).toEqual([second.id]);
+    }
+    expect(await readOutbox(dir)).toEqual([]);
+    expect(dashboard.agentTree.scheduledAgentKeys.size).toBe(0);
+    expect(rendered()).toContain("No scheduled messages");
+    expect(sentMessages).toEqual([]);
+    dashboard.handleInput("n");
+    expect(dashboard.currentMode).toBe("WATCHDOG LOG");
+    dashboard.handleInput("p");
+    expect(dashboard.currentMode).toBe("AGENT LOG");
+  });
+
+  test("scheduled messages: refresh follows the selected id and stale dialogs cannot touch its replacement", async () => {
+    const { enqueueOutbox, agentOutboxDir, readOutbox, rewriteOutboxRemoving } = await import("../outbox");
+    const agent = await setupDashboardWithAgent();
+    const dir = agentOutboxDir(agent);
+    const pending = { raw: false, fromAgent: "", deliverAtMs: Date.now() + 60_000 };
+    const first = await enqueueOutbox(dir, { ...pending, message: "first" });
+    const second = await enqueueOutbox(dir, { ...pending, message: "second" });
+    const third = await enqueueOutbox(dir, { ...pending, message: "third" });
+    await dashboard.refreshScheduledMessages();
+    dashboard.handleInput("n");
+    dashboard.handleInput("j");
+    await rewriteOutboxRemoving(dir, new Set([first.id]));
+    await dashboard.refreshScheduledMessages();
+    dashboard.handleInput("\r");
+    const edit = assertDialog(dashboard.dialog, "textarea");
+    expect(edit.buffer.getText()).toBe("second");
+    await rewriteOutboxRemoving(dir, new Set([second.id]));
+    await dashboard.refreshScheduledMessages();
+    edit.onSubmit("edited");
+    await dashboard.flushPendingActions();
+    expect(dashboard.notice).toContain("already sent");
+    expect(await readOutbox(dir)).toEqual([third]);
+    dashboard.handleInput("\x1b");
+    dashboard.handleInput("\x1b");
+    expect(dashboard.focus).toBe("agent-tree");
+  });
+
+  test("scheduled messages: editing a file path prompts before saving and cancellation preserves the draft", async () => {
+    const { enqueueOutbox, agentOutboxDir, readOutbox } = await import("../outbox");
+    const agent = await setupDashboardWithAgent();
+    const dir = agentOutboxDir(agent);
+    const original = await enqueueOutbox(dir, { message: "/compact", fromAgent: "", raw: false, deliverAtMs: Date.now() + 60_000 });
+    const folder = await mkdtemp(join(process.cwd(), ".test-scheduled-"));
+    const restore = useAttachmentTemp(folder);
+    try {
+      const file = join(folder, "doc.txt");
+      await Bun.write(file, "attachment");
+      await dashboard.refreshScheduledMessages();
+      dashboard.jumpToMode("WATCHDOG LOG");
+      dashboard.handleInput("p");
+      dashboard.handleInput("\r");
+      const edit = assertDialog(dashboard.dialog, "textarea");
+      edit.buffer.clear();
+      for (const ch of file) dashboard.handleInput(ch);
+      edit.onSubmit(edit.buffer.getText());
+      await waitFor(() => dashboard.dialog?.type === "multi-select");
+      dashboard.handleInput("\x1b");
+      await dashboard.flushPendingActions();
+      expect(dashboard.dialog).toBe(edit);
+      expect(edit.buffer.getText()).toBe(file);
+      expect(await readOutbox(dir)).toEqual([original]);
+      edit.onSubmit(edit.buffer.getText());
+      await waitFor(() => dashboard.dialog?.type === "multi-select");
+      await assertDialog(dashboard.dialog, "multi-select").onSubmit([0]);
+      await dashboard.flushPendingActions();
+      const [saved] = await readOutbox(dir);
+      expect(saved!.message).toContain(folder + "/itsybitsy-attachments-");
+      expect(saved!.message).not.toContain(file);
+      expect(saved!.noPassthrough).toBe(true);
+      expect(saved!.deliverAtMs).toBe(original.deliverAtMs);
+      expect(dashboard.dialog).toBeNull();
+      dashboard.handleInput("\r");
+      assertDialog(dashboard.dialog, "textarea").onSubmit("/compact");
+      await dashboard.flushPendingActions();
+      const [command] = await readOutbox(dir);
+      expect(command!.message).toBe("/compact");
+      expect(command!.noPassthrough).not.toBe(true);
+      dashboard.handleInput("\r");
+      const live = file + ", please review";
+      assertDialog(dashboard.dialog, "textarea").onSubmit(live);
+      await waitFor(() => dashboard.dialog?.type === "multi-select");
+      await assertDialog(dashboard.dialog, "multi-select").onSubmit([]);
+      await dashboard.flushPendingActions();
+      expect((await readOutbox(dir))[0]).toMatchObject({ message: live, noPassthrough: true });
+      dashboard.handleInput("\r");
+      assertDialog(dashboard.dialog, "textarea").onSubmit(live, 5);
+      await dashboard.flushPendingActions();
+      const [rescheduled] = await readOutbox(dir);
+      expect(rescheduled!.noPassthrough).toBe(true);
+      expect(rescheduled!.deliverAtMs!).toBeGreaterThan(original.deliverAtMs!);
+      await rm(file);
+      dashboard.handleInput("\r");
+      assertDialog(dashboard.dialog, "textarea").onSubmit(live + " when ready");
+      await dashboard.flushPendingActions();
+      expect((await readOutbox(dir))[0]).toMatchObject({ message: live + " when ready", noPassthrough: true });
+    } finally {
+      restore();
+      await rm(folder, { recursive: true, force: true });
+    }
+  });
+
+  test("scheduled messages: both coordinator views support editing the correct queue", async () => {
+    const { enqueueOutbox, agentOutboxDir } = await import("../outbox");
+    const { getCoordinatorHome } = await import("../coordinator");
+    const coord = _makeAgent({ id: "app", repoPath: sendRepoDir, repoName: "app" });
+    coord.meta.agentType = "repo-coordinator";
+    const pending = { raw: false, fromAgent: "", deliverAtMs: Date.now() + 60_000 };
+    await enqueueOutbox(getCoordinatorHome(), { ...pending, message: "system reminder" });
+    await enqueueOutbox(agentOutboxDir(coord), { ...pending, message: "repo reminder" });
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult(1));
+    try {
+      dashboard = makeDashboard();
+      dashboard.watcher = {
+        lastDetectedAgents: [coord], lastLiveTmuxSessions: new Set(), lastTmuxPanePids: new Map(),
+        healthReports: new Map(), repoSync: new Map(), refresh: () => {},
+      } as unknown as DashboardComponent["watcher"];
+      dashboard.onUpdate([coord], [makeFlatSystemCoordinator(), makeFlatRepoHeader("app", sendRepoDir)], []);
+      await dashboard.refreshScheduledMessages();
+      dashboard.handleInput("n");
+      expect(dashboard.coordinatorViewMode).toBe("SCHEDULED MESSAGES");
+      dashboard.handleInput("\r");
+      expect(assertDialog(dashboard.dialog, "textarea").buffer.getText()).toBe("system reminder");
+      dashboard.handleInput("\x1b");
+      dashboard.handleInput("p");
+      expect(dashboard.coordinatorViewMode).toBe("TMUX");
+      dashboard.agentTree.selectByRepoPath(sendRepoDir);
+      dashboard.syncSelectedAgent();
+      expect(dashboard.currentMode).toBe("REPO");
+      dashboard.handleInput("p");
+      dashboard.syncSelectedAgent();
+      expect(dashboard.currentMode).toBe("SCHEDULED MESSAGES");
+      dashboard.handleInput("\r");
+      expect(assertDialog(dashboard.dialog, "textarea").buffer.getText()).toBe("repo reminder");
+      dashboard.handleInput("\x1b");
+      dashboard.handleInput("n");
+      expect(dashboard.currentMode).toBe("REPO");
+    } finally {
+      tmuxPollerSpawnCtx.reset();
+    }
+  });
+
+  test("send textarea: Tab cycles forward through text → cancel → send → schedule → esc → target → text", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
     const d = assertDialog(dashboard.dialog, 'textarea');
@@ -1796,6 +2026,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\t");
+    expect(d.focusedButton).toBe("schedule");
+    dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("esc");
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("target");
@@ -1803,7 +2035,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(d.focusedButton).toBe("text");
   });
 
-  test("send textarea: Shift+Tab cycles backward through text → target → esc → send → cancel → text", async () => {
+  test("send textarea: Shift+Tab cycles backward through text → target → esc → schedule → send → cancel → text", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
     const d = assertDialog(dashboard.dialog, 'textarea');
@@ -1813,6 +2045,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(d.focusedButton).toBe("target");
     dashboard.handleInput("\x1b[Z");
     expect(d.focusedButton).toBe("esc");
+    dashboard.handleInput("\x1b[Z");
+    expect(d.focusedButton).toBe("schedule");
     dashboard.handleInput("\x1b[Z");
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\x1b[Z");
@@ -1832,6 +2066,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("esc");
     dashboard.handleInput("\x1b[9;2u");
+    expect(d.focusedButton).toBe("schedule");
+    dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("cancel");
@@ -1849,6 +2085,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     let invoked = false;
     d.onSendEsc = () => { invoked = true; dashboard.closeDialog(); };
 
+    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
@@ -7532,6 +7769,8 @@ describe("coordinator input field (Phase 49)", () => {
   test.each([
     ["inline", "hi", "[sent by user Adam]: hi"],
     ["s dialog", "hi", "[sent by user Adam]: hi"],
+    ["scheduled", "later", "[sent by user Adam]: later"],
+    ["after failed inline drain", "retry", "[sent by user Adam]: retry"],
     ["inline", "/login", "/login"],
     ["s dialog", " /login ", "/login"],
     ["s dialog", "!pwd", "!pwd"],
@@ -7547,6 +7786,7 @@ describe("coordinator input field (Phase 49)", () => {
     const sendKeys: string[][] = [];
     setSendSpawnRunner((cmd: string[]) => {
       sendKeys.push(cmd);
+      if (input === "after failed inline drain" && sendKeys.length === 1) return makeSpawnResult(1);
       return makeSpawnResult();
     });
 
@@ -7566,12 +7806,33 @@ describe("coordinator input field (Phase 49)", () => {
         for (const character of message) dashboard.handleInput(character);
         dashboard.handleInput("\t"); // text → cancel
         dashboard.handleInput("\t"); // cancel → send
-        dashboard.handleInput("\r");
+        if (input === "scheduled") {
+          dashboard.handleInput("\t"); // send → schedule
+          dashboard.handleInput("\r");
+          dashboard.handleInput("\r"); // one minute
+          await dashboard.flushPendingActions();
+          const { coordinatorOutboxDrainCtx } = await import("../coordinator");
+          const { readOutbox } = await import("../outbox");
+          await coordinatorOutboxDrainCtx.fn(coordHome);
+          expect(sendKeys).toEqual([]);
+          const [queued] = await readOutbox(coordHome);
+          expect(queued!.deliverAtMs).toBeGreaterThan(Date.now());
+          setSystemTime(queued!.deliverAtMs!);
+          await coordinatorOutboxDrainCtx.fn(coordHome);
+        } else {
+          dashboard.handleInput("\r");
+        }
         expect(dashboard.dialog).toBeNull();
       }
 
       await dashboard.flushPendingActions();
 
+      if (input === "after failed inline drain") {
+        expect(dashboard.notice).toContain("Failed to send to coordinator");
+        expect(dashboard.dialog).toBeNull();
+        const { coordinatorOutboxDrainCtx } = await import("../coordinator");
+        await coordinatorOutboxDrainCtx.fn(coordHome);
+      }
       const literal = sendKeys.find(
         (c) => c[0] === "tmux" && c[1] === "send-keys" && c[3] === "=" + IB_COORDINATOR_SESSION + ":" && c[4] === "-l" && c[5] === "--",
       );
@@ -7579,6 +7840,7 @@ describe("coordinator input field (Phase 49)", () => {
       // And an Enter to the same session.
       expect(sendKeys.some((c) => c[3] === "=" + IB_COORDINATOR_SESSION + ":" && c[c.length - 1] === "Enter")).toBe(true);
     } finally {
+      setSystemTime();
       resetSystemCoordinatorHasSessionFn();
       resetCoordinatorHome();
       resetUserConfigPath();
@@ -12906,6 +13168,18 @@ describe("Unified peer repos in the Agents tree", () => {
         "STATUS": "worker-abc ok",
       };
       for (const mode of PANE_MODES.filter((m) => m !== "TREE" && !FULL_WIDTH_MODES.has(m))) {
+        if (mode === "SCHEDULED MESSAGES") {
+          // Peer rows have no local outbox. Neither a jump nor cycling
+          // back from AGENT LOG should open another recipient's queue.
+          dashboard.jumpToMode("AGENT LOG");
+          dashboard.jumpToMode(mode);
+          expect(dashboard.currentMode).toBe("AGENT LOG");
+          dashboard.handleInput("n");
+          expect(dashboard.currentMode).toBe("WATCHDOG LOG");
+          dashboard.handleInput("p");
+          expect(dashboard.currentMode).toBe("AGENT LOG");
+          continue;
+        }
         dashboard.jumpToMode(mode);
         await waitFor(() => paneText(dashboard.render(WIDTH), 1) === splitText[mode], { message: `${mode}'s content` });
         const lines = dashboard.render(WIDTH);

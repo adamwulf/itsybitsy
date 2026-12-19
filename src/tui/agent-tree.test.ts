@@ -1683,6 +1683,19 @@ describe("fully qualified row keys", () => {
     expect(alphaDup.children.map((a) => a.id)).toEqual(["kid"]);
   });
 
+  test("a scheduled message marks only the matching repo's agent and preserves state alignment", () => {
+    const { tree, alphaDup, betaDup } = twoRepos();
+    betaDup.meta.nickname = "scheduled";
+    tree.scheduledAgentKeys = new Set([tree.agentKey(betaDup)]);
+    const lines = tree.render(60).map(line => line.replace(/\x1b\[[0-9;]*m/g, ""));
+    const first = lines.find(l => l.includes("dup"))!;
+    const second = lines.find(l => l.includes("scheduled"))!;
+    expect(first).not.toContain("⏱");
+    expect(second).toContain("scheduled ⏱");
+    expect(visibleWidth(first.slice(0, first.indexOf(alphaDup.state))))
+      .toBe(visibleWidth(second.slice(0, second.indexOf(betaDup.state))));
+  });
+
   test("each row can be selected on its own, and stays selected when the list is rebuilt", () => {
     const { tree, alphaDup, betaDup } = twoRepos();
     expect(tree.selectAgent(betaDup)).toBe(true);

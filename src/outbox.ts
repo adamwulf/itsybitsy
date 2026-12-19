@@ -140,6 +140,8 @@ export interface OutboxMessage {
   raw: boolean;
   /** Wall-clock ms at enqueue time (debugging / ordering aid). */
   enqueuedAtMs: number;
+  /** Earliest delivery time in Unix milliseconds. Omitted for immediate sends. */
+  deliverAtMs?: number;
   /** When set, this message was fanned out to team @<team>; deliverMessage renders "in @<team>" in the prefix. Resolved at drain time. */
   team?: string;
   /**
@@ -237,6 +239,7 @@ export async function enqueueOutbox(
         m.codexShellWakeup?.turnId === msg.codexShellWakeup?.turnId &&
         m.codexShellWakeup?.waitingSince === msg.codexShellWakeup?.waitingSince &&
         m.systemCommandTarget === msg.systemCommandTarget &&
+        m.deliverAtMs === msg.deliverAtMs &&
         m.message === msg.message &&
         m.raw === msg.raw &&
         m.team === msg.team &&
@@ -255,6 +258,7 @@ export async function enqueueOutbox(
       ...(msg.systemCommandTarget !== undefined && { systemCommandTarget: msg.systemCommandTarget }),
       raw: msg.raw,
       enqueuedAtMs: msg.enqueuedAtMs ?? Date.now(),
+      deliverAtMs: msg.deliverAtMs,
       team: msg.team,
       // Persist only when explicitly true so an ordinary record round-trips
       // identically to before (JSON.stringify drops the undefined key), keeping
@@ -301,6 +305,7 @@ function parseQueue(content: string) {
         typeof obj.message === "string" &&
         typeof obj.fromAgent === "string" &&
         typeof obj.raw === "boolean" &&
+        (obj.deliverAtMs === undefined || (Number.isSafeInteger(obj.deliverAtMs) && obj.deliverAtMs > 0)) &&
         (obj.systemCommandTarget === undefined ||
           (typeof obj.systemCommandTarget === "string" && /^(?:claude|codex):[a-f0-9]{64}$/.test(obj.systemCommandTarget)))
       ) {
@@ -340,6 +345,7 @@ function parseQueue(content: string) {
           ...(obj.systemCommandTarget !== undefined && { systemCommandTarget: obj.systemCommandTarget }),
           raw: obj.raw,
           enqueuedAtMs: typeof obj.enqueuedAtMs === "number" ? obj.enqueuedAtMs : 0,
+          deliverAtMs: obj.deliverAtMs,
           team: typeof obj.team === "string" ? obj.team : undefined,
           noPassthrough: obj.noPassthrough === true ? true : undefined,
         });
@@ -369,18 +375,66 @@ export async function rewriteOutboxRemoving(dir: string, deliveredIds: Set<strin
     await withQueueMutation(dir, false, undefined, async parent => {
       const current = await readPinnedQueue(parent);
       const remaining = current.filter(m => !deliveredIds.has(m.id));
-      const path = outboxPath(parent);
-      if (!remaining.length) { await unlink(path); return; }
-      const temp = path + ".tmp";
-      // The directory flock excludes other rewriters. Unlink the old entry
-      // before exclusive creation so a leftover link is never followed.
-      await rm(temp, { force: true });
-      try {
-        await writeFile(temp, remaining.map(m => JSON.stringify(m)).join("\n") + "\n", { flag: "wx", mode: 0o600 });
-        await rename(temp, path);
-      } finally { await rm(temp, { force: true }); }
+      await rewritePinnedQueue(parent, remaining);
     });
   } catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+}
+
+/** Call only while holding the queue directory flock. */
+async function rewritePinnedQueue(parent: string, remaining: OutboxMessage[]) {
+  const path = outboxPath(parent);
+  if (!remaining.length) { await unlink(path); return; }
+  const temp = path + ".tmp";
+  // The directory flock excludes other rewriters. Unlink the old entry
+  // before exclusive creation so a leftover link is never followed.
+  await rm(temp, { force: true });
+  try {
+    await writeFile(temp, remaining.map(m => JSON.stringify(m)).join("\n") + "\n", { flag: "wx", mode: 0o600 });
+    await rename(temp, path);
+  } finally { await rm(temp, { force: true }); }
+}
+
+/** Edit or cancel a pending scheduled message using the user's original snapshot. */
+export async function mutateScheduledMessage(
+  dir: string,
+  expected: OutboxMessage,
+  change: { message: string; deliverAtMs: number; noPassthrough?: boolean } | null,
+): Promise<boolean> {
+  if (expected.deliverAtMs === undefined) return false;
+  let lock: OutboxLock | null = null;
+  let rewriting = false;
+  try {
+    lock = await acquireOutboxLock(dir, { steal: true, throwOnError: true });
+    if (!lock) throw new Error("Timed out waiting for outbox delivery lock");
+    return await withQueueMutation(dir, false, undefined, async parent => {
+      const current = await readPinnedQueue(parent);
+      const index = current.findIndex(m => m.id === expected.id &&
+        m.message === expected.message && m.deliverAtMs === expected.deliverAtMs &&
+        (m.noPassthrough === true) === (expected.noPassthrough === true));
+      if (index < 0) return false;
+      if (change) {
+        if (!Number.isSafeInteger(change.deliverAtMs) || change.deliverAtMs <= 0) {
+          throw new Error("Invalid scheduled message deadline");
+        }
+        current[index] = {
+          ...current[index]!,
+          message: change.message,
+          deliverAtMs: change.deliverAtMs,
+          ...(change.noPassthrough !== undefined && { noPassthrough: change.noPassthrough ? true : undefined }),
+        };
+      } else {
+        current.splice(index, 1);
+      }
+      rewriting = true;
+      await rewritePinnedQueue(parent, current);
+      return true;
+    });
+  } catch (err) {
+    if (!rewriting && (err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  } finally {
+    await releaseOutboxLock(lock);
+  }
 }
 
 /** Collect unlink failures so teardown can try each remaining file. */
@@ -430,6 +484,8 @@ export interface OutboxLock {
 export interface AcquireLockOpts {
   /** Inline senders can create the queue directory only for unreserved queues. */
   create?: boolean;
+  /** Surface I/O errors to callers that distinguish missing queues from timeouts. */
+  throwOnError?: boolean;
   /** Total time to keep retrying before giving up, in ms. Default 5000. */
   timeoutMs?: number;
   /** Backoff between attempts, in ms. Default 25. */
@@ -510,7 +566,10 @@ export async function acquireOutboxLock(dir: string, opts?: AcquireLockOpts): Pr
       });
       if (state === "acquired") return { dir, path, token };
       if (state === "retry") continue;
-    } catch { return null; }
+    } catch (err) {
+      if (opts?.throwOnError) throw err;
+      return null;
+    }
     if (now() >= deadline) return null;
     await sleep(backoffMs);
   }

@@ -32,6 +32,8 @@ export type { TeamSendResult };
  *  attachment base dir. `stageAttachments` is applied internally by this wrapper
  *  — callers never pass it, and it never reaches a CLI flag. */
 export interface StagedSendOptions {
+  deliverAtMs?: number;
+  noPassthrough?: boolean;
   fromAgent?: string;
   cwd?: string;
   raw?: boolean;

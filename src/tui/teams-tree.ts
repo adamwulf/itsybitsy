@@ -32,6 +32,7 @@ import {
   displayState,
   agentDisplayName,
   favoriteStar,
+  scheduledName,
 } from "./agent-tree";
 import { RESET, BOLD, DIM, REVERSE } from "./colors";
 import { localAgentKey } from "./row-keys";
@@ -102,15 +103,15 @@ function computeTeamStateColWidth(rows: TeamFlatEntry[]): number {
 }
 
 /** The `<repo>/<id>` name token for a cross-repo member (§17.2). */
-function repoQualifiedName(agent: Agent): string {
-  return `${agent.repoName}/${agentDisplayName(agent)}`;
+function repoQualifiedName(agent: Agent, scheduled: boolean): string {
+  return scheduledName(`${agent.repoName}/${agentDisplayName(agent)}`, scheduled);
 }
 
 /** Width of the member row name prefix (connector + icon + star + repo/display-name). */
-function memberNamePrefixWidth(agent: Agent, connector: string, isFavorite: boolean): number {
+function memberNamePrefixWidth(agent: Agent, connector: string, isFavorite: boolean, scheduled: boolean): number {
   const orphanedPrefix = agent.orphaned ? "⚠ " : "";
   const icon = resolveAgentIcon(agent.meta);
-  return visibleWidth(`${connector}${orphanedPrefix}${icon} ${favoriteStar(isFavorite)}${repoQualifiedName(agent)}`);
+  return visibleWidth(`${connector}${orphanedPrefix}${icon} ${favoriteStar(isFavorite)}${repoQualifiedName(agent, scheduled)}`);
 }
 
 /**
@@ -134,6 +135,7 @@ export function formatTeamMemberRow(
   nameColWidth: number,
   stateColWidth: number = MIN_STATE_COL_WIDTH,
   isFavorite: boolean = false,
+  scheduled = false,
 ): string {
   const compact = width <= COMPACT_WIDTH_THRESHOLD;
   const orphanedPrefix = agent.orphaned ? "⚠ " : "";
@@ -141,7 +143,7 @@ export function formatTeamMemberRow(
   const state = displayState(agent.state);
   const stateColor = getStateColors()[state] ?? getStateColors().unknown;
 
-  const namePrefix = `${connector}${orphanedPrefix}${icon} ${favoriteStar(isFavorite, selected)}${repoQualifiedName(agent)}`;
+  const namePrefix = `${connector}${orphanedPrefix}${icon} ${favoriteStar(isFavorite, selected)}${repoQualifiedName(agent, scheduled)}`;
   const namePad = Math.max(0, nameColWidth - visibleWidth(namePrefix));
   const coloredState = `${stateColor}${state}${RESET}${" ".repeat(Math.max(0, stateColWidth - state.length))}`;
   const paddedAge = agent.age.padStart(AGE_COL_WIDTH);
@@ -209,6 +211,7 @@ export class TeamsTreeComponent implements Component {
   /** Fully qualified ids of the favorite agents — member rows show a ★ for
    *  these. Set by the dashboard before render (the Agents tree owns the set). */
   favoriteAgentIds: ReadonlySet<string> = new Set();
+  scheduledAgentKeys: ReadonlySet<string> = new Set();
 
   /** A member agent's fully qualified id (SPEC §17.1): the same key as its Agents-tree row. */
   private memberKey(agent: Agent): string {
@@ -450,8 +453,8 @@ export class TeamsTreeComponent implements Component {
     let maxNameWidth = 0;
     for (const item of list) {
       if (item.kind === "team-member") {
-        const isFavorite = this.favoriteAgentIds.has(this.memberKey(item.agent));
-        maxNameWidth = Math.max(maxNameWidth, memberNamePrefixWidth(item.agent, item.connector, isFavorite));
+        const key = this.memberKey(item.agent);
+        maxNameWidth = Math.max(maxNameWidth, memberNamePrefixWidth(item.agent, item.connector, this.favoriteAgentIds.has(key), this.scheduledAgentKeys.has(key)));
       }
     }
     const stateColWidth = computeTeamStateColWidth(list);
@@ -466,8 +469,8 @@ export class TeamsTreeComponent implements Component {
       if (item.kind === "team-header") {
         lines.push(formatTeamHeaderRow(item.teamName, item.memberCount, selected, width));
       } else {
-        const isFavorite = this.favoriteAgentIds.has(this.memberKey(item.agent));
-        lines.push(formatTeamMemberRow(item.agent, item.connector, selected, width, maxNameWidth, stateColWidth, isFavorite));
+        const key = this.memberKey(item.agent);
+        lines.push(formatTeamMemberRow(item.agent, item.connector, selected, width, maxNameWidth, stateColWidth, this.favoriteAgentIds.has(key), this.scheduledAgentKeys.has(key)));
       }
     }
 

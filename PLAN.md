@@ -318,21 +318,22 @@ Three-column layout: resizable sidebar (default 60 cols, range 30–120) with ag
 
 ### Right Pane Modes (cycle with `p`/`n`)
 
-`p` cycles forward (+1), `n` backward (-1). The startup pane is AGENT LOG (index 2, `DEFAULT_MODE_INDEX`): `n` from it reaches WATCHDOG LOG then PROXY LOG, `p` reaches INITIAL PROMPT.
+`p` cycles forward (+1), `n` backward (-1). The dashboard starts on AGENT LOG (index 3, `DEFAULT_MODE_INDEX`). From there, `n` opens SCHEDULED MESSAGES when the selected agent has pending messages and WATCHDOG LOG otherwise. `p` opens INITIAL PROMPT.
 
 | Mode | Content |
 |---|---|
 | 0 — PROXY LOG | `sandbox-proxy.log` tail (same reader/cache as AGENT LOG; "No sandbox-proxy.log found" when the sandbox is off) |
 | 1 — WATCHDOG LOG | `watchdog.log` tail (same reader/cache as AGENT LOG) |
-| 2 — AGENT LOG | `agent.log` read directly (startup pane) |
-| 3 — INITIAL PROMPT | Full prompt from `prompt.txt` |
-| 4 — DENIALS | Tool denials log (parsed from `agent.log` — look for lines containing `denied`/`not allowed`/`permission denied`/`PreToolUse` hook output) |
-| 5 — TREE | Full agent tree (all repos) |
-| 6 — ERRORS | Agent creation/async errors |
-| 7 — DIFF | `ib diff` output |
-| 8 — QUESTIONS | Pending questions from `user-questions.json` |
-| 9 — STATUS | `ib status` output (commits + changes) |
-| 10 — REPO | Repo action hints (available `ib` commands for the selected repo) — full-width, top-anchored |
+| 2 — SCHEDULED MESSAGES | Pending messages for the selected agent, ordered by delivery time. Skipped when empty. |
+| 3 — AGENT LOG | `agent.log` read directly (startup pane) |
+| 4 — INITIAL PROMPT | Full prompt from `prompt.txt` |
+| 5 — DENIALS | Tool denials log (parsed from `agent.log` — look for lines containing `denied`/`not allowed`/`permission denied`/`PreToolUse` hook output) |
+| 6 — TREE | Full agent tree (all repos) |
+| 7 — ERRORS | Agent creation/async errors |
+| 8 — DIFF | `ib diff` output |
+| 9 — QUESTIONS | Pending questions from `user-questions.json` |
+| 10 — STATUS | `ib status` output (commits + changes) |
+| 11 — REPO | Repo action hints (available `ib` commands for the selected repo) — full-width, top-anchored |
 
 ### Key Bindings
 

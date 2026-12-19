@@ -19,6 +19,7 @@ import {
 } from "./scheduled-dialog";
 
 export const TEXTAREA_VISIBLE_HEIGHT = 5;
+export const SEND_DELAYS_MINUTES = [1, 5, 10, 15, 30, 60, 120, 240] as const;
 export const FOLDER_BROWSER_HEIGHT = 15;
 /** Width of a dialog whose type has no width of its own (input, confirm, ...). */
 export const DIALOG_WIDTH = 80;
@@ -114,11 +115,15 @@ export type DialogState =
       type: "textarea";
       prompt: string;
       buffer: TextBuffer;
-      focusedButton: "text" | "target" | "send" | "cancel" | "esc";
+      focusedButton: "text" | "target" | "send" | "cancel" | "schedule" | "esc";
+      allowSchedule?: boolean;
+      submitLabel?: string;
+      /** The highlighted delay while the Schedule menu is open. */
+      scheduleIndex?: number;
       /** Optional: the `s` dialog's `To:` field (plan Phase 12,
        *  `src/tui/send-target.ts`). It joins the focus order after the action buttons. */
       target?: SendTargetField;
-      onSubmit: (value: string) => void;
+      onSubmit: (value: string, delayMinutes?: number) => void;
       /** Optional: when set, an extra right-aligned "[ Send Esc ]" button is
        *  rendered. Activating it (Enter while focused) invokes this callback,
        *  which typically sends the Escape key to the agent's tmux session to
@@ -314,6 +319,22 @@ export function handleDialogInput(ctx: DialogCtx, data: string): boolean {
     return true;
   }
 
+  // Commit the delay and submit in one step. Escape keeps the draft.
+  if (dialog.type === "textarea" && dialog.scheduleIndex !== undefined) {
+    const index = dialog.scheduleIndex;
+    const count = SEND_DELAYS_MINUTES.length;
+    if (matchesKey(data, Key.escape)) dialog.scheduleIndex = undefined;
+    else if (matchesKey(data, Key.up) || data === "k") dialog.scheduleIndex = (index + count - 1) % count;
+    else if (matchesKey(data, Key.down) || data === "j") dialog.scheduleIndex = (index + 1) % count;
+    else if (matchesKey(data, Key.enter)) {
+      dialog.scheduleIndex = undefined;
+      cancelPaste();
+      dialog.onSubmit(dialog.buffer.getText(), SEND_DELAYS_MINUTES[index]);
+    }
+    ctx.tui?.requestRender();
+    return true;
+  }
+
   // An open `To:` list owns Escape: it collapses the list and keeps the dialog.
   if (matchesKey(data, Key.escape) && dialog.type === "textarea" && dialog.target?.open) {
     handleSendTargetKey(dialog.target, data);
@@ -502,6 +523,10 @@ export function handleDialogInput(ctx: DialogCtx, data: string): boolean {
 
 // --- Textarea dialog ---
 
+export function canSchedule(d: Extract<DialogState, { type: "textarea" }>): boolean {
+  return !!d.allowSchedule && (!d.target || d.target.choice === "agent");
+}
+
 function handleTextareaDialog(
   ctx: DialogCtx,
   d: Extract<NonNullable<DialogState>, { type: "textarea" }>,
@@ -510,6 +535,7 @@ function handleTextareaDialog(
   // Ctrl+A cycles the `To:` field's choice from any focus position, open list included
   if (d.target && matchesKey(data, Key.ctrl("a"))) {
     cycleSendTarget(d.target);
+    if (d.focusedButton === "schedule" && !canSchedule(d)) d.focusedButton = "send";
     ctx.tui?.requestRender();
     return true;
   }
@@ -520,6 +546,7 @@ function handleTextareaDialog(
     "text",
     "cancel",
     "send",
+    ...(canSchedule(d) ? ["schedule" as const] : []),
     ...(d.onSendEsc ? ["esc" as const] : []),
     ...(d.target ? ["target" as const] : []),
   ];
@@ -588,14 +615,17 @@ function handleTextareaDialog(
       d.focusedButton = "text";
       ctx.tui?.requestRender();
     }
-  } else if (d.focusedButton === "esc") {
-    if (matchesKey(data, Key.enter)) {
+  } else if (d.focusedButton === "schedule" || d.focusedButton === "esc") {
+    if (d.focusedButton === "schedule" && (matchesKey(data, Key.enter) || matchesKey(data, Key.down) || data === " ")) {
+      d.scheduleIndex = 0;
+      ctx.tui?.requestRender();
+    } else if (matchesKey(data, Key.enter)) {
       d.onSendEsc?.();
     } else if (matchesKey(data, Key.tab) || matchesKey(data, Key.right)) {
-      d.focusedButton = nextFocus("esc", 1);
+      d.focusedButton = nextFocus(d.focusedButton, 1);
       ctx.tui?.requestRender();
     } else if (matchesKey(data, Key.shift("tab")) || matchesKey(data, Key.left)) {
-      d.focusedButton = nextFocus("esc", -1);
+      d.focusedButton = nextFocus(d.focusedButton, -1);
       ctx.tui?.requestRender();
     } else if (d.buffer.handleInput(data, onAsyncRender)) {
       d.focusedButton = "text";

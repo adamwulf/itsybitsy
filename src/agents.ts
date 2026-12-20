@@ -269,23 +269,24 @@ export function isRecentlyCreated(createdEpoch: number): boolean {
 }
 
 /**
- * Check if an agent directory was recently created (within the grace period).
+ * Check if an agent directory was recently created (within the given window,
+ * defaulting to the display reader's grace period).
  * Uses the directory's filesystem birthtime. Used to suppress read errors for
  * directories that are still being set up by `ib new-agent`.
  *
  * Injectable via `isRecentlyCreatedDirCtx` for testing.
  */
-async function _isRecentlyCreatedDir(dirPath: string): Promise<boolean> {
+async function _isRecentlyCreatedDir(dirPath: string, windowMs = CREATING_GRACE_PERIOD_MS): Promise<boolean> {
   try {
     const dirStat = await stat(dirPath);
     const ageMs = Date.now() - dirStat.birthtimeMs;
-    return ageMs < CREATING_GRACE_PERIOD_MS;
+    return ageMs < windowMs;
   } catch {
     return false;
   }
 }
 
-export const isRecentlyCreatedDirCtx = new InjectionContext<(dirPath: string) => Promise<boolean>>(_isRecentlyCreatedDir);
+export const isRecentlyCreatedDirCtx = new InjectionContext<(dirPath: string, windowMs?: number) => Promise<boolean>>(_isRecentlyCreatedDir);
 
 /** Window during which a `[spawn] start` log line without a terminating
  * `spawn OK` / `spawn FAILED` is treated as an in-progress spawn rather than
@@ -903,6 +904,20 @@ async function claimStaleLifecycleLock(
 }
 
 /**
+ * Read-only predicate used by both the sweep and the health check. A staging
+ * name supplies only a bare PID; unavailable liveness evidence counts as alive.
+ */
+export async function isAbandonedLifecycleStaging(path: string, writerPid: number, now = Date.now()): Promise<boolean> {
+  if (!Number.isFinite(writerPid) || writerPid <= 0 || isPidAliveCtx.fn(writerPid)) return false;
+  try {
+    const info = await stat(path);
+    return now - info.mtimeMs > LIFECYCLE_LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Best-effort sweep of staging files abandoned by a process that died between
  * writing one and linking it into place. Both publishers remove their staging
  * file in a `finally`, so this only ever finds crash debris — but nothing else
@@ -933,13 +948,9 @@ async function sweepAbandonedLifecycleStaging(lockPath: string): Promise<void> {
     const prefix = prefixes.find((p) => entry.startsWith(p));
     if (!prefix) continue;
     const writerPid = Number(entry.slice(prefix.length).split(".")[0]);
-    if (!Number.isFinite(writerPid) || writerPid <= 0 || isPidAliveCtx.fn(writerPid)) {
-      continue;
-    }
     const path = join(dir, entry);
+    if (!await isAbandonedLifecycleStaging(path, writerPid, now)) continue;
     try {
-      const info = await stat(path);
-      if (now - info.mtimeMs <= LIFECYCLE_LOCK_STALE_MS) continue;
       await unlink(path);
     } catch {
       /* already gone, or swept by someone else — nothing to do */

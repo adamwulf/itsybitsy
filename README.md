@@ -336,7 +336,7 @@ Press `?` in the dashboard for this list.
 |---|---|
 | Repos | `add`, `clone <git-url> [subfolder]`, `remove`, `list`, `list-repos` (`repos`), `push`, `pull`, `notes show/set/clear` |
 | Spawning | `new-agent` (`new`), `list-types`, `show-type`, `init-types`, `list-models` |
-| Monitoring | `watch`, `agents` (`tree`), `look`, `status`, `diff`, `info`, `state`, `questions` |
+| Monitoring | `watch`, `agents` (`tree`), `look`, `status`, `diff`, `info`, `state`, `check`, `questions` |
 | Usage | `usage scan [--peers]`, `usage sync`, `usage web` |
 | Messaging | `send`, `ask`, `acknowledge`, `log` |
 | Lifecycle | `merge-check`, `merge`, `retire`, `rehire`, `resume`, `respawn` (`restart`), `nuke`, `nickname` |
@@ -347,6 +347,8 @@ Press `?` in the dashboard for this list.
 `ib nickname <id> <name>` sets the nickname of an agent on this machine, with the same checks `N` runs in `ib watch`; `--clear` or `""` removes it, as an empty `N` entry does, and with no name it prints the current one.
 
 `ib state --cleanup` finds and kills orphaned tmux sessions and processes; add `--dry-run` to preview.
+
+`ib check [--repo <name|path>] [--json]` reports local install health without making changes.
 
 `ib usage scan` imports local agent metadata and Claude Code, Codex, and Antigravity CLI sessions into the private SQLite index at `~/.itsybitsy/usage/index.sqlite`. It reads native logs and retained agent transcripts, and reconciles copies of the same session. For conflicting copies it uses recorded source corrections and favors complete local native observations when precedence is uncertain. Imported history remains available after source logs expire. Run it independently of `ib watch`.
 

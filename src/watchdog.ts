@@ -436,10 +436,24 @@ export function clearTrackers(): void {
  * Used to look up a manager agent for sending notifications.
  */
 function spawnerChildAddress(agent: Agent, allAgents: Agent[]): string {
+  return spawnerChildTarget(agent, allAgents) ?? `${agent.id} (repo ${agent.repoPath})`;
+}
+
+/** The address a spawner passes to `ib`, or null when the child's repo is not registered. */
+function spawnerChildTarget(agent: Agent, allAgents: Agent[]): string | null {
   if (sameRepoPath(agent.repoPath, agent.meta.spawned_by?.repo_path)) return agent.id;
   // The per-agent watchdog constructs its own Agent without registry metadata.
   const repo = agent.repoRegistryName || findAgent(allAgents, agent.id, agent.repoPath)?.repoRegistryName;
-  return repo ? `@${repo}/${agent.id}` : `${agent.id} (repo ${agent.repoPath})`;
+  return repo ? `@${repo}/${agent.id}` : null;
+}
+
+/**
+ * End a waiting or complete notice with the `ib ack` that silences it (SPEC
+ * §8.5.2). Agent IDs and registry names need no shell quoting. With no
+ * resolvable target the notice is left as it is.
+ */
+function withAckHint(notice: string, target: string | null): string {
+  return target ? `${notice}. \`ib ack ${target}\` to silence this reminder.` : notice;
 }
 
 function findAgent(agents: Agent[], id: string, repoPath: string | null): Agent | undefined {
@@ -781,13 +795,13 @@ async function handleWaiting(
       notified = true;
     } else {
       const queueGuard = notificationAckGuard(() => ackSuppresses(agent, tracker, "waiting"));
-      const managerNotified = await notifyManager(agent, `Your subtask ${agent.id} ${reminder}`, allAgents, queueGuard);
+      const managerNotified = await notifyManager(agent, withAckHint(`Your subtask ${agent.id} ${reminder}`, agent.id), allAgents, queueGuard);
       // Pause the shared budget while the manager is blocked. A distinct
       // spawner cannot use up all five reminders on the manager's behalf.
       if (tracker.acked || managerNotified === "rate_limited") return;
       const spawnerNotified = !!agent.meta.spawned_by && await notifySpawner(
         agent,
-        `Agent ${spawnerChildAddress(agent, allAgents)} you spawned ${reminder}`,
+        withAckHint(`Agent ${spawnerChildAddress(agent, allAgents)} you spawned ${reminder}`, spawnerChildTarget(agent, allAgents)),
         allAgents,
         queueGuard,
       );
@@ -1102,14 +1116,14 @@ async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents:
     if (agent.meta.manager) {
       notified = (await notifyManager(
         agent,
-        `Your subtask ${agent.id} recently completed`,
+        withAckHint(`Your subtask ${agent.id} recently completed`, agent.id),
         allAgents,
         queueGuard,
       )) === true;
     } else if (agent.meta.spawned_by) {
       notified = await notifySpawner(
         agent,
-        `Agent ${spawnerChildAddress(agent, allAgents)} you spawned recently completed`,
+        withAckHint(`Agent ${spawnerChildAddress(agent, allAgents)} you spawned recently completed`, spawnerChildTarget(agent, allAgents)),
         allAgents,
         queueGuard,
       );

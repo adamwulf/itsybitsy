@@ -49,6 +49,7 @@ export const ALL_CAPABILITIES = [
   "merge",            // m
   "retire",           // x
   "pause",            // P
+  "move",             // M
   "resume",           // R
   "permissions",      // b
   "diff",             // o

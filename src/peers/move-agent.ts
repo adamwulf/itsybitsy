@@ -1,11 +1,12 @@
 import { randomUUID } from "crypto";
 import { constants } from "fs";
-import { copyFile, lstat, mkdir, open, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile, type FileHandle } from "fs/promises";
+import { copyFile, cp, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile, type FileHandle } from "fs/promises";
 import { dirname, join, resolve } from "path";
 import { metadataCli } from "../agent-cli";
 import { isSafeRetirementRelativePath, newArchiveKey, parseRetirementManifest, type AgentArchiveSnapshot, type RetiredAgentArchive,
   type RetirementManifestV1 } from "../agent-lifecycle";
 import { readAgentMeta, type Agent, type AgentMeta } from "../agents";
+import type { OutboxMessage } from "../outbox";
 import { encodeClaudeProjectPath } from "../claude-project-name";
 import type { IbCommandResult } from "../ib-commands";
 import * as runtimeNames from "../runtime-names";
@@ -96,6 +97,146 @@ export interface MoveAgentDeps extends MoveBundleDeps {
   claudeHome(): string;
   /** Queue a note to agent `id` of `repoPath`. Best effort. */
   notify(id: string, repoPath: string, text: string): Promise<void>;
+  /** The agent's queued messages, scheduled ones included (`readOutbox` of its queue). */
+  readQueue(agent: Agent): Promise<OutboxMessage[]>;
+  /** Queue a message a move carried to the agent here (`enqueueOutbox`, into its reserved queue). */
+  enqueueMoved(agent: Agent, message: CarriedMessage): Promise<void>;
+  /** Where a send stages attachments (`/tmp`, the default): a test's own folder. */
+  attachmentRoot?: string;
+}
+
+/**
+ * A queued message a move carries to the agent's queue on the other machine
+ * (SPEC §20.4 "Moving an agent"): a scheduled one, or one not delivered yet.
+ */
+export interface CarriedMessage {
+  message: string;
+  /** As a paired machine's sender is named: `<machine>/<agent>` or `<machine>/@<sentinel>`, or "" for the user. */
+  fromAgent: string;
+  peerSender?: "agent" | "system";
+  raw: boolean;
+  enqueuedAtMs: number;
+  deliverAtMs?: number;
+  team?: string;
+  noPassthrough?: true;
+}
+
+/** The carried queue in a pack, and the attachment folders its messages name. */
+const QUEUE_RECORD = "queue.json";
+const QUEUE_ATTACHMENTS = "queue-attachments";
+const MAX_CARRIED_MESSAGES = 1000;
+const STAGED_NAME = /^itsybitsy-attachments-[A-Za-z0-9_-]+$/;
+
+/** A folder a send staged its attachments in under `root` (`/tmp`), as a message's text names it. */
+function stagedAttachments(root: string): RegExp {
+  return new RegExp(`(?:/private)?${escapeRegExp(root)}/(itsybitsy-attachments-[A-Za-z0-9_-]+)`, "g");
+}
+
+/**
+ * The messages of the agent's queue a move carries: every one but those bound
+ * to this machine's session and pane (a watchdog notice, an autoprompt, a
+ * shell wakeup, a slash command's target, the watchdog's own), which the
+ * retirement drops as it always did. A sender of this machine is named as a
+ * paired machine's is (`<machine>/<agent>`, `<machine>/@system`).
+ */
+export function carriedMessages(queue: OutboxMessage[], machine: string): CarriedMessage[] {
+  const carried: CarriedMessage[] = [];
+  for (const queued of queue) {
+    if (queued.watchdogNotice || queued.autoprompt || queued.codexShellWakeup || queued.systemCommandTarget !== undefined ||
+        (!queued.peerSender && queued.fromAgent === "@watchdog")) continue;
+    let { fromAgent, peerSender } = queued;
+    if (!peerSender && fromAgent) {
+      peerSender = fromAgent.startsWith("@") ? "system" : "agent";
+      fromAgent = `${machine}/${fromAgent}`;
+    }
+    carried.push({
+      message: queued.message, fromAgent, ...peerSender && { peerSender }, raw: queued.raw, enqueuedAtMs: queued.enqueuedAtMs,
+      ...queued.deliverAtMs !== undefined && { deliverAtMs: queued.deliverAtMs }, ...queued.team !== undefined && { team: queued.team },
+      ...queued.noPassthrough && { noPassthrough: true as const },
+    });
+  }
+  return carried;
+}
+
+/**
+ * Write the agent's carried queue into the pack's `folder`: `queue.json`, and
+ * each staged attachment folder its messages name, its regular files only. A
+ * queue that cannot be read stops the move: its messages would be lost.
+ */
+async function packQueue(deps: MoveAgentDeps, agent: Agent, folder: string, machine: string): Promise<void> {
+  let queue: OutboxMessage[];
+  try { queue = await deps.readQueue(agent); } catch (err) {
+    throw new Error(`Could not read the message queue of ${agent.id}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+  }
+  const carried = carriedMessages(queue, machine);
+  if (!carried.length) return;
+  if (carried.length > MAX_CARRIED_MESSAGES) throw new Error(`${agent.id} has ${carried.length} queued messages; a move carries at most ${MAX_CARRIED_MESSAGES}`);
+  const root = deps.attachmentRoot ?? "/tmp";
+  const staged = new Set<string>();
+  for (const { message } of carried) for (const match of message.matchAll(stagedAttachments(root))) staged.add(match[1]!);
+  for (const name of staged) {
+    const source = join(root, name);
+    // Gone already: its message names it as it is.
+    if (!(await lstat(source).catch(() => null))?.isDirectory()) continue;
+    await cp(source, join(folder, QUEUE_ATTACHMENTS, name), { recursive: true, filter: async path => !(await lstat(path)).isSymbolicLink() });
+  }
+  await writeFile(join(folder, QUEUE_RECORD), JSON.stringify({ version: 1, messages: carried }));
+}
+
+/** The carried queue of an unpacked pack, checked field by field; [] when it carried none. */
+async function readCarriedQueue(unpacked: string, id: string): Promise<CarriedMessage[]> {
+  const text = await readRecord(unpacked, QUEUE_RECORD);
+  if (text === null) return [];
+  const bad = () => new Error(`Malformed move pack: the message queue of ${id}`);
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { throw bad(); }
+  const record = raw as { version?: unknown; messages?: unknown };
+  if (record?.version !== 1 || !Array.isArray(record.messages) || record.messages.length > MAX_CARRIED_MESSAGES) throw bad();
+  return record.messages.map((entry: unknown) => {
+    const m = entry as Record<string, unknown>;
+    if (typeof m !== "object" || m === null || typeof m.message !== "string" || typeof m.fromAgent !== "string" || typeof m.raw !== "boolean" ||
+        !Number.isSafeInteger(m.enqueuedAtMs) || (m.deliverAtMs !== undefined && (!Number.isSafeInteger(m.deliverAtMs) || (m.deliverAtMs as number) <= 0)) ||
+        (m.peerSender !== undefined && m.peerSender !== "agent" && m.peerSender !== "system") ||
+        (m.team !== undefined && typeof m.team !== "string") || (m.noPassthrough !== undefined && m.noPassthrough !== true)) throw bad();
+    return {
+      message: m.message, fromAgent: m.fromAgent, ...m.peerSender !== undefined && { peerSender: m.peerSender as "agent" | "system" },
+      raw: m.raw, enqueuedAtMs: m.enqueuedAtMs as number, ...m.deliverAtMs !== undefined && { deliverAtMs: m.deliverAtMs as number },
+      ...m.team !== undefined && { team: m.team as string }, ...m.noPassthrough === true && { noPassthrough: true as const },
+    };
+  });
+}
+
+/**
+ * Put the carried attachment folders of `dir` in /tmp, where an attachment
+ * is read from: each at its own name, or at a fresh one when that is taken.
+ * Says where each old name went.
+ */
+async function placeQueueAttachments(dir: string, placedDirs: string[], root: string): Promise<Map<string, string>> {
+  const moved = new Map<string, string>();
+  const names = await readdir(dir).catch(() => [] as string[]);
+  for (const name of names) {
+    if (!STAGED_NAME.test(name)) throw new Error(`Malformed move pack: ${QUEUE_ATTACHMENTS}/${name}`);
+    let target = join(root, name);
+    try { await mkdir(target); } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      target = await mkdtemp(join(root, "itsybitsy-attachments-"));
+    }
+    placedDirs.push(target);
+    await cp(join(dir, name), target, { recursive: true });
+    moved.set(name, target);
+  }
+  return moved;
+}
+
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** A carried message's text with its attachment folders and the old worktree named as they are here. */
+function relocated(text: string, attachments: Map<string, string>, fromWorktree: string, worktree: string, root: string): string {
+  let out = text.replace(stagedAttachments(root), (whole, name: string) => attachments.get(name) ?? whole);
+  if (fromWorktree && fromWorktree !== worktree) {
+    out = out.replace(new RegExp(`${escapeRegExp(fromWorktree)}(?=$|[/\\s'"\`)\\],.;:])`, "g"), worktree);
+  }
+  return out;
 }
 
 /** How often a move says it is still at work while a phase runs: each beat renews the other side's wait. */
@@ -430,6 +571,8 @@ async function exportAgent(request: MoveExportRequest, deps: MoveAgentDeps, { si
     dir = await bundleScratch(repo.path);
     const folder = join(dir, "archive");
     snapshot = await deps.snapshot(stopped, folder);
+    // Its queued messages, scheduled ones included: retiring it here would drop them.
+    await packQueue(deps, stopped, folder, await deps.machineName());
     const bundleFile = join(dir, "bundle");
     let bundled = false;
     if (snapshot.manifest.worktree && snapshot.manifest.headRef) {
@@ -597,9 +740,12 @@ async function importAgent(packFile: string, request: MoveImportRequest, deps: M
   if (await lstat(dest).then(() => true, () => false)) throw new Error(`An archive ${archiveKey} is already here; try again`);
   const ownScratch = options.scratchDir === undefined;
   const scratch = options.scratchDir ?? await bundleScratch(repo.path);
-  const placed: { transcript?: PlacedTranscript; ref?: string; archive?: string } = {};
+  const placed: { transcript?: PlacedTranscript; ref?: string; archive?: string; attachments: string[] } = { attachments: [] };
+  let carried: CarriedMessage[] = [];
+  let attachments = new Map<string, string>();
   const undo = async () => {
     if (placed.archive) await rm(placed.archive, { recursive: true, force: true }).catch(() => {});
+    for (const dir of placed.attachments) await rm(dir, { recursive: true, force: true }).catch(() => {});
     if (placed.ref) await deps.run(["git", "-c", "core.hooksPath=/dev/null", "-C", repo.path, "update-ref", "-d", placed.ref]).catch(() => {});
     await placed.transcript?.undo().catch(() => {});
   };
@@ -640,6 +786,7 @@ async function importAgent(packFile: string, request: MoveImportRequest, deps: M
       throw new Error(`${request.id} has no Claude session to resume`);
     }
     if (!packed.has("transcript.jsonl")) throw new Error(`The pack of ${request.id} has no Claude session`);
+    carried = await readCarriedQueue(unpacked, request.id);
 
     // Its commits: the retained HEAD must be here, from the bundle or already.
     const headRef = runtimeNames.retiredHeadRef(archiveKey);
@@ -686,6 +833,11 @@ async function importAgent(packFile: string, request: MoveImportRequest, deps: M
     signal?.throwIfAborted();
     // The Claude session, where Claude looks for it from the new worktree.
     placed.transcript = await placeTranscript(join(unpacked, "transcript.jsonl"), transcript, sessionId);
+    // Its queued messages' attachments, where attachments are read from; the
+    // messages are queued once it is rehired. Neither stays in the archive.
+    attachments = await placeQueueAttachments(join(unpacked, QUEUE_ATTACHMENTS), placed.attachments, deps.attachmentRoot ?? "/tmp");
+    await rm(join(unpacked, QUEUE_ATTACHMENTS), { recursive: true, force: true });
+    await rm(join(unpacked, QUEUE_RECORD), { force: true });
     await keepIncomingRef(deps.run, repo.path, request.id, gitHead, headRef);
     placed.ref = headRef;
     await mkdir(archiveRoot, { recursive: true });
@@ -720,6 +872,20 @@ async function importAgent(packFile: string, request: MoveImportRequest, deps: M
     `You were moved from ${header.from.machine} to ${machine}. Your worktree is now ${worktree} (it was ${header.from.worktree}): ` +
     "paths under the old worktree in earlier messages are under the new one now.").catch(() => {});
   const warnings = [...policy.warnings, ...(rehired.stderr ? rehired.stderr.split("\n").filter(Boolean) : [])];
+  // Its queued messages, scheduled ones included, into its queue here.
+  if (carried.length) {
+    const { agent } = await deps.resolveAgent(request.id, repo).catch(() => ({ agent: null }));
+    let failedCount = 0;
+    let why = agent ? "" : "the agent was not found here";
+    for (const message of carried) {
+      if (!agent) { failedCount++; continue; }
+      try {
+        await deps.enqueueMoved(agent, { ...message, message: relocated(message.message, attachments, header.from.worktree, worktree,
+          deps.attachmentRoot ?? "/tmp") });
+      } catch (err) { failedCount++; why = err instanceof Error ? err.message : String(err); }
+    }
+    if (failedCount) warnings.push(`${failedCount} of the ${carried.length} queued messages of ${request.id} could not be queued here: ${why}`);
+  }
   const paused = isPausedRehire(rehired, request.id);
   return {
     message: rehired.stdout || `Rehired agent: ${request.id}`, resumed: rehired.ok && !paused,
@@ -952,9 +1118,9 @@ async function dropIncomingRef(deps: Pick<MoveAgentDeps, "run">, repoPath: strin
 
 /** This machine's dependencies for a move, loaded on use: retiring and rehiring pull in most of ib. */
 export async function localMoveAgentDeps(): Promise<MoveAgentDeps> {
-  const [{ localMoveCheckDeps, checkMoveSource }, ib, lifecycle, { readMachineName }, { getRepoId }, { userHome }, { sameRepoPath }] = await Promise.all([
+  const [{ localMoveCheckDeps, checkMoveSource }, ib, lifecycle, { readMachineName }, { getRepoId }, { userHome }, { sameRepoPath }, outbox] = await Promise.all([
     import("./move-check"), import("../ib-commands"), import("../agent-lifecycle"), import("../machine-name"), import("../repo-id"),
-    import("../home"), import("../repo-identity"),
+    import("../home"), import("../repo-identity"), import("../outbox"),
   ]);
   const check = await localMoveCheckDeps();
   return {
@@ -969,6 +1135,8 @@ export async function localMoveAgentDeps(): Promise<MoveAgentDeps> {
     pause: agent => ib.pauseAgent(agent),
     resume: agent => ib.resumeAgent(agent),
     findTranscript: check.findTranscript,
+    readQueue: async agent => outbox.readOutbox(outbox.agentOutboxDir(agent)),
+    enqueueMoved: async (agent, message) => { await outbox.enqueueOutbox(outbox.agentOutboxDir(agent), message, agent.meta.queue_key); },
     worktreeProblems: (worktree, id) => readWorktreeProblems(check.run, worktree, id),
     snapshot: (agent, folder) => lifecycle.snapshotAgentArchive(agent.repoPath, agent.id,
       agent.storageDir ?? runtimeNames.agentDir(agent.repoPath, agent.id), folder),

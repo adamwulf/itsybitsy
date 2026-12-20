@@ -200,6 +200,8 @@ export const ACTIONS = [
     help: { section: "Actions", key: "R", text: "resume" } },
   { id: "pause", keys: ["P"], capability: "pause", run: d => agentActions.handlePause(d), palette: "pause agent — P",
     help: { section: "Actions", key: "P", text: "pause" } },
+  { id: "move", keys: ["M"], capability: "move", run: d => agentActions.handleMove(d), palette: "move agent to another machine — M",
+    help: { section: "Actions", key: "M", text: "move to another machine" } },
   { id: "reassign", keys: ["r"], capability: "reassign", run: d => agentActions.handleReassign(d), palette: "reassign manager — r",
     help: { section: "Actions", key: "r", text: "reassign" } },
   { id: "nickname", keys: ["N"], capability: "nickname", run: d => agentActions.handleRename(d), palette: "nickname agent — N",
@@ -308,7 +310,7 @@ export function rowAllowsKey(d: DashboardComponent, key: string, access: RowAcce
 export const PALETTE_ORDER: readonly ActionId[] = [
   "mode-agent-log", "mode-watchdog-log", "mode-proxy-log", "mode-initial-prompt", "mode-denials", "mode-tree",
   "mode-errors", "mode-diff", "mode-status", "questions",
-  "send", "merge", "retire", "nuke", "resume", "pause", "reassign", "nickname", "new-agent", "clone-here",
+  "send", "merge", "retire", "nuke", "resume", "pause", "move", "reassign", "nickname", "new-agent", "clone-here",
   "worktree", "diff", "diff-vs-manager", "ghostty", "terminal", "snapshot",
   "jump", "add-repo", "remove-repo", "help", "setup", "peers", "scroll-up", "scroll-down", "scroll-start", "scroll-end",
 ];

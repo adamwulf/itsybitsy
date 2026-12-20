@@ -3,7 +3,7 @@ import { constants } from "fs";
 import { copyFile, cp, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile, type FileHandle } from "fs/promises";
 import { dirname, join, resolve } from "path";
 import { metadataCli } from "../agent-cli";
-import { isSafeRetirementRelativePath, newArchiveKey, parseRetirementManifest, type AgentArchiveSnapshot, type RetiredAgentArchive,
+import { isSafeRetirementRelativePath, logAgent, newArchiveKey, parseRetirementManifest, type AgentArchiveSnapshot, type RetiredAgentArchive,
   type RetirementManifestV1 } from "../agent-lifecycle";
 import { readAgentMeta, type Agent, type AgentMeta } from "../agents";
 import type { OutboxMessage } from "../outbox";
@@ -871,7 +871,12 @@ async function importAgent(packFile: string, request: MoveImportRequest, deps: M
   await deps.notify(request.id, repo.path,
     `You were moved from ${header.from.machine} to ${machine}. Your worktree is now ${worktree} (it was ${header.from.worktree}): ` +
     "paths under the old worktree in earlier messages are under the new one now.").catch(() => {});
-  const warnings = [...policy.warnings, ...(rehired.stderr ? rehired.stderr.split("\n").filter(Boolean) : [])];
+  // What deriving its sandbox policy here warned of concerns its type's
+  // settings, not this move: the agent's log keeps it, the move says nothing.
+  for (const warning of policy.warnings) {
+    await logAgent(runtimeNames.agentDir(repo.path, request.id), `Warning: sandbox policy derived after a move here: ${warning}`).catch(() => {});
+  }
+  const warnings = rehired.stderr ? rehired.stderr.split("\n").filter(Boolean) : [];
   // Its queued messages, scheduled ones included, into its queue here.
   if (carried.length) {
     const { agent } = await deps.resolveAgent(request.id, repo).catch(() => ({ agent: null }));

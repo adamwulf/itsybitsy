@@ -103,6 +103,8 @@ interface FixtureOptions {
   pauseFails?: { running: boolean };
   /** Waited on by the snapshot, once it starts. */
   snapshotGate?: Promise<void>;
+  /** What deriving the agent's sandbox policy here warns of (nothing by default). */
+  policyWarnings?: string[];
   /** The agent's queued messages here (none by default); an Error: its queue cannot be read. */
   queue?: OutboxMessage[] | Error;
 }
@@ -179,7 +181,8 @@ async function depsFor(repoPath: string, machine: string, claudeHome: string, op
     findArchives: findRetiredAgentArchives,
     machineName: async () => machine,
     repoId: async () => machine === "laptop-a" ? "rid-a" : "rid-b",
-    derivePolicy: async (_type, repo) => ({ sandbox: { enabled: true, rawAllow: [`${repo}/x`], domains: [] }, paths: { allowRead: [repo], allowWrite: [], deny: [] }, warnings: [] }),
+    derivePolicy: async (_type, repo) => ({ sandbox: { enabled: true, rawAllow: [`${repo}/x`], domains: [] }, paths: { allowRead: [repo], allowWrite: [], deny: [] },
+      warnings: options.policyWarnings ?? [] }),
     claudeHome: () => claudeHome,
     notify: async (_id, _repo, text) => { calls.notes.push(text); },
     readQueue: async () => { if (options.queue instanceof Error) throw options.queue; return options.queue ?? []; },
@@ -359,6 +362,31 @@ describe("moving an agent", () => {
       await rm(staged, { recursive: true, force: true });
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("what deriving its sandbox policy warns of goes to the agent's log, not the move's warnings", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-agent-")));
+    try {
+      const { source, target, main } = await machines(dir);
+      const warning = `paths entry "${target}" resolves inside the main repo root (${target}); it is denied for worktree agents but allowed for coordinators`;
+      const a = await depsFor(source, "laptop-a", join(dir, "claude-a"));
+      // The rehire makes the agent's folder, as ib rehire does.
+      const b = await depsFor(target, "laptop-b", join(dir, "claude-b"), {
+        policyWarnings: [warning],
+        rehire: async id => {
+          await mkdir(runtimeNames.agentDir(target, id), { recursive: true });
+          return { ok: true, exitCode: 0, stdout: `Rehired agent: ${id}`, stderr: "" };
+        },
+      });
+      await rm(transcriptPath(join(dir, "claude-b"), target));
+      const exported = await exportForMove({ repo: "app", id: "worker-1", shared: main[1]! }, a.deps);
+      try {
+        const moved = await importMovedAgent(exported.file, { repo: "app", id: "worker-1", archiveKey: KEY, shared: main[1]! }, b.deps);
+        expect(moved.warnings).toEqual([]);
+        expect(await readFile(join(runtimeNames.agentDir(target, "worker-1"), "agent.log"), "utf8"))
+          .toContain(`Warning: sandbox policy derived after a move here: ${warning}`);
+      } finally { await exported.cleanup(); }
+    } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
   test("a queue that cannot be read stops the move, and the agent is resumed", async () => {

@@ -1090,6 +1090,15 @@ describe("watchdog", () => {
       );
       expect(notices.map(({ args }) => args[3])).toEqual(["=tmux-mgr:", "=tmux-spawner:"]);
       expect(countSendKeysWithText(spawnMock, "@Source/a1 you spawned recently started waiting")).toBe(1);
+      // Each notice names the `ib ack` that silences it, addressed as its recipient sees the child.
+      expect(countSendKeysWithText(
+        spawnMock,
+        "Your subtask a1 recently started waiting for input (reminder 1/5). `ib ack a1` to silence this reminder.",
+      )).toBe(1);
+      expect(countSendKeysWithText(
+        spawnMock,
+        "Agent @Source/a1 you spawned recently started waiting for input (reminder 1/5). `ib ack @Source/a1` to silence this reminder.",
+      )).toBe(1);
     });
 
     test("waiting: one reminder when the same agent is manager and spawner", async () => {
@@ -1149,6 +1158,10 @@ describe("watchdog", () => {
         "manager notified that a1 completed",
       );
       expect(countSendKeysWithText(spawnMock, "Your subtask a1 recently completed")).toBeGreaterThan(0);
+      expect(countSendKeysWithText(
+        spawnMock,
+        "Your subtask a1 recently completed. `ib ack a1` to silence this reminder.",
+      )).toBeGreaterThan(0);
       expect(countSendKeysWithText(spawnMock, "you spawned recently completed")).toBe(0);
     });
 
@@ -1165,6 +1178,27 @@ describe("watchdog", () => {
         "spawner notified that a1 completed",
       );
       expect(countSendKeysWithText(spawnMock, "@Source/a1 you spawned recently completed")).toBeGreaterThan(0);
+      expect(countSendKeysWithText(
+        spawnMock,
+        "Agent @Source/a1 you spawned recently completed. `ib ack @Source/a1` to silence this reminder.",
+      )).toBeGreaterThan(0);
+    });
+
+    test("complete: no ib ack hint when the child's repo is not registered", async () => {
+      const spawner = agent("spawner", "running");
+      const a1 = agent("a1", "complete", null);
+      spawner.repoPath += "-other";
+      // makeAgent gives every fixture a registry name; this child's repo has none.
+      a1.repoRegistryName = "";
+      a1.meta.spawned_by = { agent_id: "spawner", repo_path: spawner.repoPath };
+
+      // Without a registry name there is no address `ib ack` could resolve.
+      await tickUntil(
+        [spawner, a1],
+        () => countSendKeysWithText(spawnMock, `Agent a1 (repo ${a1.repoPath}) you spawned recently completed`) > 0,
+        "spawner notified that a1 completed",
+      );
+      expect(countSendKeysWithText(spawnMock, "ib ack")).toBe(0);
     });
 
     test("unknown: manager wins — spawner is NOT notified", async () => {

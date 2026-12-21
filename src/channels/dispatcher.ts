@@ -87,6 +87,11 @@
  *     messages flow through the normal coalesced path. Slash commands are
  *     NOT recognized while a chat is in the offline-prompt y/n flow —
  *     there they count as "anything else" and re-prompt.
+ *   - Watch commands: `/bounce` and `/clone <git-url> [subfolder]` are
+ *     handled by `ib watch` itself, never sent to the coordinator, so they
+ *     work while it is offline or in the y/n flow. `/clone` is `ib clone`
+ *     (`cloneRepoFromUrl`), run in the background; on success
+ *     `onRepoAdded` lets the dashboard re-read the registry.
  *   - `stop()` aborts the in-flight long-poll via AbortController and waits
  *     for the loop to exit (caller wraps in a 2s timeout race).
  *   - The poll loop never exits except through `stop()`. `getUpdates`
@@ -106,6 +111,7 @@ import { parseCodexContextRemaining } from "../autoprompt-pane";
 import { captureSystemCodexCoordinator, getCoordinatorHome, getSystemClaudeCommandTarget, hasSystemCodexLaunchRecord, isClearedSystemCommandTarget, isCoordinatorRestartCommand } from "../coordinator";
 import { BOUNCE_COMMAND, BOUNCE_STARTED_NOTICE, requestWatchBounceCtx } from "../coordinator";
 import { readClaudeUsage } from "../claude-rate-limits";
+import { cloneRepoFromUrl } from "../clone-repo";
 import { TelegramClient, abortableSleep, classifyError, TELEGRAM_GETFILE_LIMIT_BYTES } from "./telegram-client";
 import type { PollOutcome } from "./telegram-client";
 import { backoffDelayMs, type BackoffOptions } from "./backoff";
@@ -214,6 +220,25 @@ const defaultRestartCoordinator: RestartCoordinatorFn = async () => {
   return await restartSystemCoordinatorFresh();
 };
 export const restartCoordinatorCtx = new InjectionContext<RestartCoordinatorFn>(defaultRestartCoordinator);
+
+/** Clones and registers a repo for Telegram's `/clone`: `ib clone`'s own
+ *  `cloneRepoFromUrl`. Tests inject a stub. */
+export const cloneRepoCtx = new InjectionContext<typeof cloneRepoFromUrl>(cloneRepoFromUrl);
+
+export const CLONE_COMMAND = "/clone";
+export const CLONE_USAGE =
+  "Usage: /clone <git-url> [subfolder]. Clones the repo under repos.cloneRoot, in the optional subfolder, and adds it, like ib clone.";
+
+/** A `/clone` message's arguments, `"usage"` when it is `/clone` with the
+ *  wrong ones, or null when it is not `/clone` at all (`/clonefoo` included).
+ *  The arguments are `ib clone`'s: a URL, then an optional subfolder; an
+ *  argument that starts with `-` is refused as the CLI refuses it. */
+export function parseCloneCommand(trimmed: string): { url: string; subfolder?: string } | "usage" | null {
+  if (trimmed !== CLONE_COMMAND && !/^\/clone\s/.test(trimmed)) return null;
+  const args = trimmed.slice(CLONE_COMMAND.length).trim().split(/\s+/).filter(Boolean);
+  if (args.length === 0 || args.length > 2 || args.some((arg) => arg.startsWith("-"))) return "usage";
+  return args[1] === undefined ? { url: args[0]! } : { url: args[0]!, subfolder: args[1] };
+}
 
 /** Coordinator-offline retry delay (ms). Plan: "retry once after 2s." */
 const COORDINATOR_OFFLINE_RETRY_MS = 2_000;
@@ -327,6 +352,9 @@ export interface DispatcherOptions {
   /** Look up the current session because it can be replaced while polling. */
   getCoordinatorCli?: () => Promise<AgentCli>;
   getCoordinatorCommandContext?: () => Promise<CoordinatorCommandContext | null>;
+  /** Called after `/clone` registers a repo, so `ib watch` re-reads the
+   *  registry and shows it. */
+  onRepoAdded?: () => void | Promise<void>;
 }
 
 /** A downloadable attachment extracted from a TelegramMessage. The dispatcher
@@ -424,6 +452,9 @@ export class TelegramDispatcher {
   private readonly chatId: string;
   private readonly getCoordinatorCli: () => Promise<AgentCli | undefined>;
   private readonly getCoordinatorCommandContext: () => Promise<CoordinatorCommandContext | null>;
+  private readonly onRepoAdded: (() => void | Promise<void>) | undefined;
+  /** `/clone` runs one clone at a time, behind the poll loop: see dispatchClone. Never rejects. */
+  private cloneChain: Promise<void> = Promise.resolve();
 
   /** Per-coordinator-session mutex. Each entry is a Promise chain — to
    *  acquire, append your work to the chain; subsequent acquirers append
@@ -484,6 +515,7 @@ export class TelegramDispatcher {
     this.chatId = String(opts.chatId);
     this.getCoordinatorCommandContext = opts.getCoordinatorCommandContext ?? liveCoordinatorCommandContext;
     this.getCoordinatorCli = opts.getCoordinatorCli ?? (async () => (await this.getCoordinatorCommandContext())?.cli);
+    this.onRepoAdded = opts.onRepoAdded;
     if (opts.initialOffset !== undefined) {
       this.nextOffset = opts.initialOffset;
     }
@@ -871,11 +903,19 @@ export class TelegramDispatcher {
         continue;
       }
 
-      // Watch control is available even when the coordinator is offline or
-      // waiting for the user to confirm a launch.
-      if (typeof msg.text === "string" && msg.text.trim() === BOUNCE_COMMAND) {
-        await this.dispatchBounce(chatId);
-        continue;
+      // Watch control (/bounce, /clone) is available even when the
+      // coordinator is offline or waiting for the user to confirm a launch.
+      if (typeof msg.text === "string") {
+        const trimmed = msg.text.trim();
+        if (trimmed === BOUNCE_COMMAND) {
+          await this.dispatchBounce(chatId);
+          continue;
+        }
+        const clone = parseCloneCommand(trimmed);
+        if (clone !== null) {
+          await this.dispatchClone(chatId, clone);
+          continue;
+        }
       }
 
       const normalized = this.normalize(msg);
@@ -1273,6 +1313,45 @@ export class TelegramDispatcher {
       logCtx.fn(`Telegram dispatcher: /bounce failed: ${err instanceof Error ? err.message : String(err)}`);
       await this.replyOnTelegram("Bounce failed. See watch.log for details.", chatId);
     }
+  }
+
+  /** `/clone <git-url> [subfolder]`: `ib clone`, run by this `ib watch`
+   *  without the coordinator. The requesting chat gets "Cloning…", then
+   *  cloneRepoFromUrl's message (a URL refusal never echoes the URL, which
+   *  can hold credentials). The clone runs behind the poll loop, so a slow fetch
+   *  does not hold up other messages, and one at a time, so two clones never
+   *  race for one folder. */
+  private async dispatchClone(chatId: string, parsed: NonNullable<ReturnType<typeof parseCloneCommand>>): Promise<void> {
+    if (parsed === "usage") {
+      await this.replyOnTelegram(CLONE_USAGE, chatId);
+      return;
+    }
+    await this.replyOnTelegram("Cloning…", chatId);
+    // Nothing awaits the chain, and an unhandled rejection ends ib watch, so
+    // a throw that escapes runClone (a throwing log sink) stops here.
+    this.cloneChain = this.cloneChain
+      .then(() => this.runClone(chatId, parsed.url, parsed.subfolder))
+      .catch((err) => safeLog(`Telegram dispatcher: /clone threw: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
+  /** One `/clone`'s clone, registry reload and reply. */
+  private async runClone(chatId: string, url: string, subfolder: string | undefined): Promise<void> {
+    let reply: string;
+    try {
+      const result = await cloneRepoCtx.fn(url, subfolder);
+      reply = result.message;
+      if (result.ok) {
+        try {
+          await this.onRepoAdded?.();
+        } catch (err) {
+          safeLog(`Telegram dispatcher: /clone could not reload the repos: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    } catch (err) {
+      safeLog(`Telegram dispatcher: /clone failed: ${err instanceof Error ? err.message : String(err)}`);
+      reply = "Clone failed. See watch.log for details.";
+    }
+    await this.replyOnTelegram(reply, chatId);
   }
 
   /** Reply to the configured chat by default. Errors are logged, never thrown. The

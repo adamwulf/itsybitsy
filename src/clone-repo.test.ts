@@ -433,7 +433,7 @@ describe("with a temp home", () => {
 
   test("clone refuses unsafe destinations and registry name collisions before cloning", async () => {
     const url = "https://host/owner/App";
-    for (const parent of ["/elsewhere", "../outside", ".git/hooks", ".itsybitsy"]) {
+    for (const parent of ["/elsewhere", "../outside", ".git/hooks", ".itsybitsy", "~", "~/Developer/swift"]) {
       expect((await cloneRepoFromUrl(url, parent)).message).toContain("relative subfolder");
     }
     expect((await cloneRepoFromUrl("https://host/owner/..")).ok).toBe(false);

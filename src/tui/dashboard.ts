@@ -5451,7 +5451,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
           void restoreBotNameOnLaunch(client, telegramBootAbort.signal);
           return client;
         },
-        buildDispatcher: (opts) => new TelegramDispatcher(opts),
+        buildDispatcher: (opts) => new TelegramDispatcher({ ...opts, onRepoAdded: () => agentActions.reloadRepos(dashboard) }),
         buildOutbox: (opts) => new TelegramOutbox({ ...opts, log: logToWatchLog }),
         log: logToWatchLog,
         signal: telegramBootAbort.signal,

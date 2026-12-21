@@ -279,8 +279,10 @@ export async function cloneRepoFromUrl(url: string, subfolder?: string): Promise
   const name = basename(checked.parts.path).replace(/\.git$/, "");
   if (!isSafeCloneRelPath(name)) return { ok: false, message: "The URL must end in a repo folder name" };
   const parent = subfolder?.replace(/\/+$/, "");
-  if (parent !== undefined && !isSafeCloneRelPath(parent)) {
-    return { ok: false, message: `Use a relative subfolder inside repos.cloneRoot without empty, ., .., .git or ${RUNTIME_DIR_NAME} segments` };
+  // A leading "~" is refused too: Telegram's /clone has no shell to expand it,
+  // and taken literally it would make a "~" folder under the root.
+  if (parent !== undefined && (parent.startsWith("~") || !isSafeCloneRelPath(parent))) {
+    return { ok: false, message: `Use a relative subfolder inside repos.cloneRoot without a leading ~ or empty, ., .., .git or ${RUNTIME_DIR_NAME} segments` };
   }
   const root = await resolveCloneRoot();
   return cloneInto(url, join(root, parent ?? "", name), name, root, "refuse");

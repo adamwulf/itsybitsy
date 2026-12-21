@@ -3346,8 +3346,8 @@ export async function handleCloneHere(ctx: ActionCtx): Promise<void> {
   });
 }
 
-/** Reload the registry into ctx.repos and point the host and the watcher at the new list. */
-async function reloadRepos(ctx: ActionCtx) {
+/** Reload the registry into ctx.repos and point the host and the watcher at the new list. Also run after Telegram's /clone. */
+export async function reloadRepos(ctx: ActionCtx) {
   const freshRepos = await listRepos();
   ctx.repos.length = 0;
   ctx.repos.push(...freshRepos);

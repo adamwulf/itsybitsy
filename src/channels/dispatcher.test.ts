@@ -21,6 +21,9 @@ import {
   ensureCoordinatorCtx,
   restartCoordinatorCtx,
   claudeUsageCtx,
+  cloneRepoCtx,
+  parseCloneCommand,
+  CLONE_USAGE,
 } from "./dispatcher";
 import {
   setStateDir as setAccessStateDir,
@@ -239,6 +242,18 @@ describe("stripChannelClose", () => {
 
   test("no-op when no closing tag present", () => {
     expect(stripChannelClose("hello world")).toBe("hello world");
+  });
+});
+
+describe("parseCloneCommand", () => {
+  test("takes ib clone's arguments: a URL, then an optional subfolder", () => {
+    expect(parseCloneCommand("/clone https://host/owner/App")).toEqual({ url: "https://host/owner/App" });
+    expect(parseCloneCommand("/clone\tgit@host:owner/App.git\n swift/pkgs")).toEqual({ url: "git@host:owner/App.git", subfolder: "swift/pkgs" });
+  });
+
+  test("is \"usage\" for /clone with no, too many or flag arguments, and null for anything else", () => {
+    for (const text of ["/clone", "/clone a b c", "/clone -h", "/clone url --force"]) expect(parseCloneCommand(text)).toBe("usage");
+    for (const text of ["/clonefoo", "/Clone url", "clone url", "/bounce", ""]) expect(parseCloneCommand(text)).toBeNull();
   });
 });
 
@@ -1119,6 +1134,7 @@ describe("TelegramDispatcher", () => {
     ensureCoordinatorCtx.reset();
     restartCoordinatorCtx.reset();
     requestWatchBounceCtx.reset();
+    cloneRepoCtx.reset();
     claudeUsageCtx.reset();
     resetAccessStateDir();
     resetLastMsgStateDir();
@@ -2341,6 +2357,123 @@ describe("TelegramDispatcher", () => {
       chat_id: "100", text: "Bounce failed: ib watch was not started by bounce.sh.",
     });
     expect(send.calls).toHaveLength(0);
+  });
+
+  /** A /clone stub that waits for `release()`, then returns `result`, or
+   *  throws for a URL that contains "throw". Records each call as it starts. */
+  function gatedClone(result: { ok: boolean; message: string }) {
+    const calls: Array<[string, string | undefined]> = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    cloneRepoCtx.set(async (url, subfolder) => {
+      calls.push([url, subfolder]);
+      await gate;
+      if (url.includes("throw")) throw new Error("boom");
+      return result;
+    });
+    return { calls, release };
+  }
+  const getUpdatesCount = () => mock.allUrls().filter((u) => u.includes("/getUpdates")).length;
+  /** The bodies of every sendMessage call so far, in order. */
+  const sentBodies = (): Array<{ chat_id: string; text: string }> => mock.allUrls().flatMap((u, i) =>
+    u.includes("/sendMessage") ? [JSON.parse(mock.allInits()[i]?.body as string)] : []);
+
+  test("Telegram /clone clones without the coordinator, reloads the repos and replies to the requesting chat", async () => {
+    mock.enqueueResponse({ ok: true, result: [] });
+    mock.enqueueResponse({
+      ok: true,
+      result: [update(1, { chat: { id: 200 }, from: { id: 7 }, text: " /clone git@github.com:owner/Foo.git  swift " })],
+    });
+    mock.enqueueResponse({ ok: true, result: { message_id: 98, chat: { id: 200 } } });
+    const clone = gatedClone({ ok: true, message: "Cloned and added: Foo (/dev/swift/Foo)" });
+    let reloads = 0;
+    const d = makeDispatcher({
+      allowedUserIds: ["7"],
+      getCoordinatorCommandContext: async () => null,
+      onRepoAdded: () => { reloads++; },
+    });
+    await d.start();
+    try {
+      // The clone runs behind the poll loop: the next poll starts while it is held.
+      await waitFor(() => getUpdatesCount() === 3, 1_000);
+      expect(sentBodies()).toEqual([{ chat_id: "200", text: "Cloning…" }]);
+      expect(reloads).toBe(0);
+      mock.enqueueResponse({ ok: true, result: { message_id: 99, chat: { id: 200 } } });
+      clone.release();
+      await waitFor(() => sentBodies().length === 2, 1_000);
+    } finally {
+      await d.stop();
+    }
+
+    expect(clone.calls).toEqual([["git@github.com:owner/Foo.git", "swift"]]);
+    expect(sentBodies()[1]).toEqual({ chat_id: "200", text: "Cloned and added: Foo (/dev/swift/Foo)" });
+    expect(reloads).toBe(1);
+    expect(send.calls).toHaveLength(0);
+  });
+
+  test("Telegram /clone runs one clone at a time and reports refusals and throws without reloading", async () => {
+    mock.enqueueResponse({ ok: true, result: [] });
+    mock.enqueueResponse({
+      ok: true,
+      result: [
+        update(1, { chat: { id: 100 }, from: { id: 7 }, text: "/clone https://host/owner/App" }),
+        update(2, { chat: { id: 100 }, from: { id: 7 }, text: "/clone https://host/owner/throw" }),
+      ],
+    });
+    mock.enqueueResponse({ ok: true, result: { message_id: 97, chat: { id: 100 } } });
+    mock.enqueueResponse({ ok: true, result: { message_id: 98, chat: { id: 100 } } });
+    const clone = gatedClone({ ok: false, message: "Will not clone: it has no path" });
+    let reloads = 0;
+    const d = makeDispatcher({ onRepoAdded: () => { reloads++; } });
+    await d.start();
+    try {
+      await waitFor(() => getUpdatesCount() === 3, 1_000);
+      // Both acknowledged; the second waits for the first.
+      expect(sentBodies().map((b) => b.text)).toEqual(["Cloning…", "Cloning…"]);
+      expect(clone.calls).toEqual([["https://host/owner/App", undefined]]);
+      mock.enqueueResponse({ ok: true, result: { message_id: 99, chat: { id: 100 } } });
+      mock.enqueueResponse({ ok: true, result: { message_id: 100, chat: { id: 100 } } });
+      clone.release();
+      await waitFor(() => sentBodies().length === 4, 1_000);
+    } finally {
+      await d.stop();
+    }
+
+    expect(clone.calls).toHaveLength(2);
+    expect(sentBodies().slice(2).map((b) => b.text)).toEqual([
+      "Will not clone: it has no path",
+      "Clone failed. See watch.log for details.",
+    ]);
+    expect(logs).toContain("Telegram dispatcher: /clone failed: boom");
+    expect(reloads).toBe(0);
+    expect(send.calls).toHaveLength(0);
+  });
+
+  test("Telegram /clone with the wrong arguments replies with its usage; others' and /clonefoo are not the command", async () => {
+    mock.enqueueResponse({ ok: true, result: [] });
+    mock.enqueueResponse({
+      ok: true,
+      result: [
+        update(1, { chat: { id: 300 }, from: { id: 8 }, text: "/clone https://host/owner/App" }),
+        update(2, { chat: { id: 100 }, from: { id: 7 }, text: "/clone" }),
+        update(3, { chat: { id: 100 }, from: { id: 7 }, text: "/clone https://host/owner/App swift extra" }),
+        update(4, { chat: { id: 100 }, from: { id: 7 }, text: "/clone --help" }),
+        update(5, { chat: { id: 100 }, from: { id: 7 }, text: "/clonefoo" }),
+      ],
+    });
+    for (let i = 0; i < 3; i++) mock.enqueueResponse({ ok: true, result: { message_id: 90 + i, chat: { id: 100 } } });
+    const clone = gatedClone({ ok: true, message: "unused" });
+    const d = makeDispatcher();
+    await d.start();
+    try {
+      await waitFor(() => send.calls.length === 1, 1_000);
+    } finally {
+      await d.stop();
+    }
+
+    expect(sentBodies()).toEqual([1, 2, 3].map(() => ({ chat_id: "100", text: CLONE_USAGE })));
+    expect(clone.calls).toHaveLength(0);
+    expect(send.calls[0]!.message).toContain("/clonefoo");
   });
 
   test("inbound '/restart' → triggers restartCoordinatorCtx and acks on Telegram, no coordinator send", async () => {

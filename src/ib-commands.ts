@@ -178,7 +178,7 @@ import {
 } from "./team-channel";
 import { timed } from "./perf";
 import { WATCHDOG_SENTINEL } from "./watchdog";
-import { childNoticeOf, mergeChildNotices, reviewChildNotices } from "./child-notices";
+import { childNoticeOf, mergeChildNotices, recordDelivered, reviewChildNotices, type ReadyChildNotice } from "./child-notices";
 import { getIbBuildIdentity } from "./ib-version";
 import { readLiveWatchdogOwner, readWatchdogRuntime, setWatchdogLaunch } from "./watchdog-ownership";
 import { resolveAgentCodexPathGrants } from "./codex-paths";
@@ -5133,12 +5133,12 @@ async function sendCodexShellWakeup(
 
 /**
  * Drop the queued child notices that no longer apply and merge the ones that
- * are ready into one message. `ids` are the queue records it stands for. With
- * no `merged`, every remaining notice stays queued.
+ * are ready into one message, which stands for the queue records of `notices`.
+ * Undefined when nothing is to be sent yet: the remaining notices stay queued.
  */
 async function takeChildNotices(
   agent: Agent, dir: string, notices: OutboxMessage[], now: number,
-): Promise<{ merged?: OutboxMessage; ids: string[] }> {
+): Promise<{ message: OutboxMessage; notices: ReadyChildNotice[] } | undefined> {
   const { stale, ready } = await reviewChildNotices(notices, now);
   if (stale.length) {
     await rewriteOutboxRemoving(dir, new Set(stale.map(({ message }) => message.id)));
@@ -5148,16 +5148,15 @@ async function takeChildNotices(
       await logAgent(agentDir, `[watchdog] Dropped the ${state} notice about ${address}: ${reason}`);
     }
   }
-  // A notice stopped by a Gemini quota screen must not hold back the others.
-  const deliverable: OutboxMessage[] = [];
-  for (const message of ready) {
-    if (!await noticeHasQuota(agent, message.watchdogNotice!)) deliverable.push(message);
+  // A notice stopped by a Gemini quota screen must not hold back the others,
+  // nor release the ones that are not due yet.
+  const deliverable: ReadyChildNotice[] = [];
+  for (const notice of ready) {
+    if (!await noticeHasQuota(agent, notice.message.watchdogNotice!)) deliverable.push(notice);
   }
-  const last = deliverable.at(-1);
-  return {
-    merged: last && { ...last, message: mergeChildNotices(deliverable) },
-    ids: deliverable.map(message => message.id),
-  };
+  if (!deliverable.some(notice => notice.due)) return undefined;
+  const messages = deliverable.map(notice => notice.message);
+  return { message: { ...messages.at(-1)!, message: mergeChildNotices(messages) }, notices: deliverable };
 }
 
 /**
@@ -5200,8 +5199,6 @@ export async function drainOutbox(
   let firstResult: IbCommandResult | null = null;
   let inlineResult: IbCommandResult | null = null;
   const deferred = new Set<string>();
-  // The queue records a merged child notice stands for, keyed by its own id.
-  const mergedIds = new Map<string, string[]>();
   const isSystemCoordinator = agent.id === IB_COORDINATOR_SESSION && agent.meta.tmux_session === IB_COORDINATOR_SESSION;
   try {
     do {
@@ -5210,13 +5207,13 @@ export async function drainOutbox(
       const now = Date.now();
       let batch = (await readOutbox(dir)).filter(message =>
         !deferred.has(message.id) && (message.deliverAtMs === undefined || message.deliverAtMs <= now));
+      let merged: Awaited<ReturnType<typeof takeChildNotices>>;
       if (opts?.holdChildNotices && batch.some(childNoticeOf)) {
-        const { merged, ids } = await takeChildNotices(agent, dir, batch.filter(childNoticeOf), now);
+        merged = await takeChildNotices(agent, dir, batch.filter(childNoticeOf), now);
         batch = batch.filter(message => !childNoticeOf(message));
-        if (merged) {
-          mergedIds.set(merged.id, ids);
-          batch.push(merged);
-        }
+        // First in the batch: typing long messages before it takes seconds, in
+        // which a child can resume and make the notice wrong.
+        if (merged) batch.unshift(merged.message);
       }
       if (!batch.length) break;
       // A message's submit key would answer this startup menu and the message
@@ -5303,7 +5300,12 @@ export async function drainOutbox(
         if (queued.systemCommandTarget !== undefined && queued.raw && queued.message === "/clear") {
           recordClearedSystemCommandTarget(queued.systemCommandTarget);
         }
-        await rewriteOutboxRemoving(dir, new Set(mergedIds.get(queued.id) ?? [queued.id]));
+        if (queued === merged?.message) {
+          recordDelivered(merged.notices);
+          await rewriteOutboxRemoving(dir, new Set(merged.notices.map(({ message }) => message.id)));
+        } else {
+          await rewriteOutboxRemoving(dir, new Set([queued.id]));
+        }
       }
       // An inline contender may already have timed out waiting for us.
       // Watchdogs have a next tick; inline-only queues need us to recheck.

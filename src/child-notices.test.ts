@@ -150,6 +150,20 @@ describe("child notices in a manager's queue", () => {
     expect(await queued()).toEqual([waitingText("a")]);
   });
 
+  test("a due notice goes first, and only messages scheduled for later stay queued", async () => {
+    await addChild("a");
+    await stop("a");
+    at(CHILD_NOTICE_HOLD_MS);
+    await heartbeat("mgr");
+    await sendMessage(manager, "hello", { fromAgent: "", cwd: "/" });
+    await sendMessage(manager, "on time", { fromAgent: "", cwd: "/", deliverAtMs: START + CHILD_NOTICE_HOLD_MS + 1_000 });
+    await sendMessage(manager, "later", { fromAgent: "", cwd: "/", deliverAtMs: START + 10 * CHILD_NOTICE_HOLD_MS });
+    at(CHILD_NOTICE_HOLD_MS + 1_000);
+    await watchdogDrain();
+    expect(typed).toEqual([`[sent by watchdog]: ${waitingText("a")}`, "[sent by user]: hello", "[sent by user]: on time"]);
+    expect(await queued()).toEqual(["later"]);
+  });
+
   test("queueing leaves the manager's state alone, and delivery sets it to running", async () => {
     await addChild("a");
     await stop("a");
@@ -219,6 +233,24 @@ describe("child notices in a manager's queue", () => {
       expect(await managerLog()).toContain("notice about builder: it has work in flight");
     });
 
+    test("a notice that is not due stays queued while the child has a background shell", async () => {
+      for (const id of ["a", "builder"]) await addChild(id);
+      await stop("a");
+      at(20_000);
+      await stop("builder");
+      at(CHILD_NOTICE_HOLD_MS);
+      await heartbeat("a");
+      await heartbeat("builder", true);
+      await watchdogDrain();
+      expect(typed).toEqual([`[sent by watchdog]: ${waitingText("a")}`]);
+      expect(await queued()).toEqual([waitingText("builder")]);
+
+      at(20_000 + CHILD_NOTICE_HOLD_MS);
+      await heartbeat("builder");
+      await watchdogDrain();
+      expect(typed.at(-1)).toBe(`[sent by watchdog]: ${waitingText("builder")}`);
+    });
+
     test("a waiting child with a running child of its own is dropped", async () => {
       await addChild("lead");
       await stop("lead");
@@ -276,6 +308,42 @@ describe("child notices in a manager's queue", () => {
     expect(await queued()).toEqual([]);
   });
 
+  test("the fallback does not repeat a completion that went out early with another notice", async () => {
+    for (const id of ["a", "c"]) await addChild(id);
+    await stop("a");
+    at(CHILD_NOTICE_HOLD_MS - 5_000);
+    await stop("c", "complete");
+    at(CHILD_NOTICE_HOLD_MS);
+    await heartbeat("a");
+    await watchdogDrain();
+    expect(typed).toHaveLength(1);
+    expect(typed[0]).toContain("1 subtask completed: c.");
+
+    const fallback = async () => {
+      await heartbeat("mgr");
+      const { meta } = await readAgentMeta(dirOf("c"));
+      const child = watched("c", "complete");
+      child.meta.state_updated_at = meta!.state_updated_at;
+      for (let i = 0; i < COMPLETE_FALLBACK_DELAY_TICKS; i++) await tick([manager, child]);
+      expect(await queued()).toHaveLength(1);
+    };
+    at(CHILD_NOTICE_HOLD_MS + 10_000);
+    await fallback();
+    at(3 * CHILD_NOTICE_HOLD_MS);
+    await watchdogDrain();
+    expect(typed).toHaveLength(1);
+    expect(await queued()).toEqual([]);
+    expect(await managerLog()).toContain("Dropped the complete notice about c: it was already reported");
+
+    // The next completion is reported again.
+    await writeAgentState(dirOf("c"), "running");
+    await writeAgentState(dirOf("c"), "complete");
+    await fallback();
+    at(4 * CHILD_NOTICE_HOLD_MS);
+    await watchdogDrain();
+    expect(typed).toHaveLength(2);
+  });
+
   test("waiting reminders are merged and keep their position in the schedule", async () => {
     const children = ["a", "b"].map(id => watched(id, "waiting"));
     for (const { id } of children) await addChild(id, { state: "waiting" });
@@ -327,6 +395,26 @@ describe("child notices in a manager's queue", () => {
     await watchdogDrain();
     expect(typed).toHaveLength(2);
     expect(await queued()).toEqual([]);
+  });
+
+  test("a due notice on a Gemini quota screen does not release a younger one", async () => {
+    for (const id of ["limited", "a"]) await addChild(id);
+    await heartbeat("mgr");
+    await writeAgentState(dirOf("limited"), "complete");
+    await sendMessage(manager, completeText("limited"), {
+      fromAgent: WATCHDOG_SENTINEL, cwd: "/",
+      watchdogNotice: { geminiSession: "session-limited", child: { id: "limited", repoPath: repo, state: "complete", address: "limited" } },
+    });
+    quotaSessions.add("session-limited");
+    at(20_000);
+    await stop("a", "complete");
+    at(CHILD_NOTICE_HOLD_MS);
+    await watchdogDrain();
+    expect(typed).toEqual([]);
+    expect(await queued()).toHaveLength(2);
+    at(20_000 + CHILD_NOTICE_HOLD_MS);
+    await watchdogDrain();
+    expect(typed).toEqual([`[sent by watchdog]: ${completeText("a")}`]);
   });
 
   test("a failed delivery keeps every merged notice", async () => {

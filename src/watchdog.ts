@@ -83,10 +83,17 @@ export interface AgentTracker {
    * counter is only advanced while `completionNotified` is false, and gates the
    * watchdog's "recently completed" notification: it fires only once the agent
    * has been continuously complete for `COMPLETE_FALLBACK_DELAY_TICKS`. Reset
-   * to 0 on entry to `running` (alongside `completionNotified`) and on a fresh
-   * entry into `complete`.
+   * to 0 on entry to `running` and for a new `completedAt` (both alongside
+   * `completionNotified`), and on a fresh entry into `complete`.
    */
   completeCounter: number;
+  /**
+   * The `state_updated_at` of the completion that `completionNotified` and
+   * `completeCounter` are about. Another value is a new completion, even when
+   * the agent ran and completed again between two ticks. The recipient can have
+   * dropped the notice about the first one because it saw the agent running.
+   */
+  completedAt: number | undefined;
   /**
    * The `state_updated_at` of the complete episode whose auto-retire has run
    * (SPEC §21.3), whatever its result, so a failed retire is not repeated
@@ -363,6 +370,7 @@ export function createTracker(): AgentTracker {
     notifyCount: 0,
     completionNotified: false,
     completeCounter: 0,
+    completedAt: undefined,
     autoRetireAttemptedAt: null,
     acked: false,
     rateLimitBypassed: false,
@@ -1092,13 +1100,19 @@ async function autoRetireIfRequested(agent: Agent, tracker: AgentTracker): Promi
  * `completeCounter` (NOT `waitCounter`, which is zeroed every complete tick by
  * processAgents / the live loop because `complete` is not a BACKOFF_STATE) times
  * the delay. It is reset on a fresh entry into complete (previousState !==
- * "complete") and on entry to running (handleRunning).
+ * "complete"), for a new completion that no tick saw begin (`completedAt`), and
+ * on entry to running (handleRunning).
  */
 async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents: GetAllAgents): Promise<void> {
   // Fresh entry into complete — start the fallback countdown from zero.
   // previousState is still last tick's value here (both loops update it AFTER
   // the handler runs), so this reliably detects the transition into complete.
   if (tracker.previousState !== "complete") {
+    tracker.completeCounter = 0;
+  }
+  if (tracker.completedAt !== agent.meta.state_updated_at) {
+    tracker.completedAt = agent.meta.state_updated_at;
+    tracker.completionNotified = false;
     tracker.completeCounter = 0;
   }
 
@@ -1167,7 +1181,7 @@ async function handleRunning(_agent: Agent, tracker: AgentTracker, _getAllAgents
     tracker.completionNotified = false;
   }
   // Reset the complete-state fallback countdown alongside completionNotified so
-  // a fresh completion (running -> ... -> complete) starts its 30s delay over.
+  // a fresh completion (running -> ... -> complete) starts its 15s delay over.
   tracker.completeCounter = 0;
   tracker.rateLimitBypassed = false;
 }
@@ -2529,6 +2543,8 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string, lau
       if (currentMeta) {
         meta.manager = currentMeta.manager;
         meta.spawned_by = currentMeta.spawned_by;
+        // Tells handleComplete one completion from the next.
+        meta.state_updated_at = currentMeta.state_updated_at;
       }
       const agent: Agent = {
         id: agentId,

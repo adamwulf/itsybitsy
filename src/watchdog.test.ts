@@ -2107,7 +2107,7 @@ describe("watchdog", () => {
       expect(getTracker("w1").completionNotified).toBe(false);
     });
 
-    test("re-arm: a complete → running → complete flip between polls re-arms the 30s fallback", async () => {
+    test("re-arm: a complete → running → complete flip between polls re-arms the 15s fallback", async () => {
       const agents = [agent("mgr", "running"), agent("w1", "complete", "mgr")];
       // Episode 1: the fallback fires, then the manager acks.
       for (let i = 0; i < COMPLETE_FALLBACK_DELAY_TICKS; i++) await tick(agents);
@@ -2120,6 +2120,20 @@ describe("watchdog", () => {
       for (let i = 0; i < COMPLETE_FALLBACK_DELAY_TICKS - 1; i++) await tick(agents);
       expect(sends("recently completed")).toBe(1);
       await tick(agents);
+      expect(sends("recently completed")).toBe(2);
+    });
+
+    test("without an ack, a new completion between polls gets its own fallback", async () => {
+      const w1 = agent("w1", "complete", "mgr");
+      w1.meta.state_updated_at = 100;
+      const agents = [agent("mgr", "running"), w1];
+      for (let i = 0; i < COMPLETE_FALLBACK_DELAY_TICKS * 2; i++) await tick(agents);
+      expect(sends("recently completed")).toBe(1);
+
+      w1.meta.state_updated_at = 104;
+      for (let i = 0; i < COMPLETE_FALLBACK_DELAY_TICKS - 1; i++) await tick(agents);
+      expect(sends("recently completed")).toBe(1);
+      for (let i = 0; i < COMPLETE_FALLBACK_DELAY_TICKS; i++) await tick(agents);
       expect(sends("recently completed")).toBe(2);
     });
 

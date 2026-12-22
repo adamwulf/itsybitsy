@@ -28,11 +28,36 @@ export function childNoticeOf(message: OutboxMessage): ChildNotice | undefined {
   return message.fromAgent === WATCHDOG_SENTINEL && !message.peerSender ? message.watchdogNotice?.child : undefined;
 }
 
+export interface ReadyChildNotice {
+  message: OutboxMessage;
+  child: ChildNotice;
+  /** When the child entered the reported state, or 0 when unknown. */
+  sinceMs: number;
+  due: boolean;
+}
+
 export interface ChildNoticeReview {
   /** Notices that no longer apply, to be removed from the queue. */
   stale: { message: OutboxMessage; reason: string }[];
-  /** Notices to send now, in queue order. The others stay queued. */
-  ready: OutboxMessage[];
+  /** Notices that can be sent, in queue order, once one of them is due. The others stay queued. */
+  ready: ReadyChildNotice[];
+}
+
+/**
+ * The last completion of each child that this watchdog has delivered, as its
+ * `state_updated_at` in ms. Both the Stop hook and the child's watchdog report a
+ * completion. When the first notice went out early with another child's, the
+ * second is queued after that and must not repeat it.
+ */
+const deliveredCompletions = new Map<string, number>();
+
+const childKey = (child: ChildNotice) => `${child.repoPath}\0${child.id}`;
+
+/** Call after the merged message for `notices` was delivered. */
+export function recordDelivered(notices: ReadyChildNotice[]): void {
+  for (const { child, sinceMs } of notices) {
+    if (child.state === "complete" && sinceMs > 0) deliveredCompletions.set(childKey(child), sinceMs);
+  }
 }
 
 /** Why the notice no longer applies, or when the child entered the reported state. */
@@ -46,7 +71,9 @@ async function checkChild(child: ChildNotice): Promise<{ stale: string } | { sin
   }
   if (meta?.state !== child.state) return { stale: `its state is now ${meta?.state}` };
   if (currentAck(meta, child.repoPath)) return { stale: "it is acknowledged" };
-  return { sinceMs: typeof meta.state_updated_at === "number" ? meta.state_updated_at * 1000 : 0 };
+  const sinceMs = typeof meta.state_updated_at === "number" ? meta.state_updated_at * 1000 : 0;
+  if (child.state === "complete" && deliveredCompletions.get(childKey(child)) === sinceMs) return { stale: "it was already reported" };
+  return { sinceMs };
 }
 
 /**
@@ -72,7 +99,7 @@ async function workInFlight(child: ChildNotice, sinceMs: number, now: number): P
  */
 export async function reviewChildNotices(notices: OutboxMessage[], now: number): Promise<ChildNoticeReview> {
   const stale: ChildNoticeReview["stale"] = [];
-  const current: { message: OutboxMessage; child: ChildNotice; sinceMs: number; due: boolean }[] = [];
+  const current: ReadyChildNotice[] = [];
   for (const message of notices) {
     const child = childNoticeOf(message)!;
     const result = await checkChild(child);
@@ -86,14 +113,17 @@ export async function reviewChildNotices(notices: OutboxMessage[], now: number):
   }
   if (!current.some(notice => notice.due)) return { stale, ready: [] };
 
-  const ready: typeof current = [];
+  const ready: ReadyChildNotice[] = [];
   for (const notice of current) {
     const inFlight = await workInFlight(notice.child, notice.sinceMs, now);
-    if (inFlight === "yes") stale.push({ message: notice.message, reason: "it has work in flight" });
+    if (inFlight === "no") ready.push(notice);
+    // A notice that is not due yet stays queued: the work can end before then.
+    else if (!notice.due) continue;
+    else if (inFlight === "yes") stale.push({ message: notice.message, reason: "it has work in flight" });
     // A due notice about a child without a live watchdog still goes out.
-    else if (inFlight === "no" || notice.due) ready.push(notice);
+    else ready.push(notice);
   }
-  return { stale, ready: ready.some(notice => notice.due) ? ready.map(notice => notice.message) : [] };
+  return { stale, ready };
 }
 
 /** One message for all the notices: the original text for one child, otherwise a list with each child once. */
@@ -101,7 +131,7 @@ export function mergeChildNotices(notices: OutboxMessage[]): string {
   const latest = new Map<string, OutboxMessage>();
   for (const message of notices) {
     const child = childNoticeOf(message)!;
-    latest.set(`${child.repoPath}\0${child.id}`, message);
+    latest.set(childKey(child), message);
   }
   const messages = [...latest.values()];
   if (messages.length === 1) return messages[0]!.message;

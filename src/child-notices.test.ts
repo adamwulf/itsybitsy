@@ -116,7 +116,8 @@ describe("child notices in a manager's queue", () => {
     await cli.cleanup();
   });
 
-  test("notices are held, then every child goes out in one message", async () => {
+  test("notices are held for 30 s, then every child goes out in one message", async () => {
+    expect(CHILD_NOTICE_HOLD_MS).toBe(30_000);
     for (const id of ["a", "b", "c"]) await addChild(id);
     await stop("a");
     at(20_000);
@@ -150,16 +151,16 @@ describe("child notices in a manager's queue", () => {
   });
 
   test("a due notice goes first, and only messages scheduled for later stay queued", async () => {
+    await heartbeat("mgr");
+    await sendMessage(manager, "on time", { fromAgent: "", cwd: "/", deliverAtMs: START + CHILD_NOTICE_HOLD_MS });
+    await sendMessage(manager, "later", { fromAgent: "", cwd: "/", deliverAtMs: START + 10 * CHILD_NOTICE_HOLD_MS });
     await addChild("a");
     await stop("a");
     at(CHILD_NOTICE_HOLD_MS);
     await heartbeat("mgr");
     await sendMessage(manager, "hello", { fromAgent: "", cwd: "/" });
-    await sendMessage(manager, "on time", { fromAgent: "", cwd: "/", deliverAtMs: START + CHILD_NOTICE_HOLD_MS + 1_000 });
-    await sendMessage(manager, "later", { fromAgent: "", cwd: "/", deliverAtMs: START + 10 * CHILD_NOTICE_HOLD_MS });
-    at(CHILD_NOTICE_HOLD_MS + 1_000);
     await watchdogDrain();
-    expect(typed).toEqual([`[sent by watchdog]: ${waitingText("a")}`, "[sent by user]: hello", "[sent by user]: on time"]);
+    expect(typed).toEqual([`[sent by watchdog]: ${waitingText("a")}`, "[sent by user]: on time", "[sent by user]: hello"]);
     expect(await queued()).toEqual(["later"]);
   });
 
@@ -274,7 +275,7 @@ describe("child notices in a manager's queue", () => {
       for (const id of ["a", "b"]) await addChild(id);
       await stop("a");
       at(CHILD_NOTICE_HOLD_MS - 1_000);
-      await heartbeat("b", true); // the build finished right after this reading
+      await heartbeat("b"); // the build started right after this reading
       await stop("b");
       at(CHILD_NOTICE_HOLD_MS);
       await heartbeat("a");
@@ -425,6 +426,15 @@ describe("child notices in a manager's queue", () => {
     setSendSpawnRunner(() => makeSpawnResult(1, "", "no server"));
     expect((await watchdogDrain()).ok).toBe(false);
     expect(await queued()).toHaveLength(2);
+
+    setSendSpawnRunner((cmd) => {
+      if (cmd.includes("send-keys") && cmd.includes("-l")) typed.push(cmd.at(-1)!);
+      return makeSpawnResult(0, "");
+    });
+    typed = [];
+    await watchdogDrain();
+    expect(typed).toEqual(["[sent by watchdog]: 2 subtasks completed: a, b. Use `ib ack <agent-id>` to silence future nudges."]);
+    expect(await queued()).toEqual([]);
   });
 
   test("without a live watchdog for the manager, a notice is delivered at once", async () => {

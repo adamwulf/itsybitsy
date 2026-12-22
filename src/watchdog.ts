@@ -833,7 +833,7 @@ async function handleWaiting(
       notified = managerNotified || spawnerNotified;
     }
 
-    // Either delivery advances the shared schedule. An unavailable recipient
+    // Either notice, once queued or delivered, advances the shared schedule. An unavailable recipient
     // must not cause the other recipient to get the same reminder every tick.
     // Retry next tick if there were recipients but none accepted the reminder.
     if (notified) {
@@ -1087,13 +1087,14 @@ async function autoRetireIfRequested(agent: Agent, tracker: AgentTracker): Promi
  * Handler for "complete" state.
  *
  * Delayed FALLBACK notification to manager/spawner. Sets completionNotified
- * flag; cleared on resume (running) and for a new completion (`completedAt`).
+ * flag; cleared on resume (running), for a new completion (`completedAt`) and
+ * when an ack ends (ackSuppresses).
  *
  * The Claude Stop hook queues "just completed" for an active manager the moment
  * the agent completes (src/hooks/agent-status.ts). This handler covers what that
  * hook does not: a notice that was not queued, a Codex or Gemini agent, and an
  * agent with a spawner but no manager. It sends its own "recently completed"
- * after `COMPLETE_FALLBACK_DELAY_TICKS` (15s) of continuous complete state.
+ * after `COMPLETE_FALLBACK_DELAY_TICKS` (3 polls, nominally 15s) in complete.
  * The manager's watchdog normally still holds the hook's notice then, and
  * delivers the two as one (src/child-notices.ts).
  *
@@ -1174,8 +1175,7 @@ async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents:
 /**
  * Handler for "running" state.
  * Resets counters (done by processAgents for all non-backoff states).
- * Clears completionNotified — matches ib bash (lines 14573-14578). Of the other
- * states, only a new completion does that too (handleComplete).
+ * Clears completionNotified — matches ib bash (lines 14573-14578).
  */
 async function handleRunning(_agent: Agent, tracker: AgentTracker, _getAllAgents: GetAllAgents): Promise<void> {
   if (tracker.completionNotified) {

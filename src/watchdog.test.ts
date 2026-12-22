@@ -4030,10 +4030,16 @@ describe("runPerAgentWatchdog", () => {
         if (pollCount === 5) {
           await Bun.write(transcript, firstExitRollout + commandExit("88421", 0, "completed", 8500));
           composer = readyPane;
-          await enqueueOutbox(queueDir, {
-            message: childNotice, fromAgent: "@watchdog", raw: false, enqueuedAtMs: 1,
-            watchdogNotice: { child: { id: "done", repoPath: repo, state: "complete", address: "done" } },
-          });
+          // As if "hello" was scheduled before the wakeup and is due now.
+          const records = [
+            { id: "scheduled", message: "hello", fromAgent: "", raw: false, enqueuedAtMs: 1, deliverAtMs: 1 },
+            ...await readOutbox(queueDir),
+            {
+              id: "notice", message: childNotice, fromAgent: "@watchdog", raw: false, enqueuedAtMs: 1,
+              watchdogNotice: { child: { id: "done", repoPath: repo, state: "complete", address: "done" } },
+            },
+          ];
+          await Bun.write(join(queueDir, OUTBOX_FILENAME), records.map(entry => JSON.stringify(entry)).join("\n") + "\n");
         }
       } else {
         worktreeExists = false;
@@ -4043,8 +4049,8 @@ describe("runPerAgentWatchdog", () => {
       await runPerAgentWatchdog(target.id, repo);
       expect(staged).toEqual([`\x1b[200~[sent by watchdog]: Background command session 97885 ${outcome}. Background command session 88421 exited with code 0. Collect the results and continue your task.\x1b[201~\r`]);
       expect(submitted).toEqual([expect.stringMatching(/^paste-buffer -dr -b \S+ -t %17 /)]);
-      // The notice would discard the wakeup if it went first.
-      expect(deliveries).toEqual(["wakeup", `[sent by watchdog]: ${childNotice}`]);
+      // Any message that went before the wakeup would discard it.
+      expect(deliveries).toEqual(["wakeup", `[sent by watchdog]: ${childNotice}`, "[sent by user]: hello"]);
       expect(retireCommands).toEqual([]);
       expect(await readOutbox(queueDir)).toEqual([]);
       expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("running");

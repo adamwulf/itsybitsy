@@ -5213,8 +5213,11 @@ export async function drainOutbox(
         batch = batch.filter(message => !childNoticeOf(message));
         // Ahead of the other messages: typing long ones first takes seconds, in
         // which a child can resume and make the notice wrong. But a Codex shell
-        // wakeup is discarded once any message has started a turn, so it stays first.
-        if (merged) batch.splice(batch.findLastIndex(message => message.codexShellWakeup) + 1, 0, merged.message);
+        // wakeup is discarded once any message has started a turn, so it goes first.
+        if (merged) {
+          batch = [...batch.filter(message => message.codexShellWakeup), merged.message,
+            ...batch.filter(message => !message.codexShellWakeup)];
+        }
       }
       if (!batch.length) break;
       // A message's submit key would answer this startup menu and the message

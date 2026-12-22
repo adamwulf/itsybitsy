@@ -262,11 +262,11 @@ describe("child notices in a manager's queue", () => {
       expect(await queued()).toEqual([]);
     });
 
-    test("a reading from a watchdog that has died is not used", async () => {
+    test.each([["exited", 0], ["died", 2147483647]])("a reading from a watchdog that has %s is not used", async (_how, watchdogPid) => {
       await addChild("builder");
       await stop("builder");
       at(CHILD_NOTICE_HOLD_MS);
-      await heartbeat("builder", true, 2147483647);
+      await heartbeat("builder", true, watchdogPid);
       await watchdogDrain();
       expect(typed).toEqual([`[sent by watchdog]: ${waitingText("builder")}`]);
     });

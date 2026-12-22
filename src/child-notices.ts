@@ -81,7 +81,7 @@ async function checkChild(child: ChildNotice): Promise<{ stale: string } | { sin
 /**
  * Work in flight (SPEC §8.5.1) for a waiting child. "unknown" means that there
  * is no usable reading of the child's pane: none at all, one that is no longer
- * fresh or whose watchdog has died, or one that can be from before the child
+ * fresh or whose watchdog has ended, or one that can be from before the child
  * began to wait and so can miss a shell started since.
  */
 async function workInFlight(child: ChildNotice, sinceMs: number, now: number): Promise<"yes" | "no" | "unknown"> {
@@ -92,7 +92,8 @@ async function workInFlight(child: ChildNotice, sinceMs: number, now: number): P
   const transient = await readAgentTransient(agentDir);
   if (!transient || now - transient.updated_at_ms >= TRANSIENT_FRESH_MS) return "unknown";
   // Without its watchdog the child gets no reminders, so a wrong drop would be final.
-  if (!isPidAliveCtx.fn(transient.watchdog_pid)) return "unknown";
+  // A watchdog that exits normally leaves PID 0, which the probe takes for alive.
+  if (transient.watchdog_pid <= 0 || !isPidAliveCtx.fn(transient.watchdog_pid)) return "unknown";
   // state_updated_at is in whole seconds, and the capture is a little older than updated_at_ms.
   if (transient.updated_at_ms < sinceMs + 2000) return "unknown";
   return transient.has_background_tasks ? "yes" : "no";

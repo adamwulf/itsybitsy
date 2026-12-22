@@ -624,11 +624,14 @@ export async function executeResultActions(
           await ackSuppressed(agentDir, ack.state, ack.by);
           return true;
         });
-        await sendMessage(managerAgent, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/", queueGuard, watchdogNotice: {} });
-        // The drainer writes running on delivery. Gemini can hit quota after enqueue.
-        if (!queueGuard.signal.aborted && metadataCliOrClaude(managerAgent.meta.model) !== "agy") {
-          await writeAgentState(join(agentsDir, managerId), "running");
-        }
+        // The manager's watchdog holds the notice, and drops it if this agent
+        // resumes first (SPEC §8.5.3). So the manager is not running yet:
+        // delivery writes its state.
+        const { state } = result;
+        const child = state === "waiting" || state === "complete"
+          ? { id: agentId, repoPath, state, address: agentId } as const
+          : undefined;
+        await sendMessage(managerAgent, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/", queueGuard, watchdogNotice: { child } });
       }
     }
   }

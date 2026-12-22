@@ -178,6 +178,7 @@ import {
 } from "./team-channel";
 import { timed } from "./perf";
 import { WATCHDOG_SENTINEL } from "./watchdog";
+import { childNoticeOf, mergeChildNotices, reviewChildNotices } from "./child-notices";
 import { getIbBuildIdentity } from "./ib-version";
 import { readLiveWatchdogOwner, readWatchdogRuntime, setWatchdogLaunch } from "./watchdog-ownership";
 import { resolveAgentCodexPathGrants } from "./codex-paths";
@@ -5131,6 +5132,35 @@ async function sendCodexShellWakeup(
 }
 
 /**
+ * Drop the queued child notices that no longer apply and merge the ones that
+ * are ready into one message. `ids` are the queue records it stands for. With
+ * no `merged`, every remaining notice stays queued.
+ */
+async function takeChildNotices(
+  agent: Agent, dir: string, notices: OutboxMessage[], now: number,
+): Promise<{ merged?: OutboxMessage; ids: string[] }> {
+  const { stale, ready } = await reviewChildNotices(notices, now);
+  if (stale.length) {
+    await rewriteOutboxRemoving(dir, new Set(stale.map(({ message }) => message.id)));
+    const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
+    for (const { message, reason } of stale) {
+      const { address, state } = childNoticeOf(message)!;
+      await logAgent(agentDir, `[watchdog] Dropped the ${state} notice about ${address}: ${reason}`);
+    }
+  }
+  // A notice stopped by a Gemini quota screen must not hold back the others.
+  const deliverable: OutboxMessage[] = [];
+  for (const message of ready) {
+    if (!await noticeHasQuota(agent, message.watchdogNotice!)) deliverable.push(message);
+  }
+  const last = deliverable.at(-1);
+  return {
+    merged: last && { ...last, message: mergeChildNotices(deliverable) },
+    ids: deliverable.map(message => message.id),
+  };
+}
+
+/**
  * Drain the outbox for `agent` under the queue directory's lock. Pop queued
  * messages one at a time and `deliverMessage` each, with a short settle gap
  * between consecutive messages so they land as distinct prompts.
@@ -5146,6 +5176,12 @@ async function sendCodexShellWakeup(
  *
  * All drainers reclaim a stale lock only when its owner is proven dead.
  * Inline drainers also recheck for appends made while they were typing.
+ *
+ * `holdChildNotices` is for the watchdog, which drains again on its next tick.
+ * It keeps waiting and complete notices about children queued for a while and
+ * delivers them as one message (src/child-notices.ts). An inline drain has no
+ * next tick, so it delivers them at once, one by one.
+ *
  * Returns the IbCommandResult of the FIRST delivered message (so the inline
  * `sendMessage` path can return the historical success/failure shape), or a
  * synthetic ok result when the queue was empty / lock unavailable.
@@ -5153,7 +5189,7 @@ async function sendCodexShellWakeup(
 export async function drainOutbox(
   agent: Agent,
   dir: string,
-  opts?: { recheckQueue?: boolean; inlineNotice?: { lock: OutboxLock; id: string; newRecord: boolean } },
+  opts?: { recheckQueue?: boolean; holdChildNotices?: boolean; inlineNotice?: { lock: OutboxLock; id: string; newRecord: boolean } },
 ): Promise<IbCommandResult> {
   const lock = opts?.inlineNotice?.lock ?? await acquireOutboxLock(dir, { steal: true, timeoutMs: drainLockWaitCtx.fn });
   if (!lock) {
@@ -5164,14 +5200,24 @@ export async function drainOutbox(
   let firstResult: IbCommandResult | null = null;
   let inlineResult: IbCommandResult | null = null;
   const deferred = new Set<string>();
+  // The queue records a merged child notice stands for, keyed by its own id.
+  const mergedIds = new Map<string, string[]>();
   const isSystemCoordinator = agent.id === IB_COORDINATOR_SESSION && agent.meta.tmux_session === IB_COORDINATOR_SESSION;
   try {
     do {
       // Skip future messages before any pane checks. A later immediate send
       // can pass them, and an inline drain stops even with timers outstanding.
       const now = Date.now();
-      const batch = (await readOutbox(dir)).filter(message =>
+      let batch = (await readOutbox(dir)).filter(message =>
         !deferred.has(message.id) && (message.deliverAtMs === undefined || message.deliverAtMs <= now));
+      if (opts?.holdChildNotices && batch.some(childNoticeOf)) {
+        const { merged, ids } = await takeChildNotices(agent, dir, batch.filter(childNoticeOf), now);
+        batch = batch.filter(message => !childNoticeOf(message));
+        if (merged) {
+          mergedIds.set(merged.id, ids);
+          batch.push(merged);
+        }
+      }
       if (!batch.length) break;
       // A message's submit key would answer this startup menu and the message
       // would be lost. Leave the queue for the watchdog's next drain.
@@ -5257,7 +5303,7 @@ export async function drainOutbox(
         if (queued.systemCommandTarget !== undefined && queued.raw && queued.message === "/clear") {
           recordClearedSystemCommandTarget(queued.systemCommandTarget);
         }
-        await rewriteOutboxRemoving(dir, new Set([queued.id]));
+        await rewriteOutboxRemoving(dir, new Set(mergedIds.get(queued.id) ?? [queued.id]));
       }
       // An inline contender may already have timed out waiting for us.
       // Watchdogs have a next tick; inline-only queues need us to recheck.

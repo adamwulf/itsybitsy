@@ -30,7 +30,7 @@ import { flock, LOCK_EX, LOCK_NB } from "./file-lock";
 
 import { withPinnedDirectory } from "./pinned-directory";
 import { constants } from "node:fs";
-import { join } from "path";
+import { isAbsolute, join } from "path";
 import { rename, unlink, stat, lstat, readFile, writeFile, open, type FileHandle, rm, rmdir } from "fs/promises";
 import type { RepoEntry } from "./registry";
 import { isPidAliveSinceUncached, selfProcessStartEpochSeconds, type AgentMeta } from "./agents";
@@ -87,11 +87,41 @@ export function agentOutboxDir({ id, meta }: QueueAgent): string {
   return join(getCoordinatorHome(), "agents", id);
 }
 
+/**
+ * The child and state a waiting or complete notice is about. The recipient's
+ * watchdog holds such notices, rechecks them and merges them into one message
+ * (src/child-notices.ts, SPEC §8.5.3).
+ */
+export interface ChildNotice {
+  id: string;
+  repoPath: string;
+  state: "waiting" | "complete";
+  /** How the recipient addresses the child: its id, or `@<repo>/<id>` from another repo. */
+  address: string;
+  /** Position in the waiting-reminder schedule, such as "reminder 2/5". */
+  reminder?: string;
+  /** True when the notice ends with the `ib ack` hint. */
+  ackHint?: boolean;
+}
+
 export interface WatchdogNotice {
   /** When the notice is about a Gemini child, also check that child's pane before delivery. */
   geminiSession?: string;
   /** A distinct spawner shares the child's reminder schedule with this manager. */
   managerSession?: string;
+  child?: ChildNotice;
+}
+
+function parseChildNotice(value: unknown): ChildNotice | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { id, repoPath, state, address, reminder, ackHint } = value as Record<string, unknown>;
+  if (typeof id !== "string" || !isValidAgentId(id) || typeof repoPath !== "string" || !isAbsolute(repoPath) ||
+      (state !== "waiting" && state !== "complete") || typeof address !== "string") return undefined;
+  return {
+    id, repoPath, state, address,
+    ...(typeof reminder === "string" && { reminder }),
+    ...(ackHint === true && { ackHint }),
+  };
 }
 
 export interface AutopromptNotice {
@@ -323,6 +353,7 @@ function parseQueue(content: string) {
             ? {
               geminiSession: typeof obj.watchdogNotice.geminiSession === "string" ? obj.watchdogNotice.geminiSession : undefined,
               managerSession: typeof obj.watchdogNotice.managerSession === "string" ? obj.watchdogNotice.managerSession : undefined,
+              child: parseChildNotice(obj.watchdogNotice.child),
             }
             : undefined,
           autoprompt: obj.autoprompt && typeof obj.autoprompt === "object"

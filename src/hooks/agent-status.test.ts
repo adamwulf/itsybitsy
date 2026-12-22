@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach, spyOn } from "bun:test";
-import { join } from "path";
+import { dirname, join } from "path";
 import { mkdtemp, rm, mkdir, writeFile, readFile } from "fs/promises";
 import { closeSync, mkdtempSync, openSync, rmSync } from "fs";
 import { tmpdir } from "os";
@@ -17,7 +17,7 @@ import { saveRegistry } from "../registry";
 import { makeSpawnResult, waitFor } from "../test-utils";
 import { WATCHDOG_SENTINEL } from "../watchdog";
 import * as fileLock from "../file-lock";
-import { readOutbox } from "../outbox";
+import { agentOutboxDir, readOutbox } from "../outbox";
 import { setUserHome, resetUserHome } from "../home";
 import {
   resetBoundNoWorktreeCallerResolver,
@@ -1138,8 +1138,9 @@ describe("executeResultActions — recipient state propagation", () => {
     expect(meta.state).toBe("running");
   });
 
-  test("notify_manager writes state='running' to manager's meta.json (NOT the agent's)", async () => {
-    // Agent (the one whose stop hook fired) should NOT have its state changed.
+  test("notify_manager queues the notice and changes neither agent's state", async () => {
+    // The manager's watchdog can still drop the notice (SPEC §8.5.3), so only
+    // delivery may mark the manager as running.
     await writeMeta(ctx.agentDir, {
       tmux_session: "ib-test",
       manager: "manager-001",
@@ -1160,11 +1161,14 @@ describe("executeResultActions — recipient state propagation", () => {
     );
     expect(ret).toBe("ok");
 
-    // Manager flips to running.
     const managerMeta = JSON.parse(
       await readFile(join(managerDir, "meta.json"), "utf-8"),
     );
-    expect(managerMeta.state).toBe("running");
+    expect(managerMeta.state).toBe("waiting");
+    const queued = await readOutbox(agentOutboxDir({ id: "manager-001", meta: null }));
+    expect(queued.at(-1)?.watchdogNotice?.child).toEqual({
+      id: ctx.agentId, repoPath: dirname(dirname(ctx.agentsDir)), state: "complete", address: ctx.agentId,
+    });
 
     // Agent's own state is NOT touched by executeResultActions (notify_manager
     // branch does not call writeAgentState on the agent itself; that's handled

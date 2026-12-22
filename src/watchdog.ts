@@ -49,7 +49,7 @@ import { readConfig } from "./config";
 import { isValidTmuxSession, tmuxSessionTarget } from "./validation";
 import { listRepos } from "./registry";
 import { OUTBOX_FILENAME, agentOutboxDir, readOutbox } from "./outbox";
-import type { LocalQueueGuard } from "./outbox";
+import type { ChildNotice, LocalQueueGuard } from "./outbox";
 import { logToWatchLog } from "./watch-log";
 import { isCodexBackedCli, metadataCliOrClaude, type AgentCli } from "./agent-cli";
 import { CodexShellCompletionReader } from "./codex-shell-wakeup";
@@ -82,11 +82,9 @@ export interface AgentTracker {
    * complete tick and cannot be used to time the fallback. This dedicated
    * counter is only advanced while `completionNotified` is false, and gates the
    * watchdog's "recently completed" notification: it fires only once the agent
-   * has been continuously complete for `COMPLETE_FALLBACK_DELAY_TICKS`. In the
-   * happy path an active manager reacts to the hook's immediate "just completed"
-   * (merge/retire/send) within that window — moving the child off `complete` —
-   * so the redundant fallback never fires. Reset to 0 on entry to `running`
-   * (alongside `completionNotified`) and on a fresh entry into `complete`.
+   * has been continuously complete for `COMPLETE_FALLBACK_DELAY_TICKS`. Reset
+   * to 0 on entry to `running` (alongside `completionNotified`) and on a fresh
+   * entry into `complete`.
    */
   completeCounter: number;
   /**
@@ -214,9 +212,10 @@ export const COMPACT_CANCEL_ESCAPE_GAP_MS = 250;
 export const INITIAL_NOTIFY_TICKS = 48;
 
 /** Ticks the watchdog waits in `complete` state before sending its
- *  "recently completed" fallback (see handleComplete). This remains a
- *  separate 30-second delay from the waiting-reminder backoff. */
-export const COMPLETE_FALLBACK_DELAY_TICKS = 6;
+ *  "recently completed" fallback (see handleComplete): 3 ticks * 5s = 15
+ *  seconds. Keep it well below CHILD_NOTICE_HOLD_MS, so the fallback joins the
+ *  Stop hook's notice in the manager's queue and the two go out as one. */
+export const COMPLETE_FALLBACK_DELAY_TICKS = 3;
 
 /** Maximum notification interval in ticks (768 ticks * 5s = 3840s = 64 minutes) */
 export const MAX_NOTIFY_TICKS = 768;
@@ -470,8 +469,13 @@ function geminiSession(agent?: Agent): string | undefined {
   return agent && metadataCliOrClaude(agent.meta.model) === "agy" ? agent.meta.tmux_session || undefined : undefined;
 }
 
-function noticeOptions(subject: Agent, queueGuard?: LocalQueueGuard, manager?: Agent) {
-  return { fromAgent: WATCHDOG_SENTINEL, queueGuard, watchdogNotice: { geminiSession: geminiSession(subject), managerSession: geminiSession(manager) } };
+function noticeOptions(subject: Agent, queueGuard?: LocalQueueGuard, manager?: Agent, child?: ChildNotice) {
+  return { fromAgent: WATCHDOG_SENTINEL, queueGuard, watchdogNotice: { geminiSession: geminiSession(subject), managerSession: geminiSession(manager), child } };
+}
+
+/** What the recipient's watchdog needs to hold, recheck and merge this notice (SPEC §8.5.3). */
+function childNotice(agent: Agent, state: ChildNotice["state"], address: string, ackTarget: string | null, reminder?: string): ChildNotice {
+  return { id: agent.id, repoPath: agent.repoPath, state, address, reminder, ackHint: ackTarget !== null };
 }
 
 /**
@@ -488,6 +492,7 @@ export async function notifyManager(
   message: string,
   allAgents: Agent[],
   queueGuard?: LocalQueueGuard,
+  child?: ChildNotice,
 ): Promise<boolean | "rate_limited"> {
   const managerId = agent.meta.manager;
   if (!managerId) return false;
@@ -496,7 +501,7 @@ export async function notifyManager(
   if (!manager) return false;
 
   try {
-    const result = await sendMessage(manager, message, noticeOptions(agent, queueGuard));
+    const result = await sendMessage(manager, message, noticeOptions(agent, queueGuard, undefined, child));
     return result.quotaSuppressed ? "rate_limited" : result.ok;
   } catch {
     return false;
@@ -530,13 +535,14 @@ export async function notifySpawner(
   message: string,
   allAgents: Agent[],
   queueGuard?: LocalQueueGuard,
+  child?: ChildNotice,
 ): Promise<boolean> {
   const spawner = agent.meta.spawned_by;
   if (!spawner) return false;
   // A real agent ID can name both roles in the same repo.
   if (spawner.agent_id === agent.meta.manager && sameRepoPath(agent.repoPath, spawner.repo_path)) return false;
   const manager = agent.meta.manager ? findAgent(allAgents, agent.meta.manager, agent.repoPath) : undefined;
-  const sendOptions = noticeOptions(agent, queueGuard, manager);
+  const sendOptions = noticeOptions(agent, queueGuard, manager, child);
 
   // A repo coordinator in a folder named system also uses the @system sentinel.
   if (spawner.agent_id === "@system" && spawner.repo_path === null) {
@@ -684,7 +690,7 @@ async function sendTmuxCompactCancel(tmuxSession: string): Promise<boolean> {
  * from disk so an ack is visible on the next poll and survives a restart.
  *
  * If a previously seen ack no longer applies, restart the schedule from
- * reminder 1/5 or the 30s completion delay. A state change can drop the ack
+ * reminder 1/5 or the 15s completion delay. A state change can drop the ack
  * between polls, leaving the same state when the watchdog next reads it.
  */
 async function ackSuppresses(
@@ -788,22 +794,32 @@ async function handleWaiting(
       return;
     }
 
-    const reminder = `recently started waiting for input (reminder ${tracker.notifyCount + 1}/${MAX_MANAGER_NOTIFICATIONS})`;
+    const position = `reminder ${tracker.notifyCount + 1}/${MAX_MANAGER_NOTIFICATIONS}`;
+    const reminder = `recently started waiting for input (${position})`;
     let notified: boolean;
     if (!agent.meta.manager && !agent.meta.spawned_by) {
       logToWatchLog(`[watchdog] Agent ${agent.id} in ${agent.repoPath} ${reminder}`);
       notified = true;
     } else {
       const queueGuard = notificationAckGuard(() => ackSuppresses(agent, tracker, "waiting"));
-      const managerNotified = await notifyManager(agent, withAckHint(`Your subtask ${agent.id} ${reminder}`, agent.id), allAgents, queueGuard);
+      const managerNotified = await notifyManager(
+        agent,
+        withAckHint(`Your subtask ${agent.id} ${reminder}`, agent.id),
+        allAgents,
+        queueGuard,
+        childNotice(agent, "waiting", agent.id, agent.id, position),
+      );
       // Pause the shared budget while the manager is blocked. A distinct
       // spawner cannot use up all five reminders on the manager's behalf.
       if (tracker.acked || managerNotified === "rate_limited") return;
+      const address = spawnerChildAddress(agent, allAgents);
+      const target = spawnerChildTarget(agent, allAgents);
       const spawnerNotified = !!agent.meta.spawned_by && await notifySpawner(
         agent,
-        withAckHint(`Agent ${spawnerChildAddress(agent, allAgents)} you spawned ${reminder}`, spawnerChildTarget(agent, allAgents)),
+        withAckHint(`Agent ${address} you spawned ${reminder}`, target),
         allAgents,
         queueGuard,
+        childNotice(agent, "waiting", address, target, position),
       );
       if (tracker.acked) return;
       notified = managerNotified || spawnerNotified;
@@ -1065,15 +1081,13 @@ async function autoRetireIfRequested(agent: Agent, tracker: AgentTracker): Promi
  * Delayed FALLBACK notification to manager/spawner. Sets completionNotified
  * flag; cleared on resume (running only).
  *
- * The agent-status Stop hook already sends an immediate "just completed"
- * notification the instant a completing agent's Stop hook observes state=complete
- * and an active recipient (src/hooks/agent-status.ts). This watchdog handler is a
- * safety-net for the case where that hook notification did not fire or deliver —
- * so it deliberately WAITS `COMPLETE_FALLBACK_DELAY_TICKS` (30s) of continuous
- * complete state before sending its own "recently completed". In the common case an active
- * manager reacts to the hook's "just completed" (ib merge / ib retire / ib send)
- * within that window, moving the child off `complete` and resetting the counter,
- * so this redundant fallback never fires.
+ * The Claude Stop hook queues "just completed" for an active manager the moment
+ * the agent completes (src/hooks/agent-status.ts). This handler covers what that
+ * hook does not: a notice that was not queued, a Codex or Gemini agent, and an
+ * agent with a spawner but no manager. It sends its own "recently completed"
+ * after `COMPLETE_FALLBACK_DELAY_TICKS` (15s) of continuous complete state.
+ * The manager's watchdog normally still holds the hook's notice then, and
+ * delivers the two as one (src/child-notices.ts).
  *
  * `completeCounter` (NOT `waitCounter`, which is zeroed every complete tick by
  * processAgents / the live loop because `complete` is not a BACKOFF_STATE) times
@@ -1100,8 +1114,7 @@ async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents:
   if (!tracker.completionNotified) {
     // Advance the countdown while still un-notified. Only fire the fallback
     // once the agent has been continuously complete for
-    // COMPLETE_FALLBACK_DELAY_TICKS — long enough for an active manager to react
-    // to the hook's "just completed" and move the child off complete first.
+    // COMPLETE_FALLBACK_DELAY_TICKS.
     tracker.completeCounter += 1;
     if (tracker.completeCounter < COMPLETE_FALLBACK_DELAY_TICKS) {
       return;
@@ -1119,13 +1132,17 @@ async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents:
         withAckHint(`Your subtask ${agent.id} recently completed`, agent.id),
         allAgents,
         queueGuard,
+        childNotice(agent, "complete", agent.id, agent.id),
       )) === true;
     } else if (agent.meta.spawned_by) {
+      const address = spawnerChildAddress(agent, allAgents);
+      const target = spawnerChildTarget(agent, allAgents);
       notified = await notifySpawner(
         agent,
-        withAckHint(`Agent ${spawnerChildAddress(agent, allAgents)} you spawned recently completed`, spawnerChildTarget(agent, allAgents)),
+        withAckHint(`Agent ${address} you spawned recently completed`, target),
         allAgents,
         queueGuard,
+        childNotice(agent, "complete", address, target),
       );
     } else {
       // No recipient — flag-set immediately so we don't retry forever.
@@ -1805,10 +1822,11 @@ export function resetPerAgentReadState(): void {
  * and can reclaim an aged lock whose owner is proven dead. Returns void — the watchdog ignores the
  * delivery result; failures stay enqueued for the next drain.
  */
-let perAgentDrainFn: (agent: Agent, agentDir: string) => Promise<void> = async (agent, agentDir) => {
+const defaultPerAgentDrain = async (agent: Agent, agentDir: string): Promise<void> => {
   const { drainOutbox } = await import("./ib-commands");
-  await drainOutbox(agent, agentDir);
+  await drainOutbox(agent, agentDir, { holdChildNotices: true });
 };
+let perAgentDrainFn = defaultPerAgentDrain;
 
 /** Override the per-agent outbox drain (for testing). */
 export function setPerAgentDrain(fn: (agent: Agent, agentDir: string) => Promise<void>): void {
@@ -1817,10 +1835,7 @@ export function setPerAgentDrain(fn: (agent: Agent, agentDir: string) => Promise
 
 /** Reset the per-agent outbox drain to default. */
 export function resetPerAgentDrain(): void {
-  perAgentDrainFn = async (agent, agentDir) => {
-    const { drainOutbox } = await import("./ib-commands");
-    await drainOutbox(agent, agentDir);
-  };
+  perAgentDrainFn = defaultPerAgentDrain;
 }
 
 /**

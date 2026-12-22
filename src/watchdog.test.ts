@@ -11,6 +11,7 @@ import { saveRegistry } from "./registry";
 import { setCoordinatorHome, resetCoordinatorHome } from "./coordinator";
 import { claudeUsageFromRecord, readClaudeUsage, recordClaudeRateLimits, type ClaudeRateLimits } from "./claude-rate-limits";
 import { acquireOutboxLock, releaseOutboxLock, agentOutboxDir, enqueueOutbox, outboxLockPath, OUTBOX_FILENAME, readOutbox } from "./outbox";
+import { CHILD_NOTICE_HOLD_MS } from "./child-notices";
 import * as fileLock from "./file-lock";
 import { resetWatchLogPath, setWatchLogPath } from "./watch-log";
 import { makeAgent, makeSpawnResult, waitFor } from "./test-utils";
@@ -1775,8 +1776,8 @@ describe("watchdog", () => {
       expect(INITIAL_NOTIFY_TICKS).toBe(48);
     });
 
-    test("COMPLETE_FALLBACK_DELAY_TICKS remains 6 (30s at 5s/tick)", () => {
-      expect(COMPLETE_FALLBACK_DELAY_TICKS).toBe(6);
+    test("the completion fallback is queued well before a held Stop-hook notice is due", () => {
+      expect(COMPLETE_FALLBACK_DELAY_TICKS * POLL_INTERVAL_MS).toBeLessThanOrEqual(CHILD_NOTICE_HOLD_MS / 2);
     });
 
     test("MAX_NOTIFY_TICKS is 768 (64 minutes at 5s/tick)", () => {
@@ -5252,9 +5253,9 @@ describe("runPerAgentWatchdog — ib ack", () => {
     await runPerAgentWatchdog("agent-test1", "/tmp/test");
 
     expect([...ackDirs]).toEqual(["/tmp/test/.itsybitsy/agents/agent-test1"]);
-    // Polls 1-8 are acked (well past the 6-poll delay) and send nothing. Poll 9
-    // re-arms the countdown, so the fallback fires on its 6th poll: poll 14.
-    expect(deliveries).toEqual([{ poll: 14, target: "=tmux-new-mgr:" }]);
+    // Polls 1-8 are acked (well past the fallback delay) and send nothing. Poll 9
+    // re-arms the countdown and counts as its first poll.
+    expect(deliveries).toEqual([{ poll: 8 + COMPLETE_FALLBACK_DELAY_TICKS, target: "=tmux-new-mgr:" }]);
   });
 });
 

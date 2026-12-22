@@ -1,0 +1,120 @@
+/**
+ * Hold, recheck and merge the automatic "waiting" and "complete" notices a
+ * manager or spawner gets about its children (SPEC §8.5.3).
+ *
+ * Every such notice starts a turn in the recipient. With several children
+ * that pause and resume all the time, most of those turns had nothing to do.
+ * So the recipient's watchdog leaves a notice in the queue for
+ * CHILD_NOTICE_HOLD_MS, drops it when it no longer applies, and sends all the
+ * remaining ones as one message.
+ *
+ * The recheck runs in the recipient's watchdog, which is not sandboxed. The
+ * Stop hook makes the same work-in-flight checks when it queues the notice, but
+ * in a sandboxed agent that cannot spawn, tmux is denied, so it cannot see the
+ * agent's background shells.
+ */
+
+import { dirname, join } from "path";
+import { currentAck, readAgentTransient, TRANSIENT_FRESH_MS } from "./agents";
+import type { ChildNotice, OutboxMessage } from "./outbox";
+import * as runtimeNames from "./runtime-names";
+import { WATCHDOG_SENTINEL } from "./watchdog";
+
+/** How long a child must have been waiting or complete before its notice is due. */
+export const CHILD_NOTICE_HOLD_MS = 30_000;
+
+/** The child a queued message reports on, or undefined for any other message. */
+export function childNoticeOf(message: OutboxMessage): ChildNotice | undefined {
+  return message.fromAgent === WATCHDOG_SENTINEL && !message.peerSender ? message.watchdogNotice?.child : undefined;
+}
+
+export interface ChildNoticeReview {
+  /** Notices that no longer apply, to be removed from the queue. */
+  stale: { message: OutboxMessage; reason: string }[];
+  /** Notices to send now, in queue order. The others stay queued. */
+  ready: OutboxMessage[];
+}
+
+/** Why the notice no longer applies, or when the child entered the reported state. */
+async function checkChild(child: ChildNotice): Promise<{ stale: string } | { sinceMs: number }> {
+  let meta: Record<string, unknown>;
+  try {
+    meta = await Bun.file(join(runtimeNames.agentDir(child.repoPath, child.id), "meta.json")).json();
+  } catch (err) {
+    // Retired or merged. Any other failure says nothing about the child: send the notice.
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? { stale: "it is closed" } : { sinceMs: 0 };
+  }
+  if (meta?.state !== child.state) return { stale: `its state is now ${meta?.state}` };
+  if (currentAck(meta, child.repoPath)) return { stale: "it is acknowledged" };
+  return { sinceMs: typeof meta.state_updated_at === "number" ? meta.state_updated_at * 1000 : 0 };
+}
+
+/**
+ * Work in flight (SPEC §8.5.1) for a waiting child. "unknown" means that the
+ * child's watchdog has not looked at the pane since the child began to wait,
+ * so its last reading can show a shell that has already finished.
+ */
+async function workInFlight(child: ChildNotice, sinceMs: number, now: number): Promise<"yes" | "no" | "unknown"> {
+  if (child.state !== "waiting") return "no";
+  const agentDir = runtimeNames.agentDir(child.repoPath, child.id);
+  const { hasActiveChildren } = await import("./hooks/agent-status");
+  if (await hasActiveChildren(child.id, dirname(agentDir))) return "yes";
+  const transient = await readAgentTransient(agentDir);
+  // state_updated_at is in whole seconds, and the capture is a little older than updated_at_ms.
+  if (!transient || now - transient.updated_at_ms >= TRANSIENT_FRESH_MS || transient.updated_at_ms < sinceMs + 2000) return "unknown";
+  return transient.has_background_tasks ? "yes" : "no";
+}
+
+/**
+ * Decide what to do with the queued child notices. Nothing is sent until one
+ * of them is due. Then every notice that still applies goes with it, so a child
+ * that stopped a moment ago does not start a second turn.
+ */
+export async function reviewChildNotices(notices: OutboxMessage[], now: number): Promise<ChildNoticeReview> {
+  const stale: ChildNoticeReview["stale"] = [];
+  const current: { message: OutboxMessage; child: ChildNotice; sinceMs: number; due: boolean }[] = [];
+  for (const message of notices) {
+    const child = childNoticeOf(message)!;
+    const result = await checkChild(child);
+    if ("stale" in result) {
+      stale.push({ message, reason: result.stale });
+      continue;
+    }
+    // A child that resumed and stopped again starts a new hold.
+    const due = now - Math.max(message.enqueuedAtMs, result.sinceMs) >= CHILD_NOTICE_HOLD_MS;
+    current.push({ message, child, sinceMs: result.sinceMs, due });
+  }
+  if (!current.some(notice => notice.due)) return { stale, ready: [] };
+
+  const ready: typeof current = [];
+  for (const notice of current) {
+    const inFlight = await workInFlight(notice.child, notice.sinceMs, now);
+    if (inFlight === "yes") stale.push({ message: notice.message, reason: "it has work in flight" });
+    // A due notice about a child without a live watchdog still goes out.
+    else if (inFlight === "no" || notice.due) ready.push(notice);
+  }
+  return { stale, ready: ready.some(notice => notice.due) ? ready.map(notice => notice.message) : [] };
+}
+
+/** One message for all the notices: the original text for one child, otherwise a list with each child once. */
+export function mergeChildNotices(notices: OutboxMessage[]): string {
+  const latest = new Map<string, OutboxMessage>();
+  for (const message of notices) {
+    const child = childNoticeOf(message)!;
+    latest.set(`${child.repoPath}\0${child.id}`, message);
+  }
+  const messages = [...latest.values()];
+  if (messages.length === 1) return messages[0]!.message;
+
+  const children = messages.map(message => childNoticeOf(message)!);
+  const sentence = (state: ChildNotice["state"], one: string, many: string): string[] => {
+    const names = children.filter(child => child.state === state)
+      .map(child => child.reminder ? `${child.address} (${child.reminder})` : child.address);
+    return names.length ? [`${names.length} ${names.length === 1 ? one : many}: ${names.join(", ")}.`] : [];
+  };
+  return [
+    ...sentence("waiting", "subtask is waiting for input", "subtasks are waiting for input"),
+    ...sentence("complete", "subtask completed", "subtasks completed"),
+    ...(children.some(child => child.ackHint) ? ["`ib ack <id>` silences the reminders about a subtask."] : []),
+  ].join(" ");
+}

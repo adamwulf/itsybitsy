@@ -973,18 +973,31 @@ export function parseMoveLandedRequest(raw: Record<string, unknown>): MoveLanded
 export interface RetiredCopy { retired: boolean; detail: string }
 
 /**
+ * Beside the archive of a paused copy retired once it moved away: where it
+ * went, and the session the move carried. That session is counted where it
+ * went, so usage here leaves it out (`src/usage`).
+ */
+export const MOVED_RECORD = "moved.json";
+
+/**
  * Retire the paused copy of agent `id` of registered repo `repo` that a move
  * left here, once the agent landed on the other machine: an ordinary
  * retirement, whose archive stays here. Not one that is running again (it
  * was resumed meanwhile), nor one that is gone.
  */
-export async function retireMovedAgent(request: { repo: string; id: string }, deps: MoveAgentDeps): Promise<RetiredCopy> {
+export async function retireMovedAgent(request: { repo: string; id: string }, deps: MoveAgentDeps, movedTo: string): Promise<RetiredCopy> {
   const repo = await registeredRepo(deps, request.repo);
   const { agent } = await deps.resolveAgent(request.id, repo).catch(() => ({ agent: null }));
   if (!agent || agent.id !== request.id) return { retired: false, detail: `${request.id} is no longer here` };
   if (await deps.isRunning(agent).catch(() => true)) return { retired: false, detail: `${request.id} is running here again` };
-  const { result } = await deps.retire(agent).catch(err => ({ result: failed(err) }));
-  return result.ok ? { retired: true, detail: result.stdout.trim() } : { retired: false, detail: (result.stderr || result.stdout).trim() || "ib retire failed" };
+  const { result, archiveKey } = await deps.retire(agent).catch(err => ({ result: failed(err), archiveKey: null }));
+  if (!result.ok) return { retired: false, detail: (result.stderr || result.stdout).trim() || "ib retire failed" };
+  // Best effort: without it, usage here also counts the session it took with it.
+  if (archiveKey) {
+    const record = { version: 1, machine: movedTo, movedAt: new Date().toISOString(), sessionId: agent.meta.session_id || null };
+    await writeFile(join(runtimeNames.archiveDir(repo.path), archiveKey, MOVED_RECORD), JSON.stringify(record) + "\n").catch(() => {});
+  }
+  return { retired: true, detail: result.stdout.trim() };
 }
 
 /**

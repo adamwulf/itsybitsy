@@ -201,6 +201,26 @@ describe("ib usage scan", () => {
     }
   });
 
+  test("a session that moved away with its agent is left out here, and counts again once the agent is back", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const archive = join(repo, ".itsybitsy", "archive", "20261102-040000-agent");
+      await write(join(archive, "meta.json"), line({ id: "agent", session_id: sessionId, model: "claude:sonnet" }));
+      const native = join(fixture.home, ".claude", "projects", "checkout", `${sessionId}.jsonl`);
+      await write(native, line(claude("before-move", 9, repo)));
+      expect((await scan(fixture)).tokens.agent.output).toBe(9);
+      // Its copy here was retired once it moved: the session it took is counted where it went.
+      await write(join(archive, "moved.json"), line({ version: 1, machine: "laptop-b", movedAt: "2026-11-02T04:00:00Z", sessionId }));
+      expect((await scan(fixture)).tokens.agent.output).toBeNull();
+      // Moved back here (a round trip): its newest record here is the live agent, and the session counts.
+      await write(join(repo, ".itsybitsy", "agents", "agent", "meta.json"), line({ id: "agent", session_id: sessionId, model: "claude:sonnet", worktree: true }));
+      expect((await scan(fixture)).tokens.agent.output).toBe(9);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   test("applies agy date and counter corrections against retained copies", async () => {
     const fixture = await createCliFixture();
     try {

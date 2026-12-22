@@ -422,14 +422,19 @@ describe("moving an agent", () => {
     try {
       const { source } = await machines(dir);
       const paused = await depsFor(source, "laptop-a", join(dir, "claude-a"), { running: false });
-      expect(await retireMovedAgent({ repo: "app", id: "worker-1" }, paused.deps)).toEqual({ retired: true, detail: "Retired agent: worker-1" });
+      // The archive this retirement makes (the fixture names it): it records where the agent went.
+      const archive = join(runtimeNames.archiveDir(source), "20991231-000000-worker-1");
+      await mkdir(archive, { recursive: true });
+      expect(await retireMovedAgent({ repo: "app", id: "worker-1" }, paused.deps, "laptop-b")).toEqual({ retired: true, detail: "Retired agent: worker-1" });
       expect(paused.calls.steps).toEqual(["retire worker-1"]);
+      expect(JSON.parse(await readFile(join(archive, "moved.json"), "utf8")))
+        .toEqual({ version: 1, machine: "laptop-b", movedAt: expect.any(String), sessionId: SESSION });
       const resumed = await depsFor(source, "laptop-a", join(dir, "claude-a"));
-      expect(await retireMovedAgent({ repo: "app", id: "worker-1" }, resumed.deps)).toEqual({ retired: false, detail: "worker-1 is running here again" });
+      expect(await retireMovedAgent({ repo: "app", id: "worker-1" }, resumed.deps, "laptop-b")).toEqual({ retired: false, detail: "worker-1 is running here again" });
       expect(resumed.calls.steps).toEqual([]);
-      expect(await retireMovedAgent({ repo: "app", id: "worker-9" }, paused.deps)).toEqual({ retired: false, detail: "worker-9 is no longer here" });
+      expect(await retireMovedAgent({ repo: "app", id: "worker-9" }, paused.deps, "laptop-b")).toEqual({ retired: false, detail: "worker-9 is no longer here" });
       const failing = await depsFor(source, "laptop-a", join(dir, "claude-a"), { running: false, retireFails: "seal cleanup failed" });
-      expect(await retireMovedAgent({ repo: "app", id: "worker-1" }, failing.deps)).toEqual({ retired: false, detail: "seal cleanup failed" });
+      expect(await retireMovedAgent({ repo: "app", id: "worker-1" }, failing.deps, "laptop-b")).toEqual({ retired: false, detail: "seal cleanup failed" });
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
@@ -801,11 +806,11 @@ describe("moving an agent over the trusted link", () => {
       setTimer: clock.setTimer, now: clock.now, peerName: async () => { pairing.asked++; return pairing.name; },
       holdMove: () => { holds.taken++; return () => { holds.released++; }; },
       sentMove: pack => { sent.set(pack.archiveKey, pack); },
-      landedMove: async landed => {
+      landedMove: async (landed, machine) => {
         const pack = sent.get(landed.archiveKey);
         if (!pack || pack.repo !== landed.repo || pack.id !== landed.id) return { retired: false, detail: `this machine's ib watch did not send archive ${landed.archiveKey}` };
         sent.delete(landed.archiveKey);
-        return retireMovedAgent(landed, fixture.deps);
+        return retireMovedAgent(landed, fixture.deps, machine);
       },
       snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
       receiveMoveImport: (header, body, options, stillPaired, received, phaseDone, beat) =>

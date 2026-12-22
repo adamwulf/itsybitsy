@@ -4,9 +4,9 @@
  *
  * Every such notice starts a turn in the recipient. With several children
  * that pause and resume all the time, most of those turns had nothing to do.
- * So the recipient's watchdog leaves a notice in the queue for
- * CHILD_NOTICE_HOLD_MS, drops it when it no longer applies, and sends all the
- * remaining ones as one message.
+ * So the recipient's watchdog leaves a notice in the queue until it is due
+ * (CHILD_NOTICE_HOLD_MS, see reviewChildNotices for when that starts), drops it
+ * when it no longer applies, and sends all the remaining ones as one message.
  *
  * The recheck runs in the recipient's watchdog, which is not sandboxed. The
  * Stop hook makes the same work-in-flight checks when it queues the notice, but

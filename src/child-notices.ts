@@ -79,9 +79,10 @@ async function checkChild(child: ChildNotice): Promise<{ stale: string } | { sin
 }
 
 /**
- * Work in flight (SPEC §8.5.1) for a waiting child. "unknown" means that the
- * child's watchdog has not looked at the pane since the child began to wait,
- * so its last reading can miss a shell that the child has started since.
+ * Work in flight (SPEC §8.5.1) for a waiting child. "unknown" means that there
+ * is no usable reading of the child's pane: none at all, one that is no longer
+ * fresh, or one that can be from before the child began to wait and so can miss
+ * a shell started since.
  */
 async function workInFlight(child: ChildNotice, sinceMs: number, now: number): Promise<"yes" | "no" | "unknown"> {
   if (child.state !== "waiting") return "no";

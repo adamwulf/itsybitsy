@@ -98,7 +98,7 @@ import {
 import { isProcessPid, MAX_GIT_HEAD_CHARS, pathsProjection, type AgentProbe, type GitStatusProbe, type ProbeLights, type ProcessDetails } from "../agent-probe";
 import { isSafeCloneRelPath } from "../clone-repo";
 import { PairProtocolError, type PairCloseInfo, type PairConnection, type PairStream } from "./pairing";
-import { shortPeerId } from "./store";
+import { cleanPeerName, shortPeerId } from "./store";
 import { keepAllowedLinks, linkifyMessageUrls } from "../hyperlinks";
 import { expandTabs } from "../tmux-poller";
 import { stripAnsi } from "../parse-state";
@@ -2238,8 +2238,8 @@ export interface PeerResponderDeps {
   exportForMove?(request: MoveExportRequest, options: ExportOptions & { signal: AbortSignal }): Promise<ExportedAgent>;
   /** A `move-export`'s pack may have gone out whole (its FIN attempted): a `move-landed` for it retires the paused agent. */
   sentMove?(sent: MoveLandedRequest): void;
-  /** A pull of one of this machine's agents landed (`move-landed`): retire its paused copy here if this ib watch sent that archive. */
-  landedMove?(landed: MoveLandedRequest): Promise<RetiredCopy>;
+  /** A pull of one of this machine's agents landed on `machine` (`move-landed`): retire its paused copy here if this ib watch sent that archive. */
+  landedMove?(landed: MoveLandedRequest, machine: string): Promise<RetiredCopy>;
   /**
    * Hold one served move (`move-import`, `move-export`) until the returned
    * function is called, once its reply is written: quitting ib watch waits
@@ -2640,10 +2640,10 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
   // A pull that landed (SPEC §20.4 "Moving an agent"): the paused copy this
   // machine kept is retired, when this ib watch sent that archive.
   [MOVE_LANDED_OP]: {
-    answer: async (request, { deps }) => {
+    answer: async (request, { conn, deps, peerName }) => {
       const landed = parseMoveLandedRequest(request);
       if (!deps.landedMove) throw new Error("Moving agents is unavailable");
-      const copy = await deps.landedMove(landed);
+      const copy = await deps.landedMove(landed, cleanPeerName({ id: conn.remoteId, name: peerName }));
       return encodeJson({ op: MOVE_LANDED_OP, ok: true, retired: copy.retired, detail: sendDiagnostic(copy.detail) });
     },
     errorReason: cleanRemoteText,

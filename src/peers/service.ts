@@ -1378,7 +1378,7 @@ export class PeerService {
         void exported.cleanup();
       }
       // Landed there: the paused copy here is retired (its archive stays here).
-      const copy = await retireMovedAgent(wanted, deps);
+      const copy = await retireMovedAgent(wanted, deps, machine);
       return copy.retired ? landed : { ...landed, warnings: [...landed.warnings, copyLeft(wanted.id, null, copy)] };
     } catch (err) {
       if (this.shuttingDown || stoppedHere(err)) throw new Error(MOVE_AGENT_INTERRUPTED, { cause: err });
@@ -2032,14 +2032,14 @@ export class PeerService {
             receiveMoveImport(header, body, options, stillPaired, await this.deps.moveAgents!(), received, phaseDone, beat)),
           exportForMove: this.deps.moveAgents && (async (request, options) => exportForMove(request, await this.deps.moveAgents!(), options)),
           sentMove: sent => { this.sentMoves.set(sent.archiveKey, sent); },
-          landedMove: this.deps.moveAgents && (async landed => {
+          landedMove: this.deps.moveAgents && (async (landed, machine) => {
             const sent = this.sentMoves.get(landed.archiveKey);
             // Only a pack this ib watch sent, for that agent: never another copy of it.
             if (!sent || sent.repo !== landed.repo || sent.id !== landed.id) {
               return { retired: false, detail: `this machine's ib watch did not send archive ${landed.archiveKey} (restarted since?)` };
             }
             this.sentMoves.delete(landed.archiveKey);
-            const copy = await retireMovedAgent(landed, await this.deps.moveAgents!());
+            const copy = await retireMovedAgent(landed, await this.deps.moveAgents!(), machine);
             this.deps.log(copy.retired ? `peer link: retired ${landed.id} here: it landed on the paired machine (archive ${landed.archiveKey})`
               : `peer link: ${landed.id} landed on the paired machine; its paused copy here was not retired: ${singleLine(copy.detail)}`);
             return copy;

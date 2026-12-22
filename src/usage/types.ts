@@ -27,6 +27,12 @@ export interface AgentObservation {
   sessions: Partial<Record<Harness, string>>;
   transcriptSessionId?: string;
   sessionHistory?: { harness: Harness; id: string }[];
+  /**
+   * An archive of a copy retired once it moved to another machine
+   * (`moved.json`): where it went, and the session the move carried, which
+   * is counted there.
+   */
+  movedTo?: { machine: string; sessionId: string | null };
 }
 
 export interface SessionObservation {

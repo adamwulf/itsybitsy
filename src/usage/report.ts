@@ -601,6 +601,13 @@ async function readSessions(
   }
   for (const [path, count] of conflicts) warnings.push({ code: "conflicting-transcript-copy", path, count });
   reconcileCodexSessions(sessions, warnings);
+  // A session that moved away with its agent is counted where it went: here,
+  // where the agent's newest record is that move's archive, its events are
+  // left out. The session itself stays (its children are this machine's).
+  for (const agent of agents) {
+    const moved = agent.observations[0]?.agent.movedTo;
+    if (moved?.sessionId) sessions.get(JSON.stringify(["claude", moved.sessionId]))?.events.clear();
+  }
   return [...sessions.values()];
 }
 

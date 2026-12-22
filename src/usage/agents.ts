@@ -114,7 +114,7 @@ function folderTime(archiveKey: string): string | null {
 }
 
 export function parseAgent(
-  value: unknown, archiveKey: string | null, manifest: unknown, savedPrompt: string | null,
+  value: unknown, archiveKey: string | null, manifest: unknown, savedPrompt: string | null, moved: unknown = null,
 ): AgentObservation | null {
   const meta = asObject(value);
   const id = asString(meta?.id);
@@ -146,6 +146,9 @@ export function parseAgent(
   const reported = asString(asObject(meta.transcript)?.sessionId);
   const role = classifyRole(id, declaredType, worker);
   const task = role.role === "coordinator" ? null : assignmentRole(asString(meta.prompt) ?? savedPrompt);
+  const movedRecord = archiveKey ? asObject(moved) : null;
+  const movedMachine = asString(movedRecord?.machine);
+  const movedSession = asString(movedRecord?.sessionId);
   return {
     id, queueKey: asString(meta.queue_key), createdAt, archivedAt: manifestTime, archiveKey, archiveLocalTime,
     archiveTimeSource: manifestTime ? "manifest" : archiveLocalTime ? "folder" : null,
@@ -155,5 +158,6 @@ export function parseAgent(
     ...role,
     reviewWorkload: declaredType === "reviewer" ? { kind: "reviewer", source: "declared_type" } :
       task ? { kind: task, source: "assignment_inferred" } : undefined,
+    ...movedMachine && { movedTo: { machine: movedMachine, sessionId: movedSession && isValidSessionId(movedSession) ? movedSession : null } },
   };
 }

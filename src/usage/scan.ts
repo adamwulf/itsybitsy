@@ -95,6 +95,7 @@ async function scanAgent(
 ): Promise<AgentObservation | undefined> {
   const folder = dirname(row.path);
   const retirementPath = join(folder, "retirement.json");
+  const movedPath = join(folder, "moved.json");
   const promptPath = join(folder, "prompt.txt");
   let info: Stats;
   try {
@@ -106,7 +107,9 @@ async function scanAgent(
   }
   const metaVersion = fingerprint(info);
   const retirementVersion = archived ? await sidecarVersion(retirementPath) : "";
-  const sourceFingerprint = (promptVersion: string) => JSON.stringify([metaVersion, retirementVersion, promptVersion]);
+  // Written just after its archive, once its agent moved away: read with it.
+  const movedVersion = archived ? await sidecarVersion(movedPath) : "";
+  const sourceFingerprint = (promptVersion: string) => JSON.stringify([metaVersion, retirementVersion, promptVersion, movedVersion]);
   const promptVersion = row.uses_prompt ? await sidecarVersion(promptPath) : "";
   const retrySidecar = (JSON.parse(row.source_warnings) as Warning[]).some(item => item.code === "unreadable-sidecar");
   if (!options.rescan && row.status !== "unreadable" && row.parser_version === AGENT_PARSER_VERSION &&
@@ -135,7 +138,12 @@ async function scanAgent(
       sidecarWarnings.push({ code: "malformed-retirement", path: retirementPath });
     }
   }
-  const agent = parseAgent(meta, archived ? basename(folder) : null, manifest, prompt);
+  let moved: unknown = null;
+  const rawMoved = movedVersion ? await readSidecar(movedPath, sidecarWarnings) : null;
+  if (rawMoved !== null) {
+    try { moved = JSON.parse(rawMoved); } catch { sidecarWarnings.push({ code: "malformed-moved", path: movedPath }); }
+  }
+  const agent = parseAgent(meta, archived ? basename(folder) : null, manifest, prompt, moved);
   if (!agent) {
     failed(index, row, files, warnings, "unsupported-meta");
     return;

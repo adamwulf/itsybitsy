@@ -7,7 +7,7 @@ import type { AgentObservation, Diagnostics, Harness, UsageEvent } from "./types
 
 const SCHEMA_VERSION = 3;
 export const PARSER_VERSION = 3;
-export const AGENT_PARSER_VERSION = 4;
+export const AGENT_PARSER_VERSION = 5;
 
 export function sessionParserVersion(harness: Harness): number {
   return harness === "claude" ? 6 : 4;

@@ -5282,13 +5282,17 @@ export async function drainOutbox(
  * Detect whether a live watchdog is going to drain this agent's outbox. A
  * watchdog is "live" when meta.transient.json records a watchdog_pid that is
  * fresh (updated within TRANSIENT_FRESH_MS) and whose process is alive.
+ *
+ * A watchdog that exits normally records PID 0 and leaves updated_at_ms as it
+ * was, so the snapshot still looks fresh. PID 0 must be rejected before the
+ * probe: signal 0 to PID 0 reaches our own process group and always succeeds.
  */
 export async function hasLiveWatchdog(agentDir: string): Promise<boolean> {
   const transient = await readAgentTransient(agentDir);
   if (!transient) return false;
   const fresh = transient.updated_at_ms > 0 && Date.now() - transient.updated_at_ms < TRANSIENT_FRESH_MS;
   if (!fresh) return false;
-  return isPidAliveCtx.fn(transient.watchdog_pid);
+  return transient.watchdog_pid > 0 && isPidAliveCtx.fn(transient.watchdog_pid);
 }
 
 /**

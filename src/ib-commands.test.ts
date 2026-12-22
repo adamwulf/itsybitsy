@@ -1320,6 +1320,31 @@ describe("sendMessage outbox integration", () => {
     expect(spawnCalls.length).toBe(5);
   });
 
+  test("watchdog that exited normally (fresh transient, PID 0): delivers inline", async () => {
+    // On a normal exit the watchdog replaces its PID with 0, and the snapshot
+    // stays fresh for up to TRANSIENT_FRESH_MS. This uses the REAL liveness
+    // check on purpose: signal 0 to PID 0 reaches our own process group, so it
+    // always succeeds and once made the departed watchdog look alive.
+    const { writeAgentTransient } = await import("./agents");
+    await writeAgentTransient(agentDir, {
+      tmux_compacting: false,
+      tmux_rate_limited: false,
+      tmux_api_error: false, tmux_api_terms: false, tmux_api_safeguard: false,
+      has_background_tasks: false,
+      updated_at_ms: Date.now(),
+      watchdog_pid: 0,
+    });
+
+    const agent = _makeAgent({ id: "agent-abc", repoPath: tempDir, repoName: "r", state: "running" as AgentState });
+    const result = await sendMessage(agent, "hello", { cwd: "/" });
+
+    expect(result.ok).toBe(true);
+    // has-session + pane-mode probe + login-dialog screen read + send-keys + Enter.
+    expect(spawnCalls.length).toBe(5);
+    const { readOutbox } = await import("./outbox");
+    expect(await readOutbox(queueDir)).toEqual([]);
+  });
+
   test("failed delivery leaves the message enqueued (no loss)", async () => {
     // has-session fails → deliverMessage returns ok:false → message stays.
     setSendSpawnRunner((cmd: string[]) => {

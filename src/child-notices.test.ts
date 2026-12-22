@@ -11,6 +11,7 @@ import { agentOutboxDir, readOutbox, type ChildNotice, type OutboxMessage } from
 import { createCliFixture, type CliFixture } from "./test-cli-runner";
 import { makeAgent, makeSpawnResult } from "./test-utils";
 import {
+  clearAllAgentsCache,
   clearTrackers,
   COMPLETE_FALLBACK_DELAY_TICKS,
   INITIAL_NOTIFY_TICKS,
@@ -88,6 +89,7 @@ describe("child notices in a manager's queue", () => {
   beforeEach(async () => {
     cli = await createCliFixture();
     clearTrackers();
+    clearAllAgentsCache(); // it expires by the clock, which every test sets back
     setWatchdogCaptureTmux(async () => "");
     setUserHome(cli.home);
     at(0);
@@ -355,9 +357,13 @@ describe("child notices in a manager's queue", () => {
 
   test("waiting reminders are merged and keep their position in the schedule", async () => {
     const children = ["a", "b"].map(id => watched(id, "waiting"));
-    for (const { id } of children) await addChild(id, { state: "waiting" });
+    const waitingSince = START / 1000 - 240;
+    for (const { id } of children) await addChild(id, { state: "waiting", state_updated_at: waitingSince });
     await heartbeat("mgr");
     for (let i = 0; i < INITIAL_NOTIFY_TICKS; i++) await tick([manager, ...children]);
+    // The hold starts when a reminder is queued, not when the child stopped.
+    at(CHILD_NOTICE_HOLD_MS - 1);
+    await watchdogDrain();
     expect(typed).toEqual([]);
     at(CHILD_NOTICE_HOLD_MS);
     await watchdogDrain();
@@ -483,6 +489,24 @@ describe("child notices in a manager's queue", () => {
     await runWatchdog("mgr", 3);
     expect(typed).toEqual(["[sent by user]: hello"]);
     expect(await queued()).toEqual([waitingText("a")]);
+  });
+
+  test("a Codex completion goes out 30 s after the child finished, not after its notice was queued", async () => {
+    await addChild("c", { model: "codex:gpt-6.2-sol" });
+    await writeAgentState(dirOf("c"), "complete");
+    await heartbeat("mgr");
+    await runWatchdog("c", COMPLETE_FALLBACK_DELAY_TICKS, async poll => {
+      at(poll * POLL_INTERVAL_MS);
+      await heartbeat("mgr");
+    });
+    const [notice] = await readOutbox(queue);
+    expect(notice!.enqueuedAtMs).toBeGreaterThan(START);
+    at(CHILD_NOTICE_HOLD_MS - 1);
+    await watchdogDrain();
+    expect(typed).toEqual([]);
+    at(CHILD_NOTICE_HOLD_MS);
+    await watchdogDrain();
+    expect(typed).toEqual(["[sent by watchdog]: Your subtask c recently completed. Use `ib ack c` to silence future nudges."]);
   });
 
   test("a Codex child that runs and completes again between two polls is reported", async () => {

@@ -114,8 +114,14 @@ export async function reviewChildNotices(notices: OutboxMessage[], now: number):
       stale.push({ message, reason: result.stale });
       continue;
     }
-    // A child that resumed and stopped again starts a new hold.
-    const due = now - Math.max(message.enqueuedAtMs, result.sinceMs) >= CHILD_NOTICE_HOLD_MS;
+    // A child that resumed and stopped again starts a new hold. A completion
+    // counts from when the child finished: its fallback notice is queued up to
+    // 15s later, which must not be added to the hold. A waiting reminder is
+    // queued minutes after the child stopped, so it counts from then.
+    const start = child.state === "complete" && result.sinceMs > 0
+      ? result.sinceMs
+      : Math.max(message.enqueuedAtMs, result.sinceMs);
+    const due = now - start >= CHILD_NOTICE_HOLD_MS;
     current.push({ message, child, sinceMs: result.sinceMs, due });
   }
   if (!current.some(notice => notice.due)) return { stale, ready: [] };

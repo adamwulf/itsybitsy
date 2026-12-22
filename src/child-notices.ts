@@ -17,6 +17,7 @@
 import { dirname, join } from "path";
 import { currentAck, readAgentTransient, TRANSIENT_FRESH_MS } from "./agents";
 import type { ChildNotice, OutboxMessage } from "./outbox";
+import { canonicalRepoPath } from "./repo-identity";
 import * as runtimeNames from "./runtime-names";
 import { WATCHDOG_SENTINEL } from "./watchdog";
 
@@ -51,7 +52,8 @@ export interface ChildNoticeReview {
  */
 const deliveredCompletions = new Map<string, number>();
 
-const childKey = (child: ChildNotice) => `${child.repoPath}\0${child.id}`;
+/** The Stop hook and the child's watchdog can name a repo registered through a symlink differently. */
+const childKey = (child: ChildNotice) => `${canonicalRepoPath(child.repoPath)}\0${child.id}`;
 
 /** Call after the merged message for `notices` was delivered. */
 export function recordDelivered(notices: ReadyChildNotice[]): void {

@@ -3972,6 +3972,12 @@ describe("runPerAgentWatchdog", () => {
     let processIsCurrent = false;
     const staged: string[] = [];
     const submitted: string[] = [];
+    // A child's notice that becomes due together with the wakeup.
+    const childNotice = "Your subtask done just completed";
+    const childDir = join(repo, ".itsybitsy", "agents", "done");
+    mkdirSync(childDir, { recursive: true });
+    await Bun.write(join(childDir, "meta.json"), JSON.stringify({ id: "done", state: "complete", state_updated_at: 1 }));
+    const deliveries: string[] = [];
     const retireCommands: string[][] = [];
     setWatchdogAutoRetireSpawn(argv => {
       retireCommands.push(argv);
@@ -3991,8 +3997,10 @@ describe("runPerAgentWatchdog", () => {
         expect(cmd.at(-2)).toContain("#{==:#{pane_id},%17}");
         expect(cmd.at(-2)).toContain("#{==:#{pane_pid},777}");
         submitted.push(cmd.at(-1)!);
+        deliveries.push("wakeup");
         return makeSpawnResult(0, "ib-input-sent");
       }
+      if (cmd.includes("-l")) deliveries.push(cmd.at(-1)!);
       if (cmd.includes("list-panes")) return makeSpawnResult(0, "%18 778 0 0 0\n%17 777 0 0 0");
       if (cmd.includes("capture-pane")) {
         expect(cmd[cmd.indexOf("-t") + 1]).toBe("%17");
@@ -4022,6 +4030,10 @@ describe("runPerAgentWatchdog", () => {
         if (pollCount === 5) {
           await Bun.write(transcript, firstExitRollout + commandExit("88421", 0, "completed", 8500));
           composer = readyPane;
+          await enqueueOutbox(queueDir, {
+            message: childNotice, fromAgent: "@watchdog", raw: false, enqueuedAtMs: 1,
+            watchdogNotice: { child: { id: "done", repoPath: repo, state: "complete", address: "done" } },
+          });
         }
       } else {
         worktreeExists = false;
@@ -4031,6 +4043,8 @@ describe("runPerAgentWatchdog", () => {
       await runPerAgentWatchdog(target.id, repo);
       expect(staged).toEqual([`\x1b[200~[sent by watchdog]: Background command session 97885 ${outcome}. Background command session 88421 exited with code 0. Collect the results and continue your task.\x1b[201~\r`]);
       expect(submitted).toEqual([expect.stringMatching(/^paste-buffer -dr -b \S+ -t %17 /)]);
+      // The notice would discard the wakeup if it went first.
+      expect(deliveries).toEqual(["wakeup", `[sent by watchdog]: ${childNotice}`]);
       expect(retireCommands).toEqual([]);
       expect(await readOutbox(queueDir)).toEqual([]);
       expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("running");

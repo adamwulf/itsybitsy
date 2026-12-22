@@ -1087,7 +1087,7 @@ async function autoRetireIfRequested(agent: Agent, tracker: AgentTracker): Promi
  * Handler for "complete" state.
  *
  * Delayed FALLBACK notification to manager/spawner. Sets completionNotified
- * flag; cleared on resume (running only).
+ * flag; cleared on resume (running) and for a new completion (`completedAt`).
  *
  * The Claude Stop hook queues "just completed" for an active manager the moment
  * the agent completes (src/hooks/agent-status.ts). This handler covers what that
@@ -1162,9 +1162,9 @@ async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents:
       // No recipient — flag-set immediately so we don't retry forever.
       notified = true;
     }
-    // Only set the one-shot flag when delivery actually succeeded. A
-    // transient delivery failure must not silently swallow the
-    // completion notification — we want the next tick to retry.
+    // Only set the one-shot flag when the notice was accepted: queued, or
+    // delivered at once to a recipient without a live watchdog. After a
+    // transient failure we want the next tick to retry.
     if (notified) {
       tracker.completionNotified = true;
     }
@@ -1174,7 +1174,8 @@ async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents:
 /**
  * Handler for "running" state.
  * Resets counters (done by processAgents for all non-backoff states).
- * Only running clears completionNotified — matches ib bash (lines 14573-14578).
+ * Clears completionNotified — matches ib bash (lines 14573-14578). Of the other
+ * states, only a new completion does that too (handleComplete).
  */
 async function handleRunning(_agent: Agent, tracker: AgentTracker, _getAllAgents: GetAllAgents): Promise<void> {
   if (tracker.completionNotified) {

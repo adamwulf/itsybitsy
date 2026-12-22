@@ -5211,9 +5211,10 @@ export async function drainOutbox(
       if (opts?.holdChildNotices && batch.some(childNoticeOf)) {
         merged = await takeChildNotices(agent, dir, batch.filter(childNoticeOf), now);
         batch = batch.filter(message => !childNoticeOf(message));
-        // First in the batch: typing long messages before it takes seconds, in
-        // which a child can resume and make the notice wrong.
-        if (merged) batch.unshift(merged.message);
+        // Ahead of the other messages: typing long ones first takes seconds, in
+        // which a child can resume and make the notice wrong. But a Codex shell
+        // wakeup is discarded once any message has started a turn, so it stays first.
+        if (merged) batch.splice(batch.findLastIndex(message => message.codexShellWakeup) + 1, 0, merged.message);
       }
       if (!batch.length) break;
       // A message's submit key would answer this startup menu and the message

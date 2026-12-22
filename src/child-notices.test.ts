@@ -1,5 +1,6 @@
 import { test, expect, describe, beforeEach, afterEach, setSystemTime } from "bun:test";
-import { mkdir, rm } from "fs/promises";
+import { mkdir, mkdtemp, rm, symlink } from "fs/promises";
+import { tmpdir } from "os";
 import { join } from "path";
 import { readAgentMeta, writeAgentState, writeAgentTransient, type Agent } from "./agents";
 import { CHILD_NOTICE_HOLD_MS, mergeChildNotices } from "./child-notices";
@@ -18,7 +19,6 @@ import {
   resetPerAgentDrain,
   resetPerAgentExistsSync,
   resetPerAgentProbeTmuxPane,
-  resetPerAgentReadState,
   resetPerAgentSleep,
   resetPerAgentSpawnBroker,
   resetPerAgentVisibleCaptureTmux,
@@ -27,7 +27,6 @@ import {
   setPerAgentCaptureTmux,
   setPerAgentExistsSync,
   setPerAgentProbeTmuxPane,
-  setPerAgentReadState,
   setPerAgentSleep,
   setPerAgentSpawnBroker,
   setPerAgentVisibleCaptureTmux,
@@ -435,33 +434,56 @@ describe("child notices in a manager's queue", () => {
     expect(await queued()).toEqual([]);
   });
 
-  test("the watchdog loop holds child notices while it delivers other messages", async () => {
-    await addChild("a");
-    await stop("a");
-    await sendMessage(manager, "hello", { fromAgent: "", cwd: "/" });
+  /** Run the real watchdog process loop of `id` for `count` polls. */
+  async function runWatchdog(id: string, count: number, afterPoll: (poll: number) => Promise<void> = async () => {}) {
     let polls = 0;
-    setPerAgentExistsSync(() => polls < 3);
+    setPerAgentExistsSync(() => polls < count);
     setPerAgentCaptureTmux(async () => { polls++; return ""; });
     setPerAgentVisibleCaptureTmux(async () => "");
     setPerAgentProbeTmuxPane(async () => ({ status: "live" }));
-    setPerAgentReadState(async () => "running");
-    setPerAgentSleep(async () => {});
+    setPerAgentSleep(() => afterPoll(polls));
     setPerAgentSpawnBroker({ setup: async () => null, process: async () => {} });
     try {
-      await runPerAgentWatchdog("mgr", repo);
-      expect(polls).toBe(3);
-      expect(typed).toEqual(["[sent by user]: hello"]);
-      expect(await queued()).toEqual([waitingText("a")]);
+      await runPerAgentWatchdog(id, repo);
+      expect(polls).toBe(count);
     } finally {
       resetPerAgentExistsSync();
       resetPerAgentCaptureTmux();
       resetPerAgentVisibleCaptureTmux();
       resetPerAgentProbeTmuxPane();
-      resetPerAgentReadState();
       resetPerAgentSleep();
       resetPerAgentSpawnBroker();
       resetPerAgentDrain();
     }
+  }
+
+  test("the watchdog loop holds child notices while it delivers other messages", async () => {
+    await addChild("a");
+    await stop("a");
+    await sendMessage(manager, "hello", { fromAgent: "", cwd: "/" });
+    await runWatchdog("mgr", 3);
+    expect(typed).toEqual(["[sent by user]: hello"]);
+    expect(await queued()).toEqual([waitingText("a")]);
+  });
+
+  test("a Codex child that runs and completes again between two polls is reported", async () => {
+    await addChild("c", { model: "codex:gpt-6.2-sol" });
+    await writeAgentState(dirOf("c"), "complete");
+    await heartbeat("mgr");
+    await runWatchdog("c", 2 * COMPLETE_FALLBACK_DELAY_TICKS, async poll => {
+      if (poll !== COMPLETE_FALLBACK_DELAY_TICKS) return;
+      expect(await queued()).toHaveLength(1);
+      // The manager's watchdog sees the child running. The child's own never does.
+      await writeAgentState(dirOf("c"), "running");
+      await watchdogDrain();
+      expect(await queued()).toEqual([]);
+      at(4_000);
+      await writeAgentState(dirOf("c"), "complete");
+    });
+    expect(await queued()).toHaveLength(1);
+    at(4_000 + CHILD_NOTICE_HOLD_MS);
+    await watchdogDrain();
+    expect(typed).toEqual(["[sent by watchdog]: Your subtask c recently completed. Use `ib ack c` to silence future nudges."]);
   });
 
   test("a record with an invalid child is an ordinary message", async () => {
@@ -495,6 +517,20 @@ describe("mergeChildNotices", () => {
       notice({ id: "d", state: "complete" }),
     ])).toBe("2 subtasks are waiting for input: a (reminder 1/5), @other/b (reminder 2/5). 2 subtasks completed: c, d. "
       + "Use `ib ack <agent-id>` to silence future nudges.");
+  });
+
+  test("a repo path through a symlink is the same child", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ib-child-notices-"));
+    try {
+      await mkdir(join(dir, "repo"));
+      await symlink(join(dir, "repo"), join(dir, "link"));
+      expect(mergeChildNotices([
+        notice({ id: "a", state: "complete", repoPath: join(dir, "repo") }, "first"),
+        notice({ id: "a", state: "complete", repoPath: join(dir, "link") }, "second"),
+      ])).toBe("second");
+    } finally {
+      await rm(dir, { recursive: true });
+    }
   });
 
   test("agents with the same id in two repos stay separate", () => {

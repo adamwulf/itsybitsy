@@ -50,8 +50,8 @@ describe("child notices in a manager's queue", () => {
 
   const at = (ms: number) => { setSystemTime(START + ms); };
   const dirOf = (id: string) => join(repo, ".itsybitsy", "agents", id);
-  const heartbeat = (id: string, shells = false) => writeAgentTransient(dirOf(id), {
-    watchdog_pid: process.pid, updated_at_ms: Date.now(), has_background_tasks: shells,
+  const heartbeat = (id: string, shells = false, watchdogPid = process.pid) => writeAgentTransient(dirOf(id), {
+    watchdog_pid: watchdogPid, updated_at_ms: Date.now(), has_background_tasks: shells,
     tmux_compacting: false, tmux_rate_limited: false, tmux_api_error: false,
     tmux_api_terms: false, tmux_api_safeguard: false,
   });
@@ -260,6 +260,15 @@ describe("child notices in a manager's queue", () => {
       await watchdogDrain();
       expect(typed).toEqual([]);
       expect(await queued()).toEqual([]);
+    });
+
+    test("a reading from a watchdog that has died is not used", async () => {
+      await addChild("builder");
+      await stop("builder");
+      at(CHILD_NOTICE_HOLD_MS);
+      await heartbeat("builder", true, 2147483647);
+      await watchdogDrain();
+      expect(typed).toEqual([`[sent by watchdog]: ${waitingText("builder")}`]);
     });
 
     test("a complete child is reported whatever its pane shows", async () => {

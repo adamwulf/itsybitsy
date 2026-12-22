@@ -15,7 +15,7 @@
  */
 
 import { dirname, join } from "path";
-import { currentAck, readAgentTransient, TRANSIENT_FRESH_MS } from "./agents";
+import { currentAck, isPidAliveCtx, readAgentTransient, TRANSIENT_FRESH_MS } from "./agents";
 import type { ChildNotice, OutboxMessage } from "./outbox";
 import { canonicalRepoPath } from "./repo-identity";
 import * as runtimeNames from "./runtime-names";
@@ -81,8 +81,8 @@ async function checkChild(child: ChildNotice): Promise<{ stale: string } | { sin
 /**
  * Work in flight (SPEC §8.5.1) for a waiting child. "unknown" means that there
  * is no usable reading of the child's pane: none at all, one that is no longer
- * fresh, or one that can be from before the child began to wait and so can miss
- * a shell started since.
+ * fresh or whose watchdog has died, or one that can be from before the child
+ * began to wait and so can miss a shell started since.
  */
 async function workInFlight(child: ChildNotice, sinceMs: number, now: number): Promise<"yes" | "no" | "unknown"> {
   if (child.state !== "waiting") return "no";
@@ -90,8 +90,11 @@ async function workInFlight(child: ChildNotice, sinceMs: number, now: number): P
   const { hasActiveChildren } = await import("./hooks/agent-status");
   if (await hasActiveChildren(child.id, dirname(agentDir))) return "yes";
   const transient = await readAgentTransient(agentDir);
+  if (!transient || now - transient.updated_at_ms >= TRANSIENT_FRESH_MS) return "unknown";
+  // Without its watchdog the child gets no reminders, so a wrong drop would be final.
+  if (!isPidAliveCtx.fn(transient.watchdog_pid)) return "unknown";
   // state_updated_at is in whole seconds, and the capture is a little older than updated_at_ms.
-  if (!transient || now - transient.updated_at_ms >= TRANSIENT_FRESH_MS || transient.updated_at_ms < sinceMs + 2000) return "unknown";
+  if (transient.updated_at_ms < sinceMs + 2000) return "unknown";
   return transient.has_background_tasks ? "yes" : "no";
 }
 

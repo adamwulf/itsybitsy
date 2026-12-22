@@ -13,7 +13,7 @@ import { captureTmuxOutput } from "../tmux-poller";
 import { isValidAgentId, isValidTmuxSession } from "../validation";
 import { writeAgentState, hasBackgroundTasks, isRecentlyCreated, currentAck, readAgentAck } from "../agents";
 import type { MetaState } from "../agents";
-import { notificationAckGuard, WATCHDOG_SENTINEL } from "../watchdog";
+import { notificationAckGuard, WATCHDOG_SENTINEL, withAckHint } from "../watchdog";
 import { resolveBoundHookAgent } from "./agent-context";
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -169,7 +169,7 @@ export async function processStopHook(
       return {
         state,
         action: "notify_manager",
-        message: `Your subtask ${agentId} just completed`,
+        message: withAckHint(`Your subtask ${agentId} just completed`, agentId),
       };
     }
 
@@ -230,7 +230,7 @@ export async function processStopHook(
       return {
         state,
         action: "notify_manager",
-        message: `Your subtask ${agentId} is now waiting for input`,
+        message: withAckHint(`Your subtask ${agentId} is now waiting for input`, agentId),
       };
     }
 
@@ -624,11 +624,14 @@ export async function executeResultActions(
           await ackSuppressed(agentDir, ack.state, ack.by);
           return true;
         });
-        await sendMessage(managerAgent, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/", queueGuard, watchdogNotice: {} });
-        // The drainer writes running on delivery. Gemini can hit quota after enqueue.
-        if (!queueGuard.signal.aborted && metadataCliOrClaude(managerAgent.meta.model) !== "agy") {
-          await writeAgentState(join(agentsDir, managerId), "running");
-        }
+        // The manager's watchdog holds the notice, and drops it if this agent
+        // resumes first (SPEC §8.5.3). So the manager is not running yet:
+        // delivery writes its state.
+        const { state } = result;
+        const child = state === "waiting" || state === "complete"
+          ? { id: agentId, repoPath, state, address: agentId, ackHint: true } as const
+          : undefined;
+        await sendMessage(managerAgent, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/", queueGuard, watchdogNotice: { child } });
       }
     }
   }

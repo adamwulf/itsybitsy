@@ -11,6 +11,7 @@ import { saveRegistry } from "./registry";
 import { setCoordinatorHome, resetCoordinatorHome } from "./coordinator";
 import { claudeUsageFromRecord, readClaudeUsage, recordClaudeRateLimits, type ClaudeRateLimits } from "./claude-rate-limits";
 import { acquireOutboxLock, releaseOutboxLock, agentOutboxDir, enqueueOutbox, outboxLockPath, OUTBOX_FILENAME, readOutbox } from "./outbox";
+import { CHILD_NOTICE_HOLD_MS } from "./child-notices";
 import * as fileLock from "./file-lock";
 import { resetWatchLogPath, setWatchLogPath } from "./watch-log";
 import { makeAgent, makeSpawnResult, waitFor } from "./test-utils";
@@ -1093,11 +1094,11 @@ describe("watchdog", () => {
       // Each notice names the `ib ack` that silences it, addressed as its recipient sees the child.
       expect(countSendKeysWithText(
         spawnMock,
-        "Your subtask a1 recently started waiting for input (reminder 1/5). `ib ack a1` to silence this reminder.",
+        "Your subtask a1 recently started waiting for input (reminder 1/5). Use `ib ack a1` to silence future nudges.",
       )).toBe(1);
       expect(countSendKeysWithText(
         spawnMock,
-        "Agent @Source/a1 you spawned recently started waiting for input (reminder 1/5). `ib ack @Source/a1` to silence this reminder.",
+        "Agent @Source/a1 you spawned recently started waiting for input (reminder 1/5). Use `ib ack @Source/a1` to silence future nudges.",
       )).toBe(1);
     });
 
@@ -1160,7 +1161,7 @@ describe("watchdog", () => {
       expect(countSendKeysWithText(spawnMock, "Your subtask a1 recently completed")).toBeGreaterThan(0);
       expect(countSendKeysWithText(
         spawnMock,
-        "Your subtask a1 recently completed. `ib ack a1` to silence this reminder.",
+        "Your subtask a1 recently completed. Use `ib ack a1` to silence future nudges.",
       )).toBeGreaterThan(0);
       expect(countSendKeysWithText(spawnMock, "you spawned recently completed")).toBe(0);
     });
@@ -1180,7 +1181,7 @@ describe("watchdog", () => {
       expect(countSendKeysWithText(spawnMock, "@Source/a1 you spawned recently completed")).toBeGreaterThan(0);
       expect(countSendKeysWithText(
         spawnMock,
-        "Agent @Source/a1 you spawned recently completed. `ib ack @Source/a1` to silence this reminder.",
+        "Agent @Source/a1 you spawned recently completed. Use `ib ack @Source/a1` to silence future nudges.",
       )).toBeGreaterThan(0);
     });
 
@@ -1775,8 +1776,8 @@ describe("watchdog", () => {
       expect(INITIAL_NOTIFY_TICKS).toBe(48);
     });
 
-    test("COMPLETE_FALLBACK_DELAY_TICKS remains 6 (30s at 5s/tick)", () => {
-      expect(COMPLETE_FALLBACK_DELAY_TICKS).toBe(6);
+    test("the completion fallback is queued well before a held Stop-hook notice is due", () => {
+      expect(COMPLETE_FALLBACK_DELAY_TICKS * POLL_INTERVAL_MS).toBeLessThanOrEqual(CHILD_NOTICE_HOLD_MS / 2);
     });
 
     test("MAX_NOTIFY_TICKS is 768 (64 minutes at 5s/tick)", () => {
@@ -2106,7 +2107,7 @@ describe("watchdog", () => {
       expect(getTracker("w1").completionNotified).toBe(false);
     });
 
-    test("re-arm: a complete → running → complete flip between polls re-arms the 30s fallback", async () => {
+    test("re-arm: a complete → running → complete flip between polls re-arms the 15s fallback", async () => {
       const agents = [agent("mgr", "running"), agent("w1", "complete", "mgr")];
       // Episode 1: the fallback fires, then the manager acks.
       for (let i = 0; i < COMPLETE_FALLBACK_DELAY_TICKS; i++) await tick(agents);
@@ -2119,6 +2120,20 @@ describe("watchdog", () => {
       for (let i = 0; i < COMPLETE_FALLBACK_DELAY_TICKS - 1; i++) await tick(agents);
       expect(sends("recently completed")).toBe(1);
       await tick(agents);
+      expect(sends("recently completed")).toBe(2);
+    });
+
+    test("without an ack, a new completion between polls gets its own fallback", async () => {
+      const w1 = agent("w1", "complete", "mgr");
+      w1.meta.state_updated_at = 100;
+      const agents = [agent("mgr", "running"), w1];
+      for (let i = 0; i < COMPLETE_FALLBACK_DELAY_TICKS * 2; i++) await tick(agents);
+      expect(sends("recently completed")).toBe(1);
+
+      w1.meta.state_updated_at = 104;
+      for (let i = 0; i < COMPLETE_FALLBACK_DELAY_TICKS - 1; i++) await tick(agents);
+      expect(sends("recently completed")).toBe(1);
+      for (let i = 0; i < COMPLETE_FALLBACK_DELAY_TICKS; i++) await tick(agents);
       expect(sends("recently completed")).toBe(2);
     });
 
@@ -3957,6 +3972,12 @@ describe("runPerAgentWatchdog", () => {
     let processIsCurrent = false;
     const staged: string[] = [];
     const submitted: string[] = [];
+    // A child's notice that becomes due together with the wakeup.
+    const childNotice = "Your subtask done just completed";
+    const childDir = join(repo, ".itsybitsy", "agents", "done");
+    mkdirSync(childDir, { recursive: true });
+    await Bun.write(join(childDir, "meta.json"), JSON.stringify({ id: "done", state: "complete", state_updated_at: 1 }));
+    const deliveries: string[] = [];
     const retireCommands: string[][] = [];
     setWatchdogAutoRetireSpawn(argv => {
       retireCommands.push(argv);
@@ -3976,8 +3997,10 @@ describe("runPerAgentWatchdog", () => {
         expect(cmd.at(-2)).toContain("#{==:#{pane_id},%17}");
         expect(cmd.at(-2)).toContain("#{==:#{pane_pid},777}");
         submitted.push(cmd.at(-1)!);
+        deliveries.push("wakeup");
         return makeSpawnResult(0, "ib-input-sent");
       }
+      if (cmd.includes("-l")) deliveries.push(cmd.at(-1)!);
       if (cmd.includes("list-panes")) return makeSpawnResult(0, "%18 778 0 0 0\n%17 777 0 0 0");
       if (cmd.includes("capture-pane")) {
         expect(cmd[cmd.indexOf("-t") + 1]).toBe("%17");
@@ -4007,6 +4030,16 @@ describe("runPerAgentWatchdog", () => {
         if (pollCount === 5) {
           await Bun.write(transcript, firstExitRollout + commandExit("88421", 0, "completed", 8500));
           composer = readyPane;
+          // As if "hello" was scheduled before the wakeup and is due now.
+          const records = [
+            { id: "scheduled", message: "hello", fromAgent: "", raw: false, enqueuedAtMs: 1, deliverAtMs: 1 },
+            ...await readOutbox(queueDir),
+            {
+              id: "notice", message: childNotice, fromAgent: "@watchdog", raw: false, enqueuedAtMs: 1,
+              watchdogNotice: { child: { id: "done", repoPath: repo, state: "complete", address: "done" } },
+            },
+          ];
+          await Bun.write(join(queueDir, OUTBOX_FILENAME), records.map(entry => JSON.stringify(entry)).join("\n") + "\n");
         }
       } else {
         worktreeExists = false;
@@ -4016,6 +4049,8 @@ describe("runPerAgentWatchdog", () => {
       await runPerAgentWatchdog(target.id, repo);
       expect(staged).toEqual([`\x1b[200~[sent by watchdog]: Background command session 97885 ${outcome}. Background command session 88421 exited with code 0. Collect the results and continue your task.\x1b[201~\r`]);
       expect(submitted).toEqual([expect.stringMatching(/^paste-buffer -dr -b \S+ -t %17 /)]);
+      // Any message that went before the wakeup would discard it.
+      expect(deliveries).toEqual(["wakeup", `[sent by watchdog]: ${childNotice}`, "[sent by user]: hello"]);
       expect(retireCommands).toEqual([]);
       expect(await readOutbox(queueDir)).toEqual([]);
       expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("running");
@@ -5252,9 +5287,9 @@ describe("runPerAgentWatchdog — ib ack", () => {
     await runPerAgentWatchdog("agent-test1", "/tmp/test");
 
     expect([...ackDirs]).toEqual(["/tmp/test/.itsybitsy/agents/agent-test1"]);
-    // Polls 1-8 are acked (well past the 6-poll delay) and send nothing. Poll 9
-    // re-arms the countdown, so the fallback fires on its 6th poll: poll 14.
-    expect(deliveries).toEqual([{ poll: 14, target: "=tmux-new-mgr:" }]);
+    // Polls 1-8 are acked (well past the fallback delay) and send nothing. Poll 9
+    // re-arms the countdown and counts as its first poll.
+    expect(deliveries).toEqual([{ poll: 8 + COMPLETE_FALLBACK_DELAY_TICKS, target: "=tmux-new-mgr:" }]);
   });
 });
 

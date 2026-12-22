@@ -370,7 +370,7 @@ describe("manager notification", () => {
     );
     expect(result.state).toBe("complete");
     expect(result.action).toBe("notify_manager");
-    expect(result.message).toContain("just completed");
+    expect(result.message).toBe(`Your subtask ${ctx.agentId} just completed. Use \`ib ack ${ctx.agentId}\` to silence future nudges.`);
     expect(result.message).not.toContain("[hook]");
   });
 
@@ -1167,7 +1167,7 @@ describe("executeResultActions — recipient state propagation", () => {
     expect(managerMeta.state).toBe("waiting");
     const queued = await readOutbox(agentOutboxDir({ id: "manager-001", meta: null }));
     expect(queued.at(-1)?.watchdogNotice?.child).toEqual({
-      id: ctx.agentId, repoPath: dirname(dirname(ctx.agentsDir)), state: "complete", address: ctx.agentId,
+      id: ctx.agentId, repoPath: dirname(dirname(ctx.agentsDir)), state: "complete", address: ctx.agentId, ackHint: true,
     });
 
     // Agent's own state is NOT touched by executeResultActions (notify_manager
@@ -1813,7 +1813,7 @@ describe("processStopHook — ib ack suppression", () => {
       captureOutput: async () => null,
     });
     expect(waitingAgain.action).toBe("notify_manager");
-    expect(waitingAgain.message).toContain("is now waiting for input");
+    expect(waitingAgain.message).toContain("is now waiting for input. Use `ib ack ");
   });
 
   test("an ack written by a previous manager does not suppress the current manager's notice", async () => {

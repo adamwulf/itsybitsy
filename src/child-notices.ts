@@ -115,6 +115,6 @@ export function mergeChildNotices(notices: OutboxMessage[]): string {
   return [
     ...sentence("waiting", "subtask is waiting for input", "subtasks are waiting for input"),
     ...sentence("complete", "subtask completed", "subtasks completed"),
-    ...(children.some(child => child.ackHint) ? ["`ib ack <id>` silences the reminders about a subtask."] : []),
+    ...(children.some(child => child.ackHint) ? ["Use `ib ack <agent-id>` to silence future nudges."] : []),
   ].join(" ");
 }

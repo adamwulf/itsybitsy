@@ -1094,11 +1094,11 @@ describe("watchdog", () => {
       // Each notice names the `ib ack` that silences it, addressed as its recipient sees the child.
       expect(countSendKeysWithText(
         spawnMock,
-        "Your subtask a1 recently started waiting for input (reminder 1/5). `ib ack a1` to silence this reminder.",
+        "Your subtask a1 recently started waiting for input (reminder 1/5). Use `ib ack a1` to silence future nudges.",
       )).toBe(1);
       expect(countSendKeysWithText(
         spawnMock,
-        "Agent @Source/a1 you spawned recently started waiting for input (reminder 1/5). `ib ack @Source/a1` to silence this reminder.",
+        "Agent @Source/a1 you spawned recently started waiting for input (reminder 1/5). Use `ib ack @Source/a1` to silence future nudges.",
       )).toBe(1);
     });
 
@@ -1161,7 +1161,7 @@ describe("watchdog", () => {
       expect(countSendKeysWithText(spawnMock, "Your subtask a1 recently completed")).toBeGreaterThan(0);
       expect(countSendKeysWithText(
         spawnMock,
-        "Your subtask a1 recently completed. `ib ack a1` to silence this reminder.",
+        "Your subtask a1 recently completed. Use `ib ack a1` to silence future nudges.",
       )).toBeGreaterThan(0);
       expect(countSendKeysWithText(spawnMock, "you spawned recently completed")).toBe(0);
     });
@@ -1181,7 +1181,7 @@ describe("watchdog", () => {
       expect(countSendKeysWithText(spawnMock, "@Source/a1 you spawned recently completed")).toBeGreaterThan(0);
       expect(countSendKeysWithText(
         spawnMock,
-        "Agent @Source/a1 you spawned recently completed. `ib ack @Source/a1` to silence this reminder.",
+        "Agent @Source/a1 you spawned recently completed. Use `ib ack @Source/a1` to silence future nudges.",
       )).toBeGreaterThan(0);
     });
 

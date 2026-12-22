@@ -13,7 +13,7 @@ import { captureTmuxOutput } from "../tmux-poller";
 import { isValidAgentId, isValidTmuxSession } from "../validation";
 import { writeAgentState, hasBackgroundTasks, isRecentlyCreated, currentAck, readAgentAck } from "../agents";
 import type { MetaState } from "../agents";
-import { notificationAckGuard, WATCHDOG_SENTINEL } from "../watchdog";
+import { notificationAckGuard, WATCHDOG_SENTINEL, withAckHint } from "../watchdog";
 import { resolveBoundHookAgent } from "./agent-context";
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -169,7 +169,7 @@ export async function processStopHook(
       return {
         state,
         action: "notify_manager",
-        message: `Your subtask ${agentId} just completed`,
+        message: withAckHint(`Your subtask ${agentId} just completed`, agentId),
       };
     }
 
@@ -230,7 +230,7 @@ export async function processStopHook(
       return {
         state,
         action: "notify_manager",
-        message: `Your subtask ${agentId} is now waiting for input`,
+        message: withAckHint(`Your subtask ${agentId} is now waiting for input`, agentId),
       };
     }
 
@@ -629,7 +629,7 @@ export async function executeResultActions(
         // delivery writes its state.
         const { state } = result;
         const child = state === "waiting" || state === "complete"
-          ? { id: agentId, repoPath, state, address: agentId } as const
+          ? { id: agentId, repoPath, state, address: agentId, ackHint: true } as const
           : undefined;
         await sendMessage(managerAgent, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/", queueGuard, watchdogNotice: { child } });
       }

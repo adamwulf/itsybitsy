@@ -451,8 +451,8 @@ function spawnerChildTarget(agent: Agent, allAgents: Agent[]): string | null {
  * §8.5.2). Agent IDs and registry names need no shell quoting. With no
  * resolvable target the notice is left as it is.
  */
-function withAckHint(notice: string, target: string | null): string {
-  return target ? `${notice}. \`ib ack ${target}\` to silence this reminder.` : notice;
+export function withAckHint(notice: string, target: string | null): string {
+  return target ? `${notice}. Use \`ib ack ${target}\` to silence future nudges.` : notice;
 }
 
 function findAgent(agents: Agent[], id: string, repoPath: string | null): Agent | undefined {

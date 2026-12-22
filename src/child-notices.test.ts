@@ -3,7 +3,7 @@ import { mkdir, rm } from "fs/promises";
 import { join } from "path";
 import { readAgentMeta, writeAgentState, writeAgentTransient, type Agent } from "./agents";
 import { CHILD_NOTICE_HOLD_MS, mergeChildNotices } from "./child-notices";
-import { executeResultActions } from "./hooks/agent-status";
+import { executeResultActions, processStopHook } from "./hooks/agent-status";
 import { setUserHome, resetUserHome } from "./home";
 import { drainOutbox, sendMessage, setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
 import { agentOutboxDir, readOutbox, type ChildNotice, type OutboxMessage } from "./outbox";
@@ -65,12 +65,18 @@ describe("child notices in a manager's queue", () => {
     await cli.addAgent(repo, id, { manager: "mgr", state: "running", created_epoch: 1, ...meta });
   }
 
-  /** The child ends a turn: its real Stop hook action runs, with the manager's watchdog alive. */
-  async function stop(id: string, state: "waiting" | "complete" = "waiting") {
-    await writeAgentState(dirOf(id), state);
-    await heartbeat("mgr");
-    const message = state === "waiting" ? `Your subtask ${id} is now waiting for input` : `Your subtask ${id} just completed`;
-    await executeResultActions({ state, action: "notify_manager", message }, dirOf(id), join(repo, ".itsybitsy", "agents"));
+  const waitingText = (id: string) => `Your subtask ${id} is now waiting for input. Use \`ib ack ${id}\` to silence future nudges.`;
+  const completeText = (id: string) => `Your subtask ${id} just completed. Use \`ib ack ${id}\` to silence future nudges.`;
+
+  /** The child ends a turn: its Stop hook runs, by default with the manager's watchdog alive. */
+  async function stop(id: string, state: "waiting" | "complete" = "waiting", managerAlive = true) {
+    if (managerAlive) await heartbeat("mgr");
+    const agentsDir = join(repo, ".itsybitsy", "agents");
+    // No pane capture, as in a sandboxed agent that cannot reach tmux.
+    const result = await processStopHook(id, state === "waiting" ? "WAITING" : "I HAVE COMPLETED THE GOAL", dirOf(id), agentsDir, {
+      captureOutput: async () => null, checkGitStatus: async () => "",
+    });
+    await executeResultActions(result, dirOf(id), agentsDir);
   }
 
   /** The agent as its own watchdog sees it. */
@@ -125,7 +131,8 @@ describe("child notices in a manager's queue", () => {
     at(CHILD_NOTICE_HOLD_MS);
     for (const id of ["a", "b", "c"]) await heartbeat(id);
     await watchdogDrain();
-    expect(typed).toEqual(["[sent by watchdog]: 2 subtasks are waiting for input: a, b. 1 subtask completed: c."]);
+    expect(typed).toEqual(["[sent by watchdog]: 2 subtasks are waiting for input: a, b. 1 subtask completed: c. "
+      + "Use `ib ack <agent-id>` to silence future nudges."]);
     expect(await queued()).toEqual([]);
 
     at(10 * CHILD_NOTICE_HOLD_MS);
@@ -140,7 +147,7 @@ describe("child notices in a manager's queue", () => {
     await sendMessage(manager, "hello", { fromAgent: "", cwd: "/" });
     await watchdogDrain();
     expect(typed).toEqual(["[sent by agent a]: need a decision", "[sent by user]: hello"]);
-    expect(await queued()).toEqual(["Your subtask a is now waiting for input"]);
+    expect(await queued()).toEqual([waitingText("a")]);
   });
 
   test("queueing leaves the manager's state alone, and delivery sets it to running", async () => {
@@ -151,7 +158,7 @@ describe("child notices in a manager's queue", () => {
     expect(await state()).toBe("waiting");
     at(CHILD_NOTICE_HOLD_MS);
     await watchdogDrain();
-    expect(typed).toEqual(["[sent by watchdog]: Your subtask a is now waiting for input"]);
+    expect(typed).toEqual([`[sent by watchdog]: ${waitingText("a")}`]);
     expect(await state()).toBe("running");
   });
 
@@ -194,7 +201,7 @@ describe("child notices in a manager's queue", () => {
     await rm(dirOf("closed"), { recursive: true });
     at(CHILD_NOTICE_HOLD_MS);
     await watchdogDrain();
-    expect(typed).toEqual(["[sent by watchdog]: Your subtask a just completed"]);
+    expect(typed).toEqual([`[sent by watchdog]: ${completeText("a")}`]);
     expect(await queued()).toEqual([]);
     expect(await managerLog()).toContain("notice about acked: it is acknowledged");
     expect(await managerLog()).toContain("notice about closed: it is closed");
@@ -214,8 +221,8 @@ describe("child notices in a manager's queue", () => {
 
     test("a waiting child with a running child of its own is dropped", async () => {
       await addChild("lead");
-      await cli.addAgent(repo, "grandchild", { manager: "lead", state: "running", created_epoch: 1 });
       await stop("lead");
+      await cli.addAgent(repo, "grandchild", { manager: "lead", state: "running", created_epoch: 1 });
       at(CHILD_NOTICE_HOLD_MS);
       await heartbeat("lead");
       await watchdogDrain();
@@ -229,7 +236,7 @@ describe("child notices in a manager's queue", () => {
       at(CHILD_NOTICE_HOLD_MS);
       await heartbeat("a", true);
       await watchdogDrain();
-      expect(typed).toEqual(["[sent by watchdog]: Your subtask a just completed"]);
+      expect(typed).toEqual([`[sent by watchdog]: ${completeText("a")}`]);
     });
 
     test("a reading from before the child began to wait is not used", async () => {
@@ -241,8 +248,8 @@ describe("child notices in a manager's queue", () => {
       at(CHILD_NOTICE_HOLD_MS);
       await heartbeat("a");
       await watchdogDrain();
-      expect(typed).toEqual(["[sent by watchdog]: Your subtask a is now waiting for input"]);
-      expect(await queued()).toEqual(["Your subtask b is now waiting for input"]);
+      expect(typed).toEqual([`[sent by watchdog]: ${waitingText("a")}`]);
+      expect(await queued()).toEqual([waitingText("b")]);
 
       // Due by now. With no newer reading at all, the notice still goes out.
       at(2 * CHILD_NOTICE_HOLD_MS);
@@ -265,7 +272,7 @@ describe("child notices in a manager's queue", () => {
     expect(await queued()).toHaveLength(2);
     at(CHILD_NOTICE_HOLD_MS);
     await watchdogDrain();
-    expect(typed).toEqual(["[sent by watchdog]: Your subtask a recently completed. `ib ack a` to silence this reminder."]);
+    expect(typed).toEqual(["[sent by watchdog]: Your subtask a recently completed. Use `ib ack a` to silence future nudges."]);
     expect(await queued()).toEqual([]);
   });
 
@@ -278,7 +285,7 @@ describe("child notices in a manager's queue", () => {
     at(CHILD_NOTICE_HOLD_MS);
     await watchdogDrain();
     expect(typed).toEqual(["[sent by watchdog]: 2 subtasks are waiting for input: a (reminder 1/5), b (reminder 1/5). "
-      + "`ib ack <id>` silences the reminders about a subtask."]);
+      + "Use `ib ack <agent-id>` to silence future nudges."]);
   });
 
   test("a spawner in another repo gets the child's full address", async () => {
@@ -306,7 +313,7 @@ describe("child notices in a manager's queue", () => {
     await heartbeat("mgr");
     for (const id of ["a", "limited"]) {
       await writeAgentState(dirOf(id), "complete");
-      await sendMessage(manager, `Your subtask ${id} just completed`, {
+      await sendMessage(manager, completeText(id), {
         fromAgent: WATCHDOG_SENTINEL, cwd: "/",
         watchdogNotice: { geminiSession: `session-${id}`, child: { id, repoPath: repo, state: "complete", address: id } },
       });
@@ -314,8 +321,8 @@ describe("child notices in a manager's queue", () => {
     quotaSessions.add("session-limited");
     at(CHILD_NOTICE_HOLD_MS);
     await watchdogDrain();
-    expect(typed).toEqual(["[sent by watchdog]: Your subtask a just completed"]);
-    expect(await queued()).toEqual(["Your subtask limited just completed"]);
+    expect(typed).toEqual([`[sent by watchdog]: ${completeText("a")}`]);
+    expect(await queued()).toEqual([completeText("limited")]);
     quotaSessions.clear();
     await watchdogDrain();
     expect(typed).toHaveLength(2);
@@ -335,12 +342,8 @@ describe("child notices in a manager's queue", () => {
 
   test("without a live watchdog for the manager, a notice is delivered at once", async () => {
     await addChild("a");
-    await writeAgentState(dirOf("a"), "waiting");
-    await executeResultActions(
-      { state: "waiting", action: "notify_manager", message: "Your subtask a is now waiting for input" },
-      dirOf("a"), join(repo, ".itsybitsy", "agents"),
-    );
-    expect(typed).toEqual(["[sent by watchdog]: Your subtask a is now waiting for input"]);
+    await stop("a", "waiting", false);
+    expect(typed).toEqual([`[sent by watchdog]: ${waitingText("a")}`]);
     expect(await queued()).toEqual([]);
   });
 
@@ -360,7 +363,7 @@ describe("child notices in a manager's queue", () => {
       await runPerAgentWatchdog("mgr", repo);
       expect(polls).toBe(3);
       expect(typed).toEqual(["[sent by user]: hello"]);
-      expect(await queued()).toEqual(["Your subtask a is now waiting for input"]);
+      expect(await queued()).toEqual([waitingText("a")]);
     } finally {
       resetPerAgentExistsSync();
       resetPerAgentCaptureTmux();
@@ -403,7 +406,7 @@ describe("mergeChildNotices", () => {
       notice({ id: "c", state: "complete" }),
       notice({ id: "d", state: "complete" }),
     ])).toBe("2 subtasks are waiting for input: a (reminder 1/5), @other/b (reminder 2/5). 2 subtasks completed: c, d. "
-      + "`ib ack <id>` silences the reminders about a subtask.");
+      + "Use `ib ack <agent-id>` to silence future nudges.");
   });
 
   test("agents with the same id in two repos stay separate", () => {

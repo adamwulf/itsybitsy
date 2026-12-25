@@ -2574,8 +2574,16 @@ describe("ib list and ib tree --repo", () => {
     }
   });
 
-  test("ib list --repo --manager keeps the resolver's machine errors", async () => {
+  test("ib list --repo --manager keeps the resolver's other errors", async () => {
     const run = (manager: string) => cli.run(["list", "--json", "--repo", "app", "--manager", manager]);
+    for (const [manager, error] of [
+      ["@coordinator", "Error: no coordinator found for repo Main"],
+      ["@app", "Error: no coordinator found for repo app"],
+      ["@appp/lead", "Error: no repo or team named: appp"],
+      ["@app/missing", "Agent not found: missing in repo app"],
+    ] as const) {
+      expect(await run(manager)).toMatchObject({ exitCode: 1, stdout: "", stderr: error + "\n" });
+    }
     const uninitialized = await run("macbook/app/lead");
     expect(uninitialized).toMatchObject({ exitCode: 1, stdout: "" });
     expect(uninitialized.stderr).toContain("Start ib watch to initialize it.");

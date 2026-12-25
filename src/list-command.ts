@@ -32,7 +32,8 @@ export function collectAgents(
 
 export async function listAgents(options: ListOptions, cwd: string): Promise<IbCommandResult> {
   const fail = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
-  let repos = await listRepos();
+  const registered = await listRepos();
+  let repos = registered;
   let selected: RepoEntry | undefined;
   if (options.repo !== undefined) {
     const resolved = resolveRepo(options.repo, repos, cwd);
@@ -48,9 +49,10 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
       const notFound = `Agent not found: ${options.manager}`;
       const error = resolved.error ?? notFound;
       if (!selected) return fail(error);
-      // The resolver sees one repo here, so it calls every other registered repo unknown.
-      const namesOtherRepo = options.manager.startsWith("@") &&
-        !resolveRepo(options.manager.slice(1).split("/")[0]!, repos, cwd).ok;
+      // The resolver sees one repo here, so it calls the other registered repos unknown.
+      const named = options.manager.startsWith("@")
+        ? resolveRepo(options.manager.slice(1).split("/")[0]!, registered, cwd) : undefined;
+      const namesOtherRepo = named?.ok && named.repo !== selected;
       return fail(namesOtherRepo || error === notFound ? `${notFound} in repo ${repoDisplayName(selected)}` : error);
     }
     manager = resolved.agent;

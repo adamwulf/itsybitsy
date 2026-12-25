@@ -2574,6 +2574,22 @@ describe("ib list and ib tree --repo", () => {
     }
   });
 
+  test("ib list --repo --manager keeps the resolver's machine errors", async () => {
+    const run = (manager: string) => cli.run(["list", "--json", "--repo", "app", "--manager", manager]);
+    const uninitialized = await run("macbook/app/lead");
+    expect(uninitialized).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(uninitialized.stderr).toContain("Start ib watch to initialize it.");
+
+    await Bun.write(join(cli.home, ".itsybitsy", "machine-name"), "macbook\n");
+    expect(await run("macbok/app/lead")).toMatchObject({ exitCode: 1, stdout: "", stderr: "Unknown machine: macbok\n" });
+    expect(await run("macbook/other/lead")).toMatchObject({
+      exitCode: 1, stdout: "", stderr: "Agent not found: macbook/other/lead in repo Main\n",
+    });
+    const found = await run("macbook/app/lead");
+    expect(found).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(JSON.parse(found.stdout)).toMatchObject([{ id: "agent-app-child" }]);
+  });
+
   test.each(["list", "ls", "tree", "agents"])("ib %s refuses an unknown, ambiguous or missing --repo", async (command) => {
     expect(await cli.run([command, "--repo", "missing"])).toMatchObject({ exitCode: 1, stdout: "", stderr: "Repo not found: missing\n" });
     for (const args of [["--repo"], ["--repo", ""], ["--repo", "--no-peers"]]) {

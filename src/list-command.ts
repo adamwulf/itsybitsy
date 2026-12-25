@@ -45,11 +45,13 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
     // With --repo, only that repo is searched, whichever repo the caller is in.
     const resolved = await resolveAgentTarget(options.manager, repos, selected?.path ?? cwd, "local-agent");
     if (!resolved.agent) {
-      // The resolver sees one repo here, so it would call every other one unregistered.
-      if (selected && !resolved.incompleteVisibility) {
-        return fail(`Agent not found: ${options.manager} in repo ${repoDisplayName(selected)}`);
-      }
-      return fail(resolved.error ?? `Agent not found: ${options.manager}`);
+      const notFound = `Agent not found: ${options.manager}`;
+      const error = resolved.error ?? notFound;
+      if (!selected) return fail(error);
+      // The resolver sees one repo here, so it calls every other registered repo unknown.
+      const namesOtherRepo = options.manager.startsWith("@") &&
+        !resolveRepo(options.manager.slice(1).split("/")[0]!, repos, cwd).ok;
+      return fail(namesOtherRepo || error === notFound ? `${notFound} in repo ${repoDisplayName(selected)}` : error);
     }
     manager = resolved.agent;
   }

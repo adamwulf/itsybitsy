@@ -145,6 +145,15 @@ describe("typed watchdog views", () => {
     const other = await cli.addRepo("other");
     const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
     await cli.addAgent(other, "target", { tmux_session: "" });
+    const generation = crypto.randomUUID();
+    const peerDir = join(cli.home, ".itsybitsy", "peer");
+    await Bun.write(join(peerDir, "endpoint.lock"), `${process.pid}\n${generation}`);
+    await Bun.write(join(peerDir, "remote-agents.json"), JSON.stringify({ generation, peers: [
+      { name: "laptop-b", connected: true, agents: [
+        { repo: "other", id: "remote-target", state: "waiting" },
+        { repo: "elsewhere", id: "remote-only", state: "waiting" },
+      ] },
+    ] }));
     const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
     await withFixtureWatchdog(caller, deps, async () => {
       for (const command of ["list", "tree"]) {
@@ -152,9 +161,17 @@ describe("typed watchdog views", () => {
         for (const key of ["other", other, relative(caller.sessionCwd, other)]) {
           const result = await cli.run([command, "--repo", key], options);
           expect(result).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
-          expect(result.stdout).toContain("target");
-          for (const hidden of ["caller", "@system"]) expect(result.stdout).not.toContain(hidden);
+          for (const shown of [" target ", "laptop-b/other/remote-target"]) expect(result.stdout).toContain(shown);
+          for (const hidden of ["caller", "@system", "remote-only"]) expect(result.stdout).not.toContain(hidden);
         }
+        const local = await cli.run([command, "--repo", "other", "--no-peers"], options);
+        expect(local).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+        expect(local.stdout).toContain(" target ");
+        expect(local.stdout).not.toContain("laptop-b");
+        const peerOnly = await cli.run([command, "--repo", "elsewhere"], options);
+        expect(peerOnly).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+        expect(peerOnly.stdout).toContain("laptop-b/elsewhere/remote-only");
+        expect(peerOnly.stdout).not.toContain(" target ");
         const missing = await cli.run([command, "--repo", "missing"], options);
         expect(missing).toMatchObject({ exitCode: 1, stdout: "", stderr: "Repo not found: missing\n", violations: [] });
       }

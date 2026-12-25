@@ -1,12 +1,13 @@
 import { buildAgentTree, collectManagedAgents, detectAgentStates, readAllAgents, resolveAgentIcon, type Agent } from "./agents";
 import type { IbCommandResult } from "./ib-commands";
-import { listRepos, repoDisplayName, repoResolutionError, resolveRepo, type RepoEntry } from "./registry";
+import type { PeerAgentGroup } from "./peer-listing";
+import { listRepos, repoDisplayName, resolveRepo, type RepoEntry } from "./registry";
 import { sameRepoPath } from "./repo-identity";
 import { resolveAgentTarget } from "./resolve-target";
 
 export interface ListOptions {
   manager?: string;
-  /** Name, nickname or path of the one registered repo to list. */
+  /** Name, nickname or path of the one repo to list, here and on connected peers. */
   repo?: string;
   json: boolean;
   verbose: boolean;
@@ -32,14 +33,20 @@ export function collectAgents(
 
 export async function listAgents(options: ListOptions, cwd: string): Promise<IbCommandResult> {
   const fail = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
+  const { readPeerAgentGroups, selectListedRepo, peerAgentJson, formatPeerAgentGroups } = await import("./peer-listing");
   const registered = await listRepos();
+  // A manager is a local agent, so its listing has no peers.
+  const noPeers = options.noPeers || options.manager !== undefined;
   let repos = registered;
   let selected: RepoEntry | undefined;
-  if (options.repo !== undefined) {
-    const resolved = resolveRepo(options.repo, repos, cwd);
-    if (!resolved.ok) return fail(repoResolutionError(options.repo, resolved));
-    selected = resolved.repo;
-    repos = [selected];
+  let peers: PeerAgentGroup[];
+  if (options.repo === undefined) {
+    peers = await readPeerAgentGroups(noPeers);
+  } else {
+    const selection = await selectListedRepo(options.repo, resolveRepo(options.repo, registered, cwd), noPeers);
+    if (selection.error !== undefined) return fail(selection.error);
+    ({ repos, peers } = selection);
+    selected = repos[0];
   }
   let manager: Agent | null = null;
   if (options.manager !== undefined) {
@@ -58,8 +65,6 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
     manager = resolved.agent;
   }
 
-  const { readPeerAgentGroups, peerAgentJson, formatPeerAgentGroups } = await import("./peer-listing");
-  const peers = await readPeerAgentGroups(options.noPeers || !!manager || !!selected);
   if (repos.length === 0 && peers.length === 0) {
     return { ok: true, exitCode: 0, stdout: "No repos registered. Use 'ib add <path>' to add one.", stderr: "" };
   }
@@ -73,7 +78,7 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
   const roots = buildAgentTree(agents);
   // The system coordinator belongs to no repo, so a repo listing omits it; a manager listing is about that manager's team.
   const { readSystemCoordinatorListing } = await import("./coordinator");
-  const coordinator = manager || selected || !repos.length ? null : await readSystemCoordinatorListing();
+  const coordinator = manager || options.repo !== undefined || !repos.length ? null : await readSystemCoordinatorListing();
 
   if (options.json) {
     const rows = manager ? collectManagedAgents(agents, manager) : [];

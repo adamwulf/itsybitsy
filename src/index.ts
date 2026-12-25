@@ -17,6 +17,7 @@ import { resolvePathsConfig } from "./sandbox";
 import { isValidAgentId, isValidPeerSenderIdSegment, isValidShellPath, tmuxSessionTarget } from "./validation";
 import { resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./hooks/shared";
 import { collectAgents, listAgents, type ListOptions } from "./list-command";
+import type { PeerAgentGroup } from "./peer-listing";
 import { findOwnRepo, matchAgentById, resolveAgentTarget, resolveTarget } from "./resolve-target";
 import { getIbBuildIdentity } from "./ib-version";
 
@@ -454,7 +455,7 @@ const COMMAND_HELP: Record<string, string> = {
     "  Aliases: ls\n" +
     "  List repos and their agents, including connected peers reported by ib watch.\n" +
     "  --repo <name|path>\n" +
-    "                  Only show local agents in the given registered repo\n" +
+    "                  Only show agents in the given repo, here and on connected peers\n" +
     "  --manager <id>  Only show descendants of the given local manager\n" +
     "  --json          Emit machine-readable JSON\n" +
     "  --no-peers      Only show local agents\n" +
@@ -503,7 +504,7 @@ const COMMAND_HELP: Record<string, string> = {
     "  Show a tree of agents with state, age, model, and prompt summary,\n" +
     "  including connected peers reported by ib watch.\n" +
     "  --repo <name|path>\n" +
-    "                  Only show local agents in the given registered repo\n" +
+    "                  Only show agents in the given repo, here and on connected peers\n" +
     "  --no-peers      Only show local agents\n" +
     "  --verbose, -v   Print warnings about unreadable agent dirs",
   look:
@@ -1786,17 +1787,19 @@ export async function main() {
 
       const { readAllAgents, detectAgentStates } = await import("./agents");
       const { formatAgentTree } = await import("./read-command-format");
-      const { readPeerAgentGroups } = await import("./peer-listing");
+      const { readPeerAgentGroups, selectListedRepo } = await import("./peer-listing");
       let repos = await listRepos();
-      if (repoKey !== undefined) {
-        const resolved = resolveRepo(repoKey, repos);
-        if (!resolved.ok) {
-          console.error(repoResolutionError(repoKey, resolved));
+      let peers: PeerAgentGroup[];
+      if (repoKey === undefined) {
+        peers = await readPeerAgentGroups(noPeers);
+      } else {
+        const selection = await selectListedRepo(repoKey, resolveRepo(repoKey, repos), noPeers);
+        if (selection.error !== undefined) {
+          console.error(selection.error);
           process.exit(1);
         }
-        repos = [resolved.repo];
+        ({ repos, peers } = selection);
       }
-      const peers = await readPeerAgentGroups(noPeers || repoKey !== undefined);
       if (!repos.length) {
         console.log(formatAgentTree([], repos, width, undefined, peers));
         break;

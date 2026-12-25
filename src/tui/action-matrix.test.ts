@@ -440,15 +440,30 @@ interface PaletteCase extends Case {
 const modeJump = (label: string, mode: string, force = false): PaletteCase =>
   ({ label, local: ran("d.jumpToMode", mode, force), remote: "ACH", on: { "peer-coordinator": VIEW_FIXED } });
 
-/** A view key's palette command: a peer coordinator's view is fixed, and it resizes nothing. */
-const paneCommand = (label: string, local: Outcome, refusal = VIEW_FIXED): PaletteCase =>
-  ({ label, local, remote: "ACH", on: { "peer-coordinator": refusal } });
+/** `outcome` on each of `rows`. */
+const onRows = (rows: readonly RowKind[], outcome: Outcome): Partial<Record<RowKind, Outcome>> => Object.fromEntries(rows.map((row) => [row, outcome]));
+/** The local rows with no agent. */
+const NO_AGENT: readonly RowKind[] = ["local-header", "system-coordinator", "team-anchor", "no-selection"];
+
+/** A palette command on the selected agent: its key does nothing on a local row without one, and the palette says why. */
+const agentCommand = (label: string, handler: string): PaletteCase =>
+  ({ label, local: ran(handler), remote: "A", on: onRows(NO_AGENT, says("Select an agent first")) });
+
+/** `p` / `n`'s palette command: a peer coordinator's view is fixed, and a team's has no panes. */
+const cycleCommand = (label: string, delta: 1 | -1): PaletteCase => ({
+  label, local: ran("d.cyclePane", delta), remote: "ACH",
+  on: { "peer-coordinator": VIEW_FIXED, "team-anchor": says("A team's view has no panes to cycle") },
+});
+
+/** A resize key's palette command: a peer coordinator resizes nothing. */
+const resizeCommand = (label: string, local: Outcome): PaletteCase =>
+  ({ label, local, remote: "ACH", on: { "peer-coordinator": RESIZE_FROM_LOCAL } });
 
 /**
- * The palette, in its order. A command ran its action directly (no key
- * resolution: retire is handleRetire on a repo header too) after the guard of
- * its key: `p` for a mode jump, `q` for QUESTIONS, its own key otherwise. One
- * that needs another row or view says so.
+ * The palette, in its order. A command runs its action directly (no key
+ * resolution: retire is never remove repo) after the guard of its key: `p` for
+ * a mode jump, `q` for QUESTIONS, its own key otherwise. One that needs
+ * another row, focus or list on screen says so.
  */
 const PALETTE: readonly PaletteCase[] = [
   modeJump("AGENT LOG — show agent log", "AGENT LOG"),
@@ -462,29 +477,42 @@ const PALETTE: readonly PaletteCase[] = [
   modeJump("STATUS — run ib status — g", "STATUS", true),
   { label: "QUESTIONS — show pending questions — q", local: ran("d.jumpToMode", "QUESTIONS", false), remote: "AC" },
   // The commands of the QUESTIONS and ERRORS lists, neither on screen here (the exceptions below).
-  { label: "go to the question's agent (in QUESTIONS) — g", local: says("Show QUESTIONS (q) first"), remote: "AC" },
-  { label: "answer question (in QUESTIONS) — Enter", local: says("Show QUESTIONS (q) first"), remote: "AC" },
-  { label: "acknowledge question (in QUESTIONS) — Esc", local: says("Show QUESTIONS (q) first"), remote: "AC" },
-  { label: "clear errors (in ERRORS) — c", local: says("Show ERRORS (e) first"), remote: "AC" },
-  { label: "kill orphaned tmux session (in ERRORS) — Enter", local: says("No orphaned tmux session showing in ERRORS (e)"), remote: "AC" },
-  { label: "send message — s", local: ran("handleSend"), remote: "ACP" },
+  { label: "go to the question's agent (in QUESTIONS) — g", local: says("No question on screen: select an agent or repo, then q"), remote: "AC" },
+  { label: "answer question (in QUESTIONS) — Enter", local: says("No question on screen: select an agent or repo, then q"), remote: "AC" },
+  { label: "acknowledge question (in QUESTIONS) — Esc", local: says("No question on screen: select an agent or repo, then q"), remote: "AC" },
+  { label: "clear errors (in ERRORS) — c", local: says("ERRORS is not on screen: select an agent or repo, then e"), remote: "AC" },
+  { label: "kill orphaned tmux session (in ERRORS) — Enter", local: says("No orphaned tmux session on screen: select an agent or repo, then e"), remote: "AC" },
+  {
+    label: "send message — s", local: ran("handleSend"), remote: "ACP",
+    // The local header here has no coordinator to send to.
+    on: onRows(["local-header", "no-selection"], says("Select an agent, team or coordinator first")),
+  },
   { label: "cross-repo send — E", local: ran("handleCrossRepoSend"), remote: ALL },
-  { label: "merge agent — m", local: ran("handleMerge"), remote: "A" },
-  { label: "retire agent — x", local: ran("handleRetire"), remote: "A" },
-  { label: "force kill agent (all if none selected) — !", local: ran("handleNuke"), remote: "A" },
-  { label: "resume agent — R", local: ran("handleResume"), remote: "A" },
-  { label: "pause agent — P", local: ran("handlePause"), remote: "A" },
+  agentCommand("merge agent — m", "handleMerge"),
+  agentCommand("retire agent — x", "handleRetire"),
+  {
+    label: "force kill agent (all if none selected) — !", local: ran("handleNuke"), remote: "A",
+    on: { "system-coordinator": says("Kill the system coordinator with x") },
+  },
+  {
+    label: "resume agent / restart coordinator — R", local: ran("handleResume"), remote: "A",
+    on: onRows(["team-anchor", "no-selection"], says("Select an agent, coordinator or repo header first")),
+  },
+  agentCommand("pause agent — P", "handlePause"),
   { label: "move agent to another machine — M", local: ran("handleMove"), remote: "A" },
-  { label: "reassign manager — r", local: ran("handleReassign"), remote: "A" },
-  { label: "nickname agent — N", local: ran("handleRename"), remote: "A" },
-  { label: "add permission / toggle sub-agent spawning — b", local: ran("handleAddPermission"), remote: "A" },
+  agentCommand("reassign manager — r", "handleReassign"),
+  agentCommand("nickname agent — N", "handleRename"),
+  {
+    label: "add permission / toggle sub-agent spawning — b", local: ran("handleAddPermission"), remote: "A",
+    on: onRows(["system-coordinator", "team-anchor", "no-selection"], says("Select an agent or repo header first")),
+  },
   { label: "favorite/unfavorite agent — .", local: ran("d.toggleFavorite"), remote: ALL },
   { label: "new agent — a", local: ran("handleNewAgent"), remote: ALL },
   { label: "clone repo here (peer-only repo) — c", local: ran("handleCloneHere"), remote: "H" },
   { label: "create team — T", local: ran("handleCreateTeam"), remote: ALL },
   {
     label: "add agent to team / remove from team — t", local: ran("handleAddAgentToTeam", undefined), remote: "",
-    on: { "team-member": ran("handleAddAgentToTeam", TEAM_AGENT) },
+    on: { ...onRows(NO_AGENT, says("Select an agent first")), "team-member": ran("handleAddAgentToTeam", TEAM_AGENT) },
   },
   {
     label: "edit team roster (on a team) — t", local: says("Select a team in the Teams tab first"), remote: "",
@@ -535,13 +563,14 @@ const PALETTE: readonly PaletteCase[] = [
   { label: "sidebar: Agents tab — 1", local: ran("d.switchSidebarTab", "agents"), remote: ALL },
   { label: "sidebar: Teams tab — 2", local: ran("d.switchSidebarTab", "teams"), remote: ALL },
   { label: "sidebar: Favorites tab — 3", local: ran("d.switchSidebarTab", "favorites"), remote: ALL },
-  paneCommand("cycle pane left — p / ←", ran("d.cyclePane", 1)),
-  paneCommand("cycle pane right — n / →", ran("d.cyclePane", -1)),
-  paneCommand("make focused panel narrower — [", ran("d.resizeWidth", -1), RESIZE_FROM_LOCAL),
-  paneCommand("make focused panel wider — ]", ran("d.resizeWidth", 1), RESIZE_FROM_LOCAL),
-  paneCommand("make focused panel shorter — {", ran("d.resizeHeight", -1), RESIZE_FROM_LOCAL),
-  paneCommand("make focused panel taller — }", ran("d.resizeHeight", 1), RESIZE_FROM_LOCAL),
-  { label: "select incoming transfer (Esc then cancels it) — Ctrl-T", local: says("No incoming transfer"), remote: ALL },
+  cycleCommand("cycle pane forward — p / ←", 1),
+  cycleCommand("cycle pane backward — n / →", -1),
+  resizeCommand("make sidebar or focused pane narrower — [", ran("d.resizeWidth", -1)),
+  resizeCommand("make sidebar or focused pane wider — ]", ran("d.resizeWidth", 1)),
+  // The focus here is on a sidebar tree (another focus: the exceptions below).
+  resizeCommand("make sidebar panel or repo coordinator shorter — {", ran("d.resizeHeight", -1)),
+  resizeCommand("make sidebar panel or repo coordinator taller — }", ran("d.resizeHeight", 1)),
+  { label: "select incoming transfer — Ctrl-T", local: says("No incoming transfer"), remote: ALL },
   { label: "quit — Ctrl-C", local: ran("d.quit"), remote: ALL },
 ];
 
@@ -943,6 +972,84 @@ describe("action matrix: the contextual exceptions", () => {
         spies.restore();
       }
     }
+  });
+
+  test("the palette acts on no question or error the user cannot see: a covered list, or an empty one", () => {
+    const question = (id: string): PendingQuestion => ({ id, agent: "agent-1", question: "go?", timestamp: "", status: "pending", repoPath: "/repos/local" });
+    const noQuestion = says("No question on screen: select an agent or repo, then q");
+    const questionSteps = ["go to the question's agent (in QUESTIONS) — g", "answer question (in QUESTIONS) — Enter", "acknowledge question (in QUESTIONS) — Esc"]
+      .map((palette) => [palette, { palette }, noQuestion] as const);
+    const errorSteps = [
+      ["clear", { palette: "clear errors (in ERRORS) — c" }, says("ERRORS is not on screen: select an agent or repo, then e")],
+      ["kill", { palette: "kill orphaned tmux session (in ERRORS) — Enter" }, says("No orphaned tmux session on screen: select an agent or repo, then e")],
+    ] as const;
+    const check = (name: string, d: DashboardComponent, mode: "QUESTIONS" | "ERRORS", steps: typeof questionSteps | typeof errorSteps) => {
+      d.handleInput(mode === "QUESTIONS" ? "q" : "e");
+      expect(d.currentMode).toBe(mode);
+      const spies = spyHandlers(d, ["d.handleCommandPalette"]);
+      try {
+        expect({ name, mode, mismatches: pressSteps(d, spies, steps) }).toEqual({ name, mode, mismatches: [] });
+      } finally {
+        spies.restore();
+      }
+    };
+
+    // The system coordinator's view and a team's cover the right pane, whatever its mode.
+    const f = agentsFixture({ localQuestions: [question("q-1")], orphans: ["ib-orphan-1"] });
+    selectRow(f, "system-coordinator");
+    const team = teamsFixture("team-anchor");
+    team.rightPane.questions = [question("q-1")];
+    team.rightPane.orphanedTmuxSessions = ["ib-orphan-1"];
+    for (const [name, d] of [["system-coordinator", f.dashboard], ["team-anchor", team]] as const) {
+      check(name, d, "QUESTIONS", questionSteps);
+      expect(d.rightPane.filteredQuestions).toHaveLength(1);
+      check(name, d, "ERRORS", errorSteps);
+    }
+
+    // On screen, but with nothing to act on.
+    const empty = agentsFixture();
+    selectRow(empty, "local-agent");
+    check("local-agent", empty.dashboard, "QUESTIONS", questionSteps);
+    check("local-agent", empty.dashboard, "ERRORS", [errorSteps[1]]);
+  });
+
+  test("the palette's taller and shorter resize what their labels name, and say so when the focus has nothing to resize", () => {
+    const f = agentsFixture();
+    const d = f.dashboard;
+    selectRow(f, "local-header");
+    d.rightPane.repoCoordinatorAgent = makeAgent({ id: "coord-1", repoPath: "/repos/local", repoName: "local" });
+    d.rightPane.displayHeight = 30;
+    expect(d.currentMode).toBe("REPO");
+    const notices = spyOn(d, "setNotice");
+    const pick = (label: string) => {
+      d.handleInput("/");
+      const palette = assertDialog(d.dialog, "fuzzy");
+      palette.onSelect(palette.allItems.indexOf(label));
+    };
+    const TALLER = "make sidebar panel or repo coordinator taller — }";
+    const SHORTER = "make sidebar panel or repo coordinator shorter — {";
+    const coordinatorHeight = () => d.rightPane.computeRepoCoordinatorSplit().coordinatorHeight;
+    for (const focus of ["right-pane", "repo-coordinator"] as const) {
+      d.focusManager.setFocus(focus);
+      const before = coordinatorHeight();
+      pick(TALLER);
+      expect({ focus, height: coordinatorHeight() }).toEqual({ focus, height: before + 1 });
+      pick(SHORTER);
+      expect({ focus, height: coordinatorHeight() }).toEqual({ focus, height: before });
+    }
+    d.focusManager.setFocus("agent-tree");
+    const tree = d.sidebar.heightOffsets.tree;
+    pick(TALLER);
+    expect(d.sidebar.heightOffsets.tree).toBe(tree + 1);
+    expect(notices).not.toHaveBeenCalled();
+
+    selectRow(f, "local-agent");
+    d.focusManager.setFocus("active-agent");
+    const offsets = { ...d.sidebar.heightOffsets };
+    pick(TALLER);
+    expect(notices.mock.calls).toEqual([["Focus a sidebar panel or a repo's coordinator first (Tab)", "info"]]);
+    expect(d.sidebar.heightOffsets).toEqual(offsets);
+    notices.mockRestore();
   });
 
   test("a peer coordinator refuses resizing and pane modes by key and by palette, with their own notices; a local row resizes", () => {

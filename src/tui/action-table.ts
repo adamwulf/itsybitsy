@@ -17,8 +17,8 @@
  * - **Palette.** PALETTE_ORDER lists the entries the palette shows, by id:
  *   every action, but for `/` itself and the `x` that repeats `D`. Each label
  *   ends in its action's keys. A palette entry runs its action directly,
- *   without key resolution, and passes the same guard; one whose key needs a
- *   context (onlyWhen) shows a notice instead where that does not hold.
+ *   without key resolution, and passes the same guard; one that needs another
+ *   selection, focus or list on screen (`unavailable`) shows a notice instead.
  * - **Footer.** FOOTER_LAYOUTS lists, by id, the hints of the two footer
  *   layouts. A hint shows when the row has its entry's capability and the
  *   entry's `when`, if it has one, holds.
@@ -38,7 +38,7 @@ import type { DashboardComponent } from "./dashboard";
 import { PEERS_TAB } from "./dialog-handler";
 import type { PaneMode } from "./pane-manager";
 import type { Capability, RowAccess } from "./row-access";
-import { selectedRowAccess } from "./agent-handle";
+import { selectedAgentHandle, selectedRowAccess } from "./agent-handle";
 
 /** A key an entry answers to: literal input, or a key matchesKey recognizes. */
 export type KeyMatcher = string | { readonly named: KeyId };
@@ -95,9 +95,14 @@ function modeJump(id: string, keys: readonly KeyMatcher[], mode: PaneMode, palet
   } as const;
 }
 
-/** A `when` the palette explains: picked where it does not hold, the command shows `notice` and runs nothing. */
-function onlyWhen(when: (d: DashboardComponent) => boolean, notice: string) {
-  return { when, unavailable: (d: DashboardComponent) => when(d) ? null : notice } as const;
+type Predicate = (d: DashboardComponent) => boolean;
+
+/** An `unavailable`: picked in the palette where `ok` does not hold, the command shows `notice` and runs nothing. */
+const needs = (ok: Predicate, notice: string) => (d: DashboardComponent): string | null => ok(d) ? null : notice;
+
+/** A `when` the palette explains with `notice`. */
+function onlyWhen(when: Predicate, notice: string) {
+  return { when, unavailable: needs(when, notice) } as const;
 }
 
 /** The team anchor that is the active selection, or null. */
@@ -109,9 +114,29 @@ function activeTeam(d: DashboardComponent): string | null {
 /** A local repo header selected in the Agents tree, with no agent. */
 const localHeaderSelected = (d: DashboardComponent): boolean => !d.agentTree.selectedAgent && !!d.agentTree.selectedRepoHeader;
 
+/** The agent of the team-member row that is the active selection, or undefined. */
+function activeTeamMember(d: DashboardComponent) {
+  const selection = d.activeSelectionSource === "teams" ? d.teamsTree.selection : null;
+  return selection?.kind === "agent" ? selection.agent : undefined;
+}
+
 const SELECT_TEAM = "Select a team in the Teams tab first";
 const SELECT_HEADER = "Select a repo header first";
-const SHOW_QUESTIONS = "Show QUESTIONS (q) first";
+const needsAgent = needs(d => selectedAgentHandle(d) !== null, "Select an agent first");
+/** `s` sends to an agent, a team, the system coordinator, a repo header's coordinator, or a remote row's recipient. */
+const needsRecipient = needs(d => !!d.remoteSelection || activeTeam(d) !== null || !!activeTeamMember(d) || !!d.agentTree.selectedAgent
+  || d.agentTree.isSystemCoordinatorSelected || (!!d.agentTree.selectedRepoHeader && !!d.rightPane.repoCoordinatorAgent),
+"Select an agent, team or coordinator first");
+const needsPanes = needs(d => d.activeSelectionSource === "agents" || !!activeTeamMember(d), "A team's view has no panes to cycle");
+const needsHeightTarget = needs(d => d.heightResizeTarget !== null, "Focus a sidebar panel or a repo's coordinator first (Tab)");
+/**
+ * The lists of QUESTIONS and ERRORS. Their keys follow the pane's mode alone,
+ * but a team's or the system coordinator's view can cover it, and the palette
+ * must not act on a question or a session the user cannot see.
+ */
+const needsQuestion = needs(d => d.rightPaneVisible && d.rightPane.mode === "QUESTIONS"
+  && !!d.rightPane.filteredQuestions[d.rightPane.questionsSelectedIndex], "No question on screen: select an agent or repo, then q");
+const errorsVisible: Predicate = d => d.rightPaneVisible && d.rightPane.mode === "ERRORS";
 
 /**
  * Every action, grouped as the help sections are. Order matters only within
@@ -138,22 +163,24 @@ export const ACTIONS = [
     help: { section: "Navigation", key: "/", text: "command palette: search every command" } },
   // handleInput takes Ctrl-T ahead of the editors, so it works while typing.
   { id: "select-transfer", keys: [named(Key.ctrl("t"))], capability: "navigate", ...onlyWhen(d => d.incomingTransfers.length > 0, "No incoming transfer"),
-    run: d => d.selectNextReceipt(), palette: "select incoming transfer (Esc then cancels it) — Ctrl-T" },
+    run: d => d.selectNextReceipt(), palette: "select incoming transfer — Ctrl-T" },
 
   // Panes
-  { id: "pane-left", keys: ["p", named(Key.left)], capability: "pane-cycle", run: d => d.cyclePane(1), palette: "cycle pane left — p / ←", footer: "p/n: pane",
+  { id: "pane-left", keys: ["p", named(Key.left)], capability: "pane-cycle", run: d => d.cyclePane(1), palette: "cycle pane forward — p / ←", unavailable: needsPanes, footer: "p/n: pane",
     help: { section: "Panes", key: "p / n / ←→", text: "cycle pane left/right" } },
-  { id: "pane-right", keys: ["n", named(Key.right)], capability: "pane-cycle", run: d => d.cyclePane(-1), palette: "cycle pane right — n / →" },
-  { id: "resize-narrow", keys: ["["], capability: "resize", run: d => d.resizeWidth(-1), palette: "make focused panel narrower — [",
+  { id: "pane-right", keys: ["n", named(Key.right)], capability: "pane-cycle", run: d => d.cyclePane(-1), palette: "cycle pane backward — n / →", unavailable: needsPanes },
+  { id: "resize-narrow", keys: ["["], capability: "resize", run: d => d.resizeWidth(-1), palette: "make sidebar or focused pane narrower — [",
     help: { section: "Panes", key: "[ / ]", text: "resize tmux/right split" } },
-  { id: "resize-widen", keys: ["]"], capability: "resize", run: d => d.resizeWidth(1), palette: "make focused panel wider — ]" },
-  { id: "resize-shorter", keys: ["{"], capability: "resize", run: d => d.resizeHeight(-1), palette: "make focused panel shorter — {" },
-  { id: "resize-taller", keys: ["}"], capability: "resize", run: d => d.resizeHeight(1), palette: "make focused panel taller — }" },
+  { id: "resize-widen", keys: ["]"], capability: "resize", run: d => d.resizeWidth(1), palette: "make sidebar or focused pane wider — ]" },
+  { id: "resize-shorter", keys: ["{"], capability: "resize", run: d => d.resizeHeight(-1), palette: "make sidebar panel or repo coordinator shorter — {",
+    unavailable: needsHeightTarget },
+  { id: "resize-taller", keys: ["}"], capability: "resize", run: d => d.resizeHeight(1), palette: "make sidebar panel or repo coordinator taller — }",
+    unavailable: needsHeightTarget },
   { ...modeJump("mode-diff", ["d"], "DIFF", "DIFF — run ib diff — d", true),
     help: { section: "Panes", key: "d / g / e / q", text: "diff / status / errors / questions" } },
   // Only a list on screen: a remote-only header in QUESTIONS hides it (SPEC §20.5).
   { id: "go-to-question", keys: ["g"], capability: "questions",
-    ...onlyWhen(d => d.rightPane.mode === "QUESTIONS" && (!d.remoteSelection || d.remoteQuestionsVisible), SHOW_QUESTIONS),
+    when: d => d.rightPane.mode === "QUESTIONS" && (!d.remoteSelection || d.remoteQuestionsVisible), unavailable: needsQuestion,
     run: d => agentActions.handleGoToQuestionAgent(d), palette: "go to the question's agent (in QUESTIONS) — g" },
   modeJump("mode-status", ["g"], "STATUS", "STATUS — run ib status — g", true),
   modeJump("mode-errors", ["e"], "ERRORS", "ERRORS — show errors — e"),
@@ -171,14 +198,16 @@ export const ACTIONS = [
   modeJump("mode-tree", [], "TREE", "TREE — show full agent tree"),
   // The lists on QUESTIONS and ERRORS.
   { id: "kill-orphans", keys: [named(Key.enter)], capability: "kill-orphans",
-    ...onlyWhen(d => d.rightPane.mode === "ERRORS" && d.rightPane.orphanedTmuxSessions.length > 0, "No orphaned tmux session showing in ERRORS (e)"),
+    when: d => d.rightPane.mode === "ERRORS" && d.rightPane.orphanedTmuxSessions.length > 0,
+    unavailable: needs(d => errorsVisible(d) && d.rightPane.orphanedTmuxSessions.length > 0,
+      "No orphaned tmux session on screen: select an agent or repo, then e"),
     run: d => agentActions.handleKillOrphanedSessions(d), palette: "kill orphaned tmux session (in ERRORS) — Enter" },
-  { id: "answer", keys: [named(Key.enter)], capability: "questions", ...onlyWhen(d => d.rightPane.mode === "QUESTIONS", SHOW_QUESTIONS),
+  { id: "answer", keys: [named(Key.enter)], capability: "questions", when: d => d.rightPane.mode === "QUESTIONS", unavailable: needsQuestion,
     palette: "answer question (in QUESTIONS) — Enter",
     run: d => {
       if (d.rightPane.filteredQuestions.length > 0) agentActions.handleAnswerQuestion(d);
     } },
-  { id: "acknowledge", keys: [named(Key.escape)], capability: "questions", ...onlyWhen(d => d.rightPane.mode === "QUESTIONS", SHOW_QUESTIONS),
+  { id: "acknowledge", keys: [named(Key.escape)], capability: "questions", when: d => d.rightPane.mode === "QUESTIONS", unavailable: needsQuestion,
     palette: "acknowledge question (in QUESTIONS) — Esc",
     run: d => {
       if (d.rightPane.filteredQuestions.length > 0) agentActions.handleAcknowledgeQuestion(d);
@@ -195,37 +224,38 @@ export const ACTIONS = [
     help: { section: "Scroll", key: "Shift+L", text: "scroll all the way with l" } },
 
   // Actions
-  { id: "send", keys: ["s"], capability: "send", run: d => agentActions.handleSend(d), palette: "send message — s", footer: "s: send",
+  { id: "send", keys: ["s"], capability: "send", run: d => agentActions.handleSend(d), palette: "send message — s", unavailable: needsRecipient, footer: "s: send",
     help: { section: "Actions", key: "s", text: "send message" } },
   { id: "cross-repo-send", keys: ["E"], capability: "cross-repo-send", run: d => agentActions.handleCrossRepoSend(d), palette: "cross-repo send — E",
     help: { section: "Actions", key: "E", text: "cross-repo send" } },
   { id: "create-team", keys: ["T"], capability: "create-team", run: d => agentActions.handleCreateTeam(d), palette: "create team — T",
     help: { section: "Actions", key: "T", text: "create team" } },
   // A team MEMBER row that owns the selection hands its own agent to the picker.
-  { id: "add-to-team", keys: ["t"], capability: "team",
-    run: d => {
-      const selection = d.activeSelectionSource === "teams" ? d.teamsTree.selection : null;
-      agentActions.handleAddAgentToTeam(d, selection?.kind === "agent" ? selection.agent : undefined);
-    },
+  { id: "add-to-team", keys: ["t"], capability: "team", run: d => agentActions.handleAddAgentToTeam(d, activeTeamMember(d)),
     palette: "add agent to team / remove from team — t",
+    unavailable: needs(d => !!activeTeamMember(d) || !!d.agentTree.selectedAgent, "Select an agent first"),
     help: { section: "Actions", key: "t", text: "add agent to team / remove from team" } },
   { id: "permissions", keys: ["b"], capability: "permissions", run: d => agentActions.handleAddPermission(d),
     palette: "add permission / toggle sub-agent spawning — b",
+    unavailable: needs(d => selectedAgentHandle(d) !== null || !!d.agentTree.selectedRepoHeader, "Select an agent or repo header first"),
     help: { section: "Actions", key: "b", text: "add permission / toggle sub-agent spawning (Tab)" } },
-  { id: "merge", keys: ["m"], capability: "merge", run: d => agentActions.handleMerge(d), palette: "merge agent — m", footer: "m: merge",
+  { id: "merge", keys: ["m"], capability: "merge", run: d => agentActions.handleMerge(d), palette: "merge agent — m", unavailable: needsAgent, footer: "m: merge",
     help: { section: "Actions", key: "m", text: "merge" } },
-  { id: "retire", keys: ["x"], capability: "retire", run: d => agentActions.handleRetire(d), palette: "retire agent — x", footer: "x: retire",
+  { id: "retire", keys: ["x"], capability: "retire", run: d => agentActions.handleRetire(d), palette: "retire agent — x", unavailable: needsAgent, footer: "x: retire",
     help: { section: "Actions", key: "x / !", text: "retire / nuke (all if none selected)" } },
-  { id: "nuke", keys: ["!"], capability: "nuke", run: d => agentActions.handleNuke(d), palette: "force kill agent (all if none selected) — !" },
-  { id: "resume", keys: ["R"], capability: "resume", run: d => agentActions.handleResume(d), palette: "resume agent — R",
+  { id: "nuke", keys: ["!"], capability: "nuke", run: d => agentActions.handleNuke(d), palette: "force kill agent (all if none selected) — !",
+    unavailable: needs(d => !d.agentTree.isSystemCoordinatorSelected, "Kill the system coordinator with x") },
+  { id: "resume", keys: ["R"], capability: "resume", run: d => agentActions.handleResume(d), palette: "resume agent / restart coordinator — R",
+    unavailable: needs(d => selectedAgentHandle(d) !== null || d.agentTree.isSystemCoordinatorSelected || !!d.agentTree.selectedRepoPath,
+      "Select an agent, coordinator or repo header first"),
     help: { section: "Actions", key: "R", text: "resume" } },
-  { id: "pause", keys: ["P"], capability: "pause", run: d => agentActions.handlePause(d), palette: "pause agent — P",
+  { id: "pause", keys: ["P"], capability: "pause", run: d => agentActions.handlePause(d), palette: "pause agent — P", unavailable: needsAgent,
     help: { section: "Actions", key: "P", text: "pause" } },
   { id: "move", keys: ["M"], capability: "move", run: d => agentActions.handleMove(d), palette: "move agent to another machine — M",
     help: { section: "Actions", key: "M", text: "move to another machine" } },
-  { id: "reassign", keys: ["r"], capability: "reassign", run: d => agentActions.handleReassign(d), palette: "reassign manager — r",
+  { id: "reassign", keys: ["r"], capability: "reassign", run: d => agentActions.handleReassign(d), palette: "reassign manager — r", unavailable: needsAgent,
     help: { section: "Actions", key: "r", text: "reassign" } },
-  { id: "nickname", keys: ["N"], capability: "nickname", run: d => agentActions.handleRename(d), palette: "nickname agent — N",
+  { id: "nickname", keys: ["N"], capability: "nickname", run: d => agentActions.handleRename(d), palette: "nickname agent — N", unavailable: needsAgent,
     help: { section: "Actions", key: "N", text: "nickname agent" } },
   { id: "favorite", keys: ["."], capability: "mark", run: d => d.toggleFavorite(), palette: "favorite/unfavorite agent — .",
     help: { section: "Actions", key: ".", text: "favorite/unfavorite agent (★, Favorites tab)" } },
@@ -266,7 +296,7 @@ export const ACTIONS = [
     run: d => {
       if (d.rightPane.mode === "ERRORS") d.clearErrors();
     },
-    palette: "clear errors (in ERRORS) — c", unavailable: d => d.rightPane.mode === "ERRORS" ? null : "Show ERRORS (e) first" },
+    palette: "clear errors (in ERRORS) — c", unavailable: needs(errorsVisible, "ERRORS is not on screen: select an agent or repo, then e") },
   { id: "fix-health", keys: ["f"], capability: "fix-health", run: d => agentActions.handleResolveHealth(d), palette: "fix resolvable health warnings — f",
     footer: s => s.hasResolvableWarnings ? "f: fix" : null, help: { section: "Repo", key: "f", text: "fix resolvable health warnings" } },
   { id: "filter", keys: ["V"], capability: "filter", run: d => d.cycleRepoFilter(), palette: "cycle filter: all / non-empty / running-only — V",

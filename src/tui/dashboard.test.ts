@@ -15056,7 +15056,7 @@ describe("Unified peer repos in the Agents tree", () => {
     service.set({ incoming: [{ id: "first", label: "Laptop → worker", bytes: 3, total: 12 }] });
     dashboard.handleInput("/");
     const palette = assertDialog(dashboard.dialog, "fuzzy");
-    palette.onSelect(palette.allItems.indexOf("select incoming transfer (Esc then cancels it) — Ctrl-T"));
+    palette.onSelect(palette.allItems.indexOf("select incoming transfer — Ctrl-T"));
     expect(dashboard.dialog).toBeNull();
     expect(stripAnsi(dashboard.render(WIDTH)[0]!)).toStartWith("ib — › receiving Laptop → worker  3 / 12 bytes  Esc: cancel");
     dashboard.handleInput("\x1b");
@@ -19015,7 +19015,7 @@ describe("footer and palette regressions (plan Phase 6)", () => {
       "merge agent — m",
       "retire agent — x",
       "force kill agent (all if none selected) — !",
-      "resume agent — R",
+      "resume agent / restart coordinator — R",
       "pause agent — P",
       "move agent to another machine — M",
       "reassign manager — r",
@@ -19060,13 +19060,13 @@ describe("footer and palette regressions (plan Phase 6)", () => {
       "sidebar: Agents tab — 1",
       "sidebar: Teams tab — 2",
       "sidebar: Favorites tab — 3",
-      "cycle pane left — p / ←",
-      "cycle pane right — n / →",
-      "make focused panel narrower — [",
-      "make focused panel wider — ]",
-      "make focused panel shorter — {",
-      "make focused panel taller — }",
-      "select incoming transfer (Esc then cancels it) — Ctrl-T",
+      "cycle pane forward — p / ←",
+      "cycle pane backward — n / →",
+      "make sidebar or focused pane narrower — [",
+      "make sidebar or focused pane wider — ]",
+      "make sidebar panel or repo coordinator shorter — {",
+      "make sidebar panel or repo coordinator taller — }",
+      "select incoming transfer — Ctrl-T",
       "quit — Ctrl-C",
     ]);
   });

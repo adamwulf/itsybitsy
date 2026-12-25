@@ -2234,6 +2234,12 @@ export class DashboardComponent implements Component {
     return this.activeSelectionSource === "teams" && (this.channelPane.teamName !== null || this.teamsTree.selection === null);
   }
 
+  /** Whether the right pane's mode is on screen: a team, the system coordinator, a remote-only header and a peer coordinator draw their own view over it. */
+  get rightPaneVisible(): boolean {
+    if (this.teamChannelVisible || (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected)) return false;
+    return !this.remoteSelection || this.remoteSelection.kind === "remote-agent";
+  }
+
   private get expandedAgentsTreeVisible(): boolean {
     return this.rightPane.mode === "TREE" && !this.teamChannelVisible
       && !(this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected);
@@ -3047,7 +3053,7 @@ export class DashboardComponent implements Component {
         const { action } = commands[originalIndex]!;
         // The palette is a second way to press a key: the same read-only guard.
         if (this.refuseAction(action)) return;
-        // The list names every command, so one picked outside its context says what it needs.
+        // The list names every command, so one that cannot run here says what it needs.
         const unavailable = action.unavailable?.(this);
         if (unavailable) {
           this.setNotice(unavailable, "info");
@@ -4505,10 +4511,19 @@ export class DashboardComponent implements Component {
     this.persistLayout();
   }
 
-  /** `{` / `}`: height resize, sidebar panels only (SPEC §13.3.1). `}` is +1. */
+  /** What `{` / `}` resize in the current focus: the focused sidebar panel, the repo coordinator's part of REPO, or nothing. */
+  get heightResizeTarget(): "sidebar" | "repo-coordinator" | null {
+    const focus = this.focusManager.current();
+    if (focus === "agent-tree" || focus === "teams-tree" || focus === "info") return "sidebar";
+    return (focus === "right-pane" || focus === "repo-coordinator") && this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent
+      ? "repo-coordinator" : null;
+  }
+
+  /** `{` / `}`: height resize of heightResizeTarget (SPEC §13.3.1). `}` is +1. */
   resizeHeight(delta: 1 | -1): void {
     const focus = this.focusManager.current();
-    if (focus === "agent-tree" || focus === "teams-tree" || focus === "info") {
+    const target = this.heightResizeTarget;
+    if (target === "sidebar") {
       // `}` grows the focused panel by one row taken from the other, `{`
       // gives one back. teams-tree shares the sidebar tree region (and
       // heightOffsets.tree) with agent-tree (§17.3).
@@ -4524,7 +4539,7 @@ export class DashboardComponent implements Component {
       }
       this.tui?.requestRender();
     }
-    else if ((focus === "right-pane" || focus === "repo-coordinator") && this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent) {
+    else if (target === "repo-coordinator") {
       // Resize repo coordinator split: } grows coordinator, { shrinks it.
       // computeRepoCoordinatorSplit() normalizes the offset in-place to the clamped value (BUG-10),
       // so no separate revert check is needed — the render path enforces valid bounds.

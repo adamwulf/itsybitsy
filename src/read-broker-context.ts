@@ -4,7 +4,7 @@ import { verifyMetaAgainstSealStrict } from "./agent-seal";
 import { readAgentMeta, readBrokerTargetAgents, type Agent, type BrokerLookupBudget, type RepoReadInput } from "./agents";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
-import { readRegistryStrict } from "./registry";
+import { readRegistryStrict, resolveRepo } from "./registry";
 import { isRepoId } from "./repo-id";
 import { resolveAgentTarget } from "./resolve-target";
 import * as runtimeNames from "./runtime-names";
@@ -147,7 +147,10 @@ export async function verifyReadBrokerContext(ctx: ReadBrokerContext, command: "
     return readBrokerTargetAgents(inputs, budget);
   };
   const launchAliases = (agent: Agent) => (aliases.get(agent.repoPath) ?? []).map(path => runtimeNames.agentDir(path, agent.id));
-  return { ok: true as const, repoPath, agentDir, repos, readTargets, budget, launchAliases };
+  // `repos` holds physical paths, so a path spelled as it was registered is translated first.
+  const findRepo = (key: string) =>
+    resolveRepo(repos.find(repo => aliases.get(repo.path)?.includes(key))?.path ?? key, repos);
+  return { ok: true as const, repoPath, agentDir, repos, findRepo, readTargets, budget, launchAliases };
 }
 
 export async function resolveReadBrokerTarget(context: Extract<Awaited<ReturnType<typeof verifyReadBrokerContext>>, { ok: true }>, target: string) {

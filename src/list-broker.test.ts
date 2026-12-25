@@ -99,6 +99,8 @@ describe("ib list watchdog broker", () => {
     expect((await send({ cwd: join(cli.root, "other") })).stderr).toContain("invalid list request");
     expect((await send({ manager: 42 })).stderr).toContain("invalid list request");
     expect((await send({ noPeers: "true" })).stderr).toContain("invalid list request");
+    expect((await send({ repo: 42 })).stderr).toContain("invalid list request");
+    expect((await send({ repo: "" })).stderr).toContain("invalid list request");
     expect((await send({})).stderr).toContain("does not match its sealed record");
   });
 });

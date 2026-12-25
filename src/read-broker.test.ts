@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { symlink } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import { brokerProcessParentCtx } from "./read-broker";
 import { resetUserHome, setUserHome } from "./home";
@@ -140,6 +140,46 @@ describe("typed watchdog views", () => {
     expect(visibleWidth(stateLines[releaseRow + 1]!)).toBeLessThanOrEqual(14);
   });
 
+  test("list and tree --repo show one repo through the watchdog, by name or path", async () => {
+    const own = await cli.addRepo("own");
+    const other = await cli.addRepo("other");
+    const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
+    await cli.addAgent(other, "target", { tmux_session: "" });
+    const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
+    await withFixtureWatchdog(caller, deps, async () => {
+      for (const command of ["list", "tree"]) {
+        // The relative path is relative to the caller, not to its watchdog.
+        for (const key of ["other", other, relative(caller.sessionCwd, other)]) {
+          const result = await cli.run([command, "--repo", key], options);
+          expect(result).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+          expect(result.stdout).toContain("target");
+          for (const hidden of ["caller", "@system"]) expect(result.stdout).not.toContain(hidden);
+        }
+        const missing = await cli.run([command, "--repo", "missing"], options);
+        expect(missing).toMatchObject({ exitCode: 1, stdout: "", stderr: "Repo not found: missing\n", violations: [] });
+      }
+    });
+  });
+
+  test("tree --repo accepts the registered spelling of a repo path that goes through a link", async () => {
+    const own = await cli.addRepo("own");
+    const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
+    const target = await cli.addRepo("target");
+    await cli.addAgent(target, "linked", { tmux_session: "" });
+    const link = join(cli.root, "link");
+    await symlink(target, link);
+    const registry = join(cli.home, ".itsybitsy", "repos.json");
+    const { repos } = await Bun.file(registry).json();
+    await Bun.write(registry, JSON.stringify({ repos: repos.map((repo: { path: string }) =>
+      repo.path === target ? { ...repo, path: link } : repo) }));
+    const result = await withFixtureWatchdog(caller, deps, () => cli.run(["tree", "--repo", link], {
+      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
+    }));
+    expect(result).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+    expect(result.stdout).toContain("linked");
+    expect(result.stdout).not.toContain("caller");
+  });
+
   test("questions keeps --all and active-agent filtering across repos", async () => {
     const own = await cli.addRepo("own");
     const other = await cli.addRepo("other");
@@ -235,6 +275,9 @@ describe("typed watchdog views", () => {
       { op: "questions", all: true, file: "/etc/hosts" },
       { op: "tree", verbose: true, width: 1e10 },
       { op: "tree", verbose: true, width: 120, noPeers: "true" },
+      { op: "tree", verbose: true, width: 120, repo: "" },
+      { op: "tree", verbose: true, width: 120, repo: "own\u001b[2J" },
+      { op: "state", json: true, verbose: false, repo: "own" },
       { op: "info", target: caller.id, command: "git" },
       { op: "nickname", target: caller.id, clear: true },
       { op: "roster", team: "team", prune: true },

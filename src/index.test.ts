@@ -1,7 +1,7 @@
 import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm, utimes } from "fs/promises";
 import { tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
 import { makeAgent, makeSpawnResult } from "./test-utils";
 import {
   collectAgents,
@@ -2502,5 +2502,84 @@ describe("system coordinator in ib list and ib tree", () => {
     expect(lines[0]).toContain("@system");
     expect(lines[0]).toContain("System coordinator");
     expect(tree.stdout).toContain("agent-one");
+  });
+});
+
+describe("ib list and ib tree --repo", () => {
+  let cli: CliFixture;
+  let app: string;
+  let other: string;
+  beforeEach(async () => {
+    cli = await createCliFixture();
+    app = await cli.addRepo("app", { nickname: "Main" });
+    other = await cli.addRepo("other");
+    await cli.addAgent(app, "agent-lead", { nickname: "lead", tmux_session: "" });
+    await cli.addAgent(app, "agent-app-child", { manager: "agent-lead", tmux_session: "" });
+    await cli.addAgent(other, "agent-lead", { nickname: "lead", tmux_session: "" });
+    await cli.addAgent(other, "agent-other-child", { manager: "agent-lead", tmux_session: "" });
+    await cli.addAgent(other, "agent-other-boss", { tmux_session: "" });
+    const generation = crypto.randomUUID();
+    const peerDir = join(cli.home, ".itsybitsy", "peer");
+    await Bun.write(join(peerDir, "endpoint.lock"), `${process.pid}\n${generation}`);
+    await Bun.write(join(peerDir, "remote-agents.json"), JSON.stringify({ generation, peers: [
+      { name: "laptop-b", connected: true, agents: [{ repo: "app", id: "agent-remote", state: "waiting" }] },
+    ] }));
+  });
+  afterEach(async () => { await cli.cleanup(); });
+
+  test.each(["list", "tree"])("ib %s shows one repo by name, nickname or path, without @system and peers", async (command) => {
+    const all = await cli.run([command], { allowedProcesses: [["tmux"]] });
+    for (const shown of ["@system", "agent-app-child", "agent-other-child", "agent-remote"]) expect(all.stdout).toContain(shown);
+
+    // No tmux is allowed: neither the system coordinator nor another repo is observed.
+    for (const args of [["app"], ["MAIN"], [app], ["./app"]]) {
+      const result = await cli.run([command, "--repo", ...args], { cwd: dirname(app) });
+      expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+      expect(result.stdout).toContain("agent-app-child");
+      for (const hidden of ["@system", other, "agent-other-child", "agent-remote"]) expect(result.stdout).not.toContain(hidden);
+    }
+  });
+
+  test("a selected repo without agents says so", async () => {
+    const empty = await cli.addRepo("empty");
+    const list = await cli.run(["list", "--repo", "empty"]);
+    expect(list).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(Bun.stripANSI(list.stdout)).toBe(`empty  →  ${empty}\n  (no agents)\n`);
+    expect(await cli.run(["tree", "--repo", "empty"])).toMatchObject({
+      exitCode: 0, stdout: "No agents found in empty.\n", stderr: "",
+    });
+  });
+
+  test("ib list --json --repo prints only that repo's rows", async () => {
+    const result = await cli.run(["list", "--json", "--repo", "other"]);
+    expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+    const rows: { id: string; repoPath: string }[] = JSON.parse(result.stdout);
+    expect(rows.map(row => row.id).sort()).toEqual(["agent-lead", "agent-other-boss", "agent-other-child"]);
+    expect(rows.every(row => row.repoPath === other)).toBe(true);
+  });
+
+  test("ib list --repo looks up a bare --manager in that repo and refuses one from another repo", async () => {
+    for (const [repo, child] of [["app", "agent-app-child"], ["other", "agent-other-child"]] as const) {
+      const result = await cli.run(["list", "--json", "--repo", repo, "--manager", "lead"], { cwd: app });
+      expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+      expect(JSON.parse(result.stdout)).toMatchObject([{ id: child }]);
+    }
+    for (const manager of ["agent-other-boss", "@other/lead"]) {
+      const result = await cli.run(["list", "--repo", "app", "--manager", manager]);
+      expect(result).toMatchObject({ exitCode: 1, stdout: "", stderr: `Agent not found: ${manager} in repo Main\n` });
+    }
+  });
+
+  test.each(["list", "ls", "tree", "agents"])("ib %s refuses an unknown, ambiguous or missing --repo", async (command) => {
+    expect(await cli.run([command, "--repo", "missing"])).toMatchObject({ exitCode: 1, stdout: "", stderr: "Repo not found: missing\n" });
+    for (const args of [["--repo"], ["--repo", ""], ["--repo", "--no-peers"]]) {
+      expect(await cli.run([command, ...args])).toMatchObject({
+        exitCode: 1, stdout: "", stderr: "Error: --repo requires a repo name or path\n",
+      });
+    }
+    await cli.addRepo("third", { nickname: "other" });
+    const ambiguous = await cli.run([command, "--repo", "other"]);
+    expect(ambiguous).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(ambiguous.stderr).toContain('Ambiguous repo "other" matches multiple registered repos');
   });
 });

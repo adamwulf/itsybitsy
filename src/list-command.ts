@@ -1,11 +1,13 @@
 import { buildAgentTree, collectManagedAgents, detectAgentStates, readAllAgents, resolveAgentIcon, type Agent } from "./agents";
 import type { IbCommandResult } from "./ib-commands";
-import { listRepos, repoDisplayName } from "./registry";
+import { listRepos, repoDisplayName, repoResolutionError, resolveRepo } from "./registry";
 import { sameRepoPath } from "./repo-identity";
 import { resolveAgentTarget } from "./resolve-target";
 
 export interface ListOptions {
   manager?: string;
+  /** Name, nickname or path of the one registered repo to list. */
+  repo?: string;
   json: boolean;
   verbose: boolean;
   noPeers?: boolean;
@@ -29,18 +31,28 @@ export function collectAgents(
 }
 
 export async function listAgents(options: ListOptions, cwd: string): Promise<IbCommandResult> {
-  const repos = await listRepos();
+  const fail = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
+  const registered = await listRepos();
+  let repos = registered;
+  if (options.repo !== undefined) {
+    const resolved = resolveRepo(options.repo, registered, cwd);
+    if (!resolved.ok) return fail(repoResolutionError(options.repo, resolved));
+    repos = [resolved.repo];
+  }
+  const selected = options.repo === undefined ? undefined : repos[0]!;
   let manager: Agent | null = null;
   if (options.manager !== undefined) {
-    const resolved = await resolveAgentTarget(options.manager, repos, cwd, "local-agent");
-    if (!resolved.agent) {
-      return { ok: false, exitCode: 1, stdout: "", stderr: resolved.error ?? `Agent not found: ${options.manager}` };
-    }
+    // A bare manager name is looked up in the selected repo first, as it is in the caller's repo without --repo.
+    const resolved = await resolveAgentTarget(options.manager, registered, selected?.path ?? cwd, "local-agent");
+    if (!resolved.agent) return fail(resolved.error ?? `Agent not found: ${options.manager}`);
     manager = resolved.agent;
+    if (selected && !sameRepoPath(selected.path, manager.repoPath)) {
+      return fail(`Agent not found: ${options.manager} in repo ${repoDisplayName(selected)}`);
+    }
   }
 
   const { readPeerAgentGroups, peerAgentJson, formatPeerAgentGroups } = await import("./peer-listing");
-  const peers = await readPeerAgentGroups(options.noPeers || !!manager);
+  const peers = await readPeerAgentGroups(options.noPeers || !!manager || !!selected);
   if (repos.length === 0 && peers.length === 0) {
     return { ok: true, exitCode: 0, stdout: "No repos registered. Use 'ib add <path>' to add one.", stderr: "" };
   }
@@ -52,9 +64,9 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
   // Listing only observes agent state.
   await detectAgentStates(agents, { reap: false });
   const roots = buildAgentTree(agents);
-  // The system coordinator belongs to no repo; a manager listing is about that manager's team.
+  // The system coordinator belongs to no repo, so a repo listing omits it; a manager listing is about that manager's team.
   const { readSystemCoordinatorListing } = await import("./coordinator");
-  const coordinator = manager || !repos.length ? null : await readSystemCoordinatorListing();
+  const coordinator = manager || selected || !repos.length ? null : await readSystemCoordinatorListing();
 
   if (options.json) {
     const rows = manager ? collectManagedAgents(agents, manager) : [];

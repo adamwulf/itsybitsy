@@ -480,7 +480,7 @@ const PALETTE: readonly PaletteCase[] = [
   { label: "go to the question's agent (in QUESTIONS) — g", local: says("No question on screen: select an agent or repo, then q"), remote: "AC" },
   { label: "answer question (in QUESTIONS) — Enter", local: says("No question on screen: select an agent or repo, then q"), remote: "AC" },
   { label: "acknowledge question (in QUESTIONS) — Esc", local: says("No question on screen: select an agent or repo, then q"), remote: "AC" },
-  { label: "clear errors (in ERRORS) — c", local: says("ERRORS is not on screen: select an agent or repo, then e"), remote: "AC" },
+  { label: "clear errors (in ERRORS) — c", local: says("No error to clear on screen: select an agent or repo, then e"), remote: "AC" },
   { label: "kill orphaned tmux session (in ERRORS) — Enter", local: says("No orphaned tmux session on screen: select an agent or repo, then e"), remote: "AC" },
   {
     label: "send message — s", local: ran("handleSend"), remote: "ACP",
@@ -961,6 +961,7 @@ describe("action matrix: the contextual exceptions", () => {
       const f = agentsFixture({ orphans: ["ib-orphan-1"] });
       selectRow(f, row);
       const d = f.dashboard;
+      d.addError("boom");
       d.handleInput("e");
       const spies = spyHandlers(d, ["d.handleCommandPalette"]);
       try {
@@ -980,7 +981,7 @@ describe("action matrix: the contextual exceptions", () => {
     const questionSteps = ["go to the question's agent (in QUESTIONS) — g", "answer question (in QUESTIONS) — Enter", "acknowledge question (in QUESTIONS) — Esc"]
       .map((palette) => [palette, { palette }, noQuestion] as const);
     const errorSteps = [
-      ["clear", { palette: "clear errors (in ERRORS) — c" }, says("ERRORS is not on screen: select an agent or repo, then e")],
+      ["clear", { palette: "clear errors (in ERRORS) — c" }, says("No error to clear on screen: select an agent or repo, then e")],
       ["kill", { palette: "kill orphaned tmux session (in ERRORS) — Enter" }, says("No orphaned tmux session on screen: select an agent or repo, then e")],
     ] as const;
     const check = (name: string, d: DashboardComponent, mode: "QUESTIONS" | "ERRORS", steps: typeof questionSteps | typeof errorSteps) => {
@@ -1001,6 +1002,7 @@ describe("action matrix: the contextual exceptions", () => {
     team.rightPane.questions = [question("q-1")];
     team.rightPane.orphanedTmuxSessions = ["ib-orphan-1"];
     for (const [name, d] of [["system-coordinator", f.dashboard], ["team-anchor", team]] as const) {
+      d.addError("boom");
       check(name, d, "QUESTIONS", questionSteps);
       expect(d.rightPane.filteredQuestions).toHaveLength(1);
       check(name, d, "ERRORS", errorSteps);
@@ -1010,7 +1012,10 @@ describe("action matrix: the contextual exceptions", () => {
     const empty = agentsFixture();
     selectRow(empty, "local-agent");
     check("local-agent", empty.dashboard, "QUESTIONS", questionSteps);
-    check("local-agent", empty.dashboard, "ERRORS", [errorSteps[1]]);
+    check("local-agent", empty.dashboard, "ERRORS", errorSteps);
+    // An orphaned session is not an error to clear.
+    empty.dashboard.rightPane.orphanedTmuxSessions = ["ib-orphan-1"];
+    check("local-agent", empty.dashboard, "ERRORS", [errorSteps[0]]);
   });
 
   test("the palette's taller and shorter resize what their labels name, and say so when the focus has nothing to resize", () => {
@@ -1048,6 +1053,14 @@ describe("action matrix: the contextual exceptions", () => {
     const offsets = { ...d.sidebar.heightOffsets };
     pick(TALLER);
     expect(notices.mock.calls).toEqual([["Focus a sidebar panel or a repo's coordinator first (Tab)", "info"]]);
+    expect(d.sidebar.heightOffsets).toEqual(offsets);
+
+    // TREE hides the sidebar tree, so its split is not on screen.
+    d.focusManager.setFocus("agent-tree");
+    d.jumpToMode("TREE");
+    notices.mockClear();
+    pick(TALLER);
+    expect(notices.mock.calls).toEqual([["Leave TREE first: it hides the sidebar tree", "info"]]);
     expect(d.sidebar.heightOffsets).toEqual(offsets);
     notices.mockRestore();
   });

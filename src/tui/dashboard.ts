@@ -2240,7 +2240,8 @@ export class DashboardComponent implements Component {
     return !this.remoteSelection || this.remoteSelection.kind === "remote-agent";
   }
 
-  private get expandedAgentsTreeVisible(): boolean {
+  /** Whether TREE draws the Agents tree in the main area; the sidebar then hides its own. */
+  get expandedAgentsTreeVisible(): boolean {
     return this.rightPane.mode === "TREE" && !this.teamChannelVisible
       && !(this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected);
   }

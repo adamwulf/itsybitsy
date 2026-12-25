@@ -16,7 +16,7 @@
  *   row until that row's set names its capability.
  * - **Palette.** PALETTE_ORDER lists the entries the palette shows, by id:
  *   every action, but for `/` itself and the `x` that repeats `D`. Each label
- *   ends in its action's keys. A palette entry runs its action directly,
+ *   ends in its action's keys, if it has any. A palette entry runs its action directly,
  *   without key resolution, and passes the same guard; one that needs another
  *   selection, focus or list on screen (`unavailable`) shows a notice instead.
  * - **Footer.** FOOTER_LAYOUTS lists, by id, the hints of the two footer
@@ -128,11 +128,14 @@ const needsRecipient = needs(d => !!d.remoteSelection || activeTeam(d) !== null 
   || d.agentTree.isSystemCoordinatorSelected || (!!d.agentTree.selectedRepoHeader && !!d.rightPane.repoCoordinatorAgent),
 "Select an agent, team or coordinator first");
 const needsPanes = needs(d => d.activeSelectionSource === "agents" || !!activeTeamMember(d), "A team's view has no panes to cycle");
-const needsHeightTarget = needs(d => d.heightResizeTarget !== null, "Focus a sidebar panel or a repo's coordinator first (Tab)");
+/** TREE hides the sidebar tree, so `{` / `}` move a split that is not on screen. */
+const needsHeightTarget = (d: DashboardComponent): string | null => d.expandedAgentsTreeVisible ? "Leave TREE first: it hides the sidebar tree"
+  : d.heightResizeTarget === null ? "Focus a sidebar panel or a repo's coordinator first (Tab)" : null;
 /**
- * The lists of QUESTIONS and ERRORS. Their keys follow the pane's mode alone,
- * but a team's or the system coordinator's view can cover it, and the palette
- * must not act on a question or a session the user cannot see.
+ * The lists of QUESTIONS and ERRORS. Their keys read the pane's mode, not
+ * whether it is on screen: a team's or the system coordinator's view can cover
+ * it. The palette also needs the list on screen, with something in it to act
+ * on, so it never changes what the user cannot see.
  */
 const needsQuestion = needs(d => d.rightPaneVisible && d.rightPane.mode === "QUESTIONS"
   && !!d.rightPane.filteredQuestions[d.rightPane.questionsSelectedIndex], "No question on screen: select an agent or repo, then q");
@@ -296,7 +299,8 @@ export const ACTIONS = [
     run: d => {
       if (d.rightPane.mode === "ERRORS") d.clearErrors();
     },
-    palette: "clear errors (in ERRORS) — c", unavailable: needs(errorsVisible, "ERRORS is not on screen: select an agent or repo, then e") },
+    palette: "clear errors (in ERRORS) — c", 
+    unavailable: needs(d => errorsVisible(d) && d.rightPane.errors.length > 0, "No error to clear on screen: select an agent or repo, then e") },
   { id: "fix-health", keys: ["f"], capability: "fix-health", run: d => agentActions.handleResolveHealth(d), palette: "fix resolvable health warnings — f",
     footer: s => s.hasResolvableWarnings ? "f: fix" : null, help: { section: "Repo", key: "f", text: "fix resolvable health warnings" } },
   { id: "filter", keys: ["V"], capability: "filter", run: d => d.cycleRepoFilter(), palette: "cycle filter: all / non-empty / running-only — V",

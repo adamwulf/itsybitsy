@@ -2566,6 +2566,8 @@ When `agent-tree` has focus:
 - All existing keybindings work as before (j/k navigation, p/n pane cycling, action keys, dialog triggers)
 - This is the default focus state on startup
 
+**Command palette (`/`).** A fuzzy list of every dashboard command, each label ending in its keys (`merge agent — m`), plus the right pane modes that have no key. Choosing one runs it on the current selection, past the same read-only guard as its key (§20.5). The list is the same on every row: a command that needs another selection or pane (`edit team roster (on a team) — t`, `answer question (in QUESTIONS) — Enter`) shows a notice saying what it needs instead of running. Keys that belong to a focused field, list or dialog, and Esc on a send in flight, are not listed.
+
 ### 13.6 Default Focus
 
 On startup, focus is set to `agent-tree`. This ensures all existing keybindings work immediately without any behavioral change for users who don't use Tab.

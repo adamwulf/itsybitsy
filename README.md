@@ -299,7 +299,7 @@ Press `?` in the dashboard for this list.
 | Navigate | `j` / `k` / `↑↓` | Select agent |
 | | `1` / `2` / `3` | Switch sidebar (Agents / Teams / Favorites) |
 | | `@` | Fuzzy jump to agent/repo/coordinator |
-| | `/` | Fuzzy mode picker |
+| | `/` | Command palette: fuzzy search every dashboard command, each with its key, and run it |
 | Panes | `p` / `n` / `←→` | Cycle right pane mode |
 | | `d` / `g` / `e` / `q` | Diff / status / errors / questions |
 | | `[` / `]` | Resize split |

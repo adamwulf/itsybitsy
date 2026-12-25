@@ -2248,6 +2248,21 @@ export class DashboardComponent implements Component {
     return this.activeSelectionSource === "agents" ? this.agentTree.selectedRemote : null;
   }
 
+  /** The transfers arriving from peers, each a `receiving …` entry in the header alert (SPEC §20.5). */
+  get incomingTransfers() {
+    return this.peerService?.view().incoming ?? [];
+  }
+
+  /** Ctrl-T: select the next incoming transfer, which Esc then cancels. */
+  selectNextReceipt(): void {
+    const incoming = this.incomingTransfers;
+    if (!incoming.length) return;
+    const index = incoming.findIndex(row => row.id === this.selectedReceipt);
+    this.selectedReceipt = incoming[(index + 1) % incoming.length]!.id;
+    this.invalidate();
+    this.tui?.requestRender();
+  }
+
   private escapeSend() {
     if (!this.pendingRemoteSends.size || this._dialog) return;
     if (this.selectedReceipt && this.peerService?.view().incoming?.some(row => row.id === this.selectedReceipt)) return;
@@ -2886,6 +2901,14 @@ export class DashboardComponent implements Component {
     }
   }
 
+  /** What a Ctrl+C runs in `ib watch`; startDashboard sets it. */
+  onQuit: (() => void) | null = null;
+
+  /** The palette's quit: what a Ctrl+C does, the notice of a move under way included. */
+  quit(): void {
+    this.onQuit?.();
+  }
+
   /** Until when a second Ctrl+C forces the quit: while the move-in-progress notice shows. */
   private forceQuitUntil = 0;
 
@@ -3005,7 +3028,8 @@ export class DashboardComponent implements Component {
   /**
    * `/`: the command palette, the action table's palette entries in
    * PALETTE_ORDER (action-table.ts). A command runs its action directly, with
-   * no key resolution, after the same read-only guard as its key.
+   * no key resolution, after the same read-only guard as its key, or shows why
+   * it is unavailable here.
    */
   handleCommandPalette() {
     const commands = paletteActions();
@@ -3023,6 +3047,12 @@ export class DashboardComponent implements Component {
         const { action } = commands[originalIndex]!;
         // The palette is a second way to press a key: the same read-only guard.
         if (this.refuseAction(action)) return;
+        // The list names every command, so one picked outside its context says what it needs.
+        const unavailable = action.unavailable?.(this);
+        if (unavailable) {
+          this.setNotice(unavailable, "info");
+          return;
+        }
         action.run(this);
         this.tui?.requestRender();
       },
@@ -3970,12 +4000,9 @@ export class DashboardComponent implements Component {
       }
     }
 
-    const incoming = this.peerService?.view().incoming ?? [];
+    const incoming = this.incomingTransfers;
     if (incoming.length && matchesKey(data, Key.ctrl("t"))) {
-      const index = incoming.findIndex(row => row.id === this.selectedReceipt);
-      this.selectedReceipt = incoming[(index + 1) % incoming.length]!.id;
-      this.invalidate();
-      this.tui?.requestRender();
+      this.selectNextReceipt();
       return;
     }
     if (incoming.some(row => row.id === this.selectedReceipt) && matchesKey(data, Key.escape)) {
@@ -5666,13 +5693,15 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     logToWatchLog(`[bounce] quitting ib watch in ${BOUNCE_QUIT_DELAY_MS}ms`);
     setTimeout(() => quitDashboard(false), BOUNCE_QUIT_DELAY_MS);
   });
+  // A move under way: the first Ctrl+C only says so; a second forces the quit.
+  const onQuit = () => {
+    const action = dashboard.ctrlC(peerService.movesUnderWay());
+    if (action !== "warn") quitDashboard(true, action === "force");
+  };
+  dashboard.onQuit = onQuit;
   installDashboardInput(tui, {
     onInput: (data) => dashboard.handleInput(data),
-    // A move under way: the first Ctrl+C only says so; a second forces the quit.
-    onQuit: () => {
-      const action = dashboard.ctrlC(peerService.movesUnderWay());
-      if (action !== "warn") quitDashboard(true, action === "force");
-    },
+    onQuit,
     filterTerminalResponse: colorDetection.inputFilter,
     typePickerKeyboard,
   });

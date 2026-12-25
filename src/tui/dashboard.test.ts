@@ -14626,6 +14626,21 @@ describe("Unified peer repos in the Agents tree", () => {
     expect(dashboard.ctrlC(true, 1_000 + dashboard.noticeMs)).toBe("warn");
   });
 
+  test("the palette's quit runs what Ctrl+C runs, which startDashboard hands to both", async () => {
+    const { dashboard } = setup();
+    const onQuit = mock(() => {});
+    dashboard.onQuit = onQuit;
+    dashboard.handleInput("/");
+    const palette = assertDialog(dashboard.dialog, "fuzzy");
+    palette.onSelect(palette.allItems.indexOf("quit — Ctrl-C"));
+    expect(dashboard.dialog).toBeNull();
+    expect(onQuit).toHaveBeenCalledTimes(1);
+
+    const source = await Bun.file(join(import.meta.dir, "dashboard.ts")).text();
+    const wiring = source.slice(source.indexOf("  dashboard.onQuit = onQuit;\n"));
+    expect(wiring).toStartWith("  dashboard.onQuit = onQuit;\n  installDashboardInput(tui, {\n    onInput: (data) => dashboard.handleInput(data),\n    onQuit,\n");
+  });
+
   test("a forced quit does not wait for a move: the service's shutdown is told to abandon it", async () => {
     const { dashboard } = setup();
     const steps: string[] = [];
@@ -15032,6 +15047,18 @@ describe("Unified peer repos in the Agents tree", () => {
     expect(dashboard.render(WIDTH).slice(1).map(stripAnsi)).toEqual(before.slice(1));
     dashboard.handleInput("\x14");
     expect(header()).toStartWith("ib — › receiving Laptop → worker  3 / 12 bytes  Esc: cancel");
+    dashboard.handleInput("\x1b");
+    expect(service.cancelReceipt.mock.calls).toEqual([["first"]]);
+  });
+
+  test("the palette's select-transfer selects an incoming transfer as Ctrl-T does", () => {
+    const { dashboard, service } = setup();
+    service.set({ incoming: [{ id: "first", label: "Laptop → worker", bytes: 3, total: 12 }] });
+    dashboard.handleInput("/");
+    const palette = assertDialog(dashboard.dialog, "fuzzy");
+    palette.onSelect(palette.allItems.indexOf("select incoming transfer — Ctrl-T"));
+    expect(dashboard.dialog).toBeNull();
+    expect(stripAnsi(dashboard.render(WIDTH)[0]!)).toStartWith("ib — › receiving Laptop → worker  3 / 12 bytes  Esc: cancel");
     dashboard.handleInput("\x1b");
     expect(service.cancelReceipt.mock.calls).toEqual([["first"]]);
   });
@@ -18974,21 +19001,35 @@ describe("footer and palette regressions (plan Phase 6)", () => {
       "INITIAL PROMPT — show initial prompt",
       "DENIALS — show tool denials",
       "TREE — show full agent tree",
-      "ERRORS — show errors",
-      "DIFF — run ib diff",
-      "STATUS — run ib status",
-      "QUESTIONS — show pending questions",
+      "ERRORS — show errors — e",
+      "DIFF — run ib diff — d",
+      "STATUS — run ib status — g",
+      "QUESTIONS — show pending questions — q",
+      "go to the question's agent (in QUESTIONS) — g",
+      "answer question (in QUESTIONS) — Enter",
+      "acknowledge question (in QUESTIONS) — Esc",
+      "clear errors (in ERRORS) — c",
+      "kill orphaned tmux session (in ERRORS) — Enter",
       "send message — s",
+      "cross-repo send — E",
       "merge agent — m",
       "retire agent — x",
-      "force kill agent — !",
-      "resume agent — R",
+      "force kill agent (all if none selected) — !",
+      "resume agent / restart coordinator — R",
       "pause agent — P",
       "move agent to another machine — M",
       "reassign manager — r",
       "nickname agent — N",
+      "add permission / toggle sub-agent spawning — b",
+      "favorite/unfavorite agent — .",
       "new agent — a",
       "clone repo here (peer-only repo) — c",
+      "create team — T",
+      "add agent to team / remove from team — t",
+      "edit team roster (on a team) — t",
+      "disband team / remove a member (on a team) — x",
+      "remove from team / retire (on a team member) — x",
+      "kill system coordinator (on its row) — x",
       "open worktree — w",
       "open diff in tool — o",
       "open diff vs manager in tool — O",
@@ -18997,7 +19038,12 @@ describe("footer and palette regressions (plan Phase 6)", () => {
       "debug snapshot — S",
       "fuzzy jump to agent/repo/coordinator — @",
       "add repo — A",
-      "remove repo — D",
+      "remove repo (on header) — x / D",
+      "rename repo (on header) — r",
+      "pin/unpin repo (on header) — .",
+      "cycle filter: all / non-empty / running-only — V",
+      "fix resolvable health warnings — f",
+      "re-check repo health — H",
       "help — ?",
       "setup (Hooks, Config, Peers, Scheduled) — h",
       "setup: Peers tab — I",
@@ -19005,6 +19051,23 @@ describe("footer and palette regressions (plan Phase 6)", () => {
       "scroll down — l",
       "scroll all the way with ; — :",
       "scroll all the way with l — L",
+      "select next row — j / ↓",
+      "select previous row — k / ↑",
+      "select next repo/team — J",
+      "select previous repo/team — K",
+      "focus next panel — Tab",
+      "focus previous panel — Shift+Tab",
+      "sidebar: Agents tab — 1",
+      "sidebar: Teams tab — 2",
+      "sidebar: Favorites tab — 3",
+      "cycle pane forward — p / ←",
+      "cycle pane backward — n / →",
+      "make sidebar or focused pane narrower — [",
+      "make sidebar or focused pane wider — ]",
+      "make sidebar panel or repo coordinator shorter — {",
+      "make sidebar panel or repo coordinator taller — }",
+      "select incoming transfer — Ctrl-T",
+      "quit — Ctrl-C",
     ]);
   });
 });

@@ -1403,7 +1403,7 @@ describe("handleHelp", () => {
       row("j / k / ↑↓", "select agent"),
       row("1 / 2 / 3", "switch sidebar (Agents / Teams / Favorites)"),
       row("@", "fuzzy jump to agent/repo/coordinator"),
-      row("/", "fuzzy mode picker"),
+      row("/", "command palette: search every command"),
       "",
       header("Panes"),
       row("p / n / ←→", "cycle pane left/right"),

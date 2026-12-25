@@ -2234,7 +2234,14 @@ export class DashboardComponent implements Component {
     return this.activeSelectionSource === "teams" && (this.channelPane.teamName !== null || this.teamsTree.selection === null);
   }
 
-  private get expandedAgentsTreeVisible(): boolean {
+  /** Whether the right pane's mode is on screen: a team, the system coordinator, a remote-only header and a peer coordinator draw their own view over it. */
+  get rightPaneVisible(): boolean {
+    if (this.teamChannelVisible || (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected)) return false;
+    return !this.remoteSelection || this.remoteSelection.kind === "remote-agent";
+  }
+
+  /** Whether TREE draws the Agents tree in the main area; the sidebar then hides its own. */
+  get expandedAgentsTreeVisible(): boolean {
     return this.rightPane.mode === "TREE" && !this.teamChannelVisible
       && !(this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected);
   }
@@ -2246,6 +2253,21 @@ export class DashboardComponent implements Component {
   /** Only the Agents tree can own a remote selection. */
   get remoteSelection(): RemoteEntry | null {
     return this.activeSelectionSource === "agents" ? this.agentTree.selectedRemote : null;
+  }
+
+  /** The transfers arriving from peers, each a `receiving …` entry in the header alert (SPEC §20.5). */
+  get incomingTransfers() {
+    return this.peerService?.view().incoming ?? [];
+  }
+
+  /** Ctrl-T: select the next incoming transfer, which Esc then cancels. */
+  selectNextReceipt(): void {
+    const incoming = this.incomingTransfers;
+    if (!incoming.length) return;
+    const index = incoming.findIndex(row => row.id === this.selectedReceipt);
+    this.selectedReceipt = incoming[(index + 1) % incoming.length]!.id;
+    this.invalidate();
+    this.tui?.requestRender();
   }
 
   private escapeSend() {
@@ -2886,6 +2908,14 @@ export class DashboardComponent implements Component {
     }
   }
 
+  /** What a Ctrl+C runs in `ib watch`; startDashboard sets it. */
+  onQuit: (() => void) | null = null;
+
+  /** The palette's quit: what a Ctrl+C does, the notice of a move under way included. */
+  quit(): void {
+    this.onQuit?.();
+  }
+
   /** Until when a second Ctrl+C forces the quit: while the move-in-progress notice shows. */
   private forceQuitUntil = 0;
 
@@ -3005,7 +3035,8 @@ export class DashboardComponent implements Component {
   /**
    * `/`: the command palette, the action table's palette entries in
    * PALETTE_ORDER (action-table.ts). A command runs its action directly, with
-   * no key resolution, after the same read-only guard as its key.
+   * no key resolution, after the same read-only guard as its key, or shows why
+   * it is unavailable here.
    */
   handleCommandPalette() {
     const commands = paletteActions();
@@ -3023,6 +3054,12 @@ export class DashboardComponent implements Component {
         const { action } = commands[originalIndex]!;
         // The palette is a second way to press a key: the same read-only guard.
         if (this.refuseAction(action)) return;
+        // The list names every command, so one that cannot run here says what it needs.
+        const unavailable = action.unavailable?.(this);
+        if (unavailable) {
+          this.setNotice(unavailable, "info");
+          return;
+        }
         action.run(this);
         this.tui?.requestRender();
       },
@@ -3970,12 +4007,9 @@ export class DashboardComponent implements Component {
       }
     }
 
-    const incoming = this.peerService?.view().incoming ?? [];
+    const incoming = this.incomingTransfers;
     if (incoming.length && matchesKey(data, Key.ctrl("t"))) {
-      const index = incoming.findIndex(row => row.id === this.selectedReceipt);
-      this.selectedReceipt = incoming[(index + 1) % incoming.length]!.id;
-      this.invalidate();
-      this.tui?.requestRender();
+      this.selectNextReceipt();
       return;
     }
     if (incoming.some(row => row.id === this.selectedReceipt) && matchesKey(data, Key.escape)) {
@@ -4478,10 +4512,19 @@ export class DashboardComponent implements Component {
     this.persistLayout();
   }
 
-  /** `{` / `}`: height resize, sidebar panels only (SPEC §13.3.1). `}` is +1. */
+  /** What `{` / `}` resize in the current focus: the focused sidebar panel, the repo coordinator's part of REPO, or nothing. */
+  get heightResizeTarget(): "sidebar" | "repo-coordinator" | null {
+    const focus = this.focusManager.current();
+    if (focus === "agent-tree" || focus === "teams-tree" || focus === "info") return "sidebar";
+    return (focus === "right-pane" || focus === "repo-coordinator") && this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent
+      ? "repo-coordinator" : null;
+  }
+
+  /** `{` / `}`: height resize of heightResizeTarget (SPEC §13.3.1). `}` is +1. */
   resizeHeight(delta: 1 | -1): void {
     const focus = this.focusManager.current();
-    if (focus === "agent-tree" || focus === "teams-tree" || focus === "info") {
+    const target = this.heightResizeTarget;
+    if (target === "sidebar") {
       // `}` grows the focused panel by one row taken from the other, `{`
       // gives one back. teams-tree shares the sidebar tree region (and
       // heightOffsets.tree) with agent-tree (§17.3).
@@ -4497,7 +4540,7 @@ export class DashboardComponent implements Component {
       }
       this.tui?.requestRender();
     }
-    else if ((focus === "right-pane" || focus === "repo-coordinator") && this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent) {
+    else if (target === "repo-coordinator") {
       // Resize repo coordinator split: } grows coordinator, { shrinks it.
       // computeRepoCoordinatorSplit() normalizes the offset in-place to the clamped value (BUG-10),
       // so no separate revert check is needed — the render path enforces valid bounds.
@@ -5666,13 +5709,15 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     logToWatchLog(`[bounce] quitting ib watch in ${BOUNCE_QUIT_DELAY_MS}ms`);
     setTimeout(() => quitDashboard(false), BOUNCE_QUIT_DELAY_MS);
   });
+  // A move under way: the first Ctrl+C only says so; a second forces the quit.
+  const onQuit = () => {
+    const action = dashboard.ctrlC(peerService.movesUnderWay());
+    if (action !== "warn") quitDashboard(true, action === "force");
+  };
+  dashboard.onQuit = onQuit;
   installDashboardInput(tui, {
     onInput: (data) => dashboard.handleInput(data),
-    // A move under way: the first Ctrl+C only says so; a second forces the quit.
-    onQuit: () => {
-      const action = dashboard.ctrlC(peerService.movesUnderWay());
-      if (action !== "warn") quitDashboard(true, action === "force");
-    },
+    onQuit,
     filterTerminalResponse: colorDetection.inputFilter,
     typePickerKeyboard,
   });

@@ -3,7 +3,7 @@ import { computeAge } from "./agents";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { readConnectedPeers, type CachedAgent } from "./peers/remote-agents";
 import { cleanPeerName } from "./peers/store";
-import { repoResolutionError, type RepoEntry, type RepoResolution } from "./registry";
+import { repoDisplayName, repoResolutionError, type RepoEntry, type RepoResolution } from "./registry";
 import { nestByManager, treeConnectors } from "./tui/agent-forest";
 import { displayState } from "./tui/agent-tree";
 import { getStateColors } from "./tui/color-scheme";
@@ -27,13 +27,16 @@ export async function readPeerAgentGroups(noPeers: boolean | undefined, repoName
 export type PeerAgentGroup = Awaited<ReturnType<typeof readPeerAgentGroups>>[number];
 
 /** What `--repo` lists: the registered repo and the peers' repos with its registry
- * name. A repo that only a peer has is selected by that name, and `repos` is empty. */
+ * name. A repo that only a peer has is selected by that name, and `repos` is empty.
+ * Only its agents make a peer's repo known here, so one without agents is not found. */
 export async function selectListedRepo(key: string, resolved: RepoResolution, noPeers: boolean | undefined): Promise<
-  { error: string } | { error?: undefined; repos: RepoEntry[]; peers: PeerAgentGroup[] }> {
+  { error: string } | { error?: undefined; name: string; repos: RepoEntry[]; peers: PeerAgentGroup[] }> {
   if (!resolved.ok && resolved.reason === "ambiguous") return { error: repoResolutionError(key, resolved) };
   const peers = await readPeerAgentGroups(noPeers, resolved.ok ? resolved.repo.name : key.trim());
   if (!resolved.ok && !peers.length) return { error: repoResolutionError(key, resolved) };
-  return { repos: resolved.ok ? [resolved.repo] : [], peers };
+  return resolved.ok
+    ? { name: repoDisplayName(resolved.repo), repos: [resolved.repo], peers }
+    : { name: peers[0]!.repo, repos: [], peers };
 }
 
 function peerAgentRows(agents: CachedAgent[], tree = false) {

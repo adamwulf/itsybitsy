@@ -1790,6 +1790,7 @@ export async function main() {
       const { readPeerAgentGroups, selectListedRepo } = await import("./peer-listing");
       let repos = await listRepos();
       let peers: PeerAgentGroup[];
+      let selectedRepo: string | undefined;
       if (repoKey === undefined) {
         peers = await readPeerAgentGroups(noPeers);
       } else {
@@ -1798,10 +1799,10 @@ export async function main() {
           console.error(selection.error);
           process.exit(1);
         }
-        ({ repos, peers } = selection);
+        ({ name: selectedRepo, repos, peers } = selection);
       }
       if (!repos.length) {
-        console.log(formatAgentTree([], repos, width, undefined, peers));
+        console.log(formatAgentTree([], repos, width, undefined, peers, selectedRepo));
         break;
       }
       const { agents, errors } = await readAllAgents(repos.map(r => ({ path: r.path, name: repoDisplayName(r) })), false);
@@ -1810,7 +1811,7 @@ export async function main() {
       // The system coordinator belongs to no repo.
       const { readSystemCoordinatorListing } = await import("./coordinator");
       const coordinator = repoKey === undefined ? await readSystemCoordinatorListing() : undefined;
-      console.log(formatAgentTree(agents, repos, width, coordinator, peers));
+      console.log(formatAgentTree(agents, repos, width, coordinator, peers, selectedRepo));
       break;
     }
     case "look": {

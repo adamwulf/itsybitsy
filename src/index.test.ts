@@ -2561,10 +2561,22 @@ describe("ib list and ib tree --repo", () => {
   });
 
   test("a peer's repo with only its coordinator shows no tree rows, and a manager listing has no peers", async () => {
-    expect(await cli.run(["tree", "--repo", "quiet"])).toMatchObject({ exitCode: 0, stdout: "No agents found.\n", stderr: "" });
+    expect(await cli.run(["tree", "--repo", "quiet"])).toMatchObject({ exitCode: 0, stdout: "No agents found in quiet.\n", stderr: "" });
     expect((await cli.run(["list", "--repo", "quiet"])).stdout).toContain("laptop-b/quiet/quiet-lead");
     expect(await cli.run(["list", "--repo", "elsewhere", "--manager", "lead"])).toMatchObject({
       exitCode: 1, stdout: "", stderr: "Repo not found: elsewhere\n",
+    });
+  });
+
+  test("ib tree without --repo still says how to add a repo when a peer has only a coordinator", async () => {
+    await cli.run(["remove", "app"]);
+    await cli.run(["remove", "other"]);
+    const cache = join(cli.home, ".itsybitsy", "peer", "remote-agents.json");
+    const snapshot = await Bun.file(cache).json();
+    snapshot.peers[0].agents = snapshot.peers[0].agents.filter((agent: { repo: string }) => agent.repo === "quiet");
+    await Bun.write(cache, JSON.stringify(snapshot));
+    expect(await cli.run(["tree"])).toMatchObject({
+      exitCode: 0, stdout: "No repos registered. Use 'ib add <path>' to add one.\n", stderr: "",
     });
   });
 

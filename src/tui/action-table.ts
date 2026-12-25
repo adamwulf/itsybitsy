@@ -132,10 +132,9 @@ const needsPanes = needs(d => d.activeSelectionSource === "agents" || !!activeTe
 const needsHeightTarget = (d: DashboardComponent): string | null => d.expandedAgentsTreeVisible ? "Leave TREE first: it hides the sidebar tree"
   : d.heightResizeTarget === null ? "Focus a sidebar panel or a repo's coordinator first (Tab)" : null;
 /**
- * The lists of QUESTIONS and ERRORS. Their keys read the pane's mode, not
- * whether it is on screen: a team's or the system coordinator's view can cover
- * it. The palette also needs the list on screen, with something in it to act
- * on, so it never changes what the user cannot see.
+ * The lists of QUESTIONS and ERRORS. Their keys do not check whether a team's
+ * or the system coordinator's view covers the pane. The palette does, and needs
+ * something in the list to act on, so it never changes what the user cannot see.
  */
 const needsQuestion = needs(d => d.rightPaneVisible && d.rightPane.mode === "QUESTIONS"
   && !!d.rightPane.filteredQuestions[d.rightPane.questionsSelectedIndex], "No question on screen: select an agent or repo, then q");

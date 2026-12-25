@@ -66,7 +66,7 @@ async function registeredRepos(signal: AbortSignal) {
       aliases.set(path, spellings);
     }
   }
-  return { repos: resolved, aliases };
+  return { registered: repos, repos: resolved, aliases };
 }
 
 export async function readBrokerDirectoryIdentity(directory: string): Promise<string> {
@@ -126,7 +126,7 @@ export async function withReadBrokerLookup<T>(lifetime: AbortSignal | undefined,
 }
 
 export async function verifyReadBrokerContext(ctx: ReadBrokerContext, command: "look" | ReadBrokerOp, deps: SpawnServerDeps, signal: AbortSignal) {
-  const { repos, aliases } = await registeredRepos(signal);
+  const { registered, repos, aliases } = await registeredRepos(signal);
   const repoPath = await realpath(ctx.repoPath);
   if (!repos.some(repo => repo.path === repoPath)) {
     return { ok: false as const, result: brokerFail(`Error: 'ib ${command}' requires a registered requester repository`) };
@@ -147,9 +147,14 @@ export async function verifyReadBrokerContext(ctx: ReadBrokerContext, command: "
     return readBrokerTargetAgents(inputs, budget);
   };
   const launchAliases = (agent: Agent) => (aliases.get(agent.repoPath) ?? []).map(path => runtimeNames.agentDir(path, agent.id));
-  // `repos` holds physical paths, so a path spelled as it was registered is translated first.
-  const findRepo = (key: string) =>
-    resolveRepo(repos.find(repo => aliases.get(repo.path)?.includes(key))?.path ?? key, repos);
+  /** Resolve `--repo` against the registry as written, like the direct command.
+   * `physical` is its entry in `repos`, absent when the repo's folder is missing. */
+  const findRepo = (key: string) => {
+    const resolved = resolveRepo(key, registered);
+    if (!resolved.ok) return resolved;
+    const { path } = resolved.repo;
+    return { ...resolved, physical: repos.find(repo => repo.path === path || aliases.get(repo.path)?.includes(path)) };
+  };
   return { ok: true as const, repoPath, agentDir, repos, findRepo, readTargets, budget, launchAliases };
 }
 

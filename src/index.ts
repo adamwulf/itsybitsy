@@ -1154,9 +1154,6 @@ export const cliActions = {
   askQuestion: async (...a: Parameters<IbCommands["askQuestion"]>) => (await import("./ib-commands")).askQuestion(...a),
 };
 
-// Exported so the root `index.ts` shim can dispatch it. That shim is the entry
-// point for AGENTS.md's documented `bun build --compile ... index.ts`, where
-// `import.meta.main` is false *here* — see the guard at the bottom of this file.
 /** Read `--repo` for `ib list` and `ib tree`. A path is made absolute here
  * because an agent's watchdog, which answers for it, runs in another directory. */
 function parseRepoFilter(args: string[]): string | undefined {
@@ -1170,6 +1167,9 @@ function parseRepoFilter(args: string[]): string | undefined {
   return repo.includes("/") ? resolve(repo) : repo;
 }
 
+// Exported so the root `index.ts` shim can dispatch it. That shim is the entry
+// point for AGENTS.md's documented `bun build --compile ... index.ts`, where
+// `import.meta.main` is false *here* — see the guard at the bottom of this file.
 export async function main() {
   if (command === "--help" || command === "-h" || command === "help") {
     printUsage();

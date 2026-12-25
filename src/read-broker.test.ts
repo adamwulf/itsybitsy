@@ -161,23 +161,33 @@ describe("typed watchdog views", () => {
     });
   });
 
-  test("tree --repo accepts the registered spelling of a repo path that goes through a link", async () => {
+  test("tree --repo resolves the registry as written, like the direct command", async () => {
     const own = await cli.addRepo("own");
     const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
     const target = await cli.addRepo("target");
     await cli.addAgent(target, "linked", { tmux_session: "" });
     const link = join(cli.root, "link");
     await symlink(target, link);
+    const gone = join(cli.root, "x".repeat(200), "y".repeat(200), "gone");
     const registry = join(cli.home, ".itsybitsy", "repos.json");
     const { repos } = await Bun.file(registry).json();
-    await Bun.write(registry, JSON.stringify({ repos: repos.map((repo: { path: string }) =>
-      repo.path === target ? { ...repo, path: link } : repo) }));
-    const result = await withFixtureWatchdog(caller, deps, () => cli.run(["tree", "--repo", link], {
-      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
-    }));
-    expect(result).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
-    expect(result.stdout).toContain("linked");
-    expect(result.stdout).not.toContain("caller");
+    await Bun.write(registry, JSON.stringify({ repos: [...repos.map((repo: { path: string }) =>
+      repo.path === target ? { ...repo, path: link } : repo), { path: gone, name: "gone" }] }));
+    await withFixtureWatchdog(caller, deps, async () => {
+      for (const [key, exitCode, output] of [
+        [link, 0, "linked"],
+        ["target", 0, "linked"],
+        [target, 1, `Repo not found: ${target}`],
+        ["gone", 0, "No agents found in gone."],
+        [gone, 0, "No agents found in gone."],
+      ] as const) {
+        const direct = await cli.run(["tree", "--repo", key]);
+        expect(direct.exitCode).toBe(exitCode);
+        expect(direct.stdout + direct.stderr).toContain(output);
+        expect(await cli.run(["tree", "--repo", key], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true }))
+          .toMatchObject({ exitCode, stdout: direct.stdout, stderr: direct.stderr, violations: [] });
+      }
+    });
   });
 
   test("questions keeps --all and active-agent filtering across repos", async () => {
@@ -276,7 +286,7 @@ describe("typed watchdog views", () => {
       { op: "tree", verbose: true, width: 1e10 },
       { op: "tree", verbose: true, width: 120, noPeers: "true" },
       { op: "tree", verbose: true, width: 120, repo: "" },
-      { op: "tree", verbose: true, width: 120, repo: "own\u001b[2J" },
+      { op: "tree", verbose: true, width: 120, repo: 42 },
       { op: "state", json: true, verbose: false, repo: "own" },
       { op: "info", target: caller.id, command: "git" },
       { op: "nickname", target: caller.id, clear: true },

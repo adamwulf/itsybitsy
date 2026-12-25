@@ -1,6 +1,6 @@
 import { buildAgentTree, collectManagedAgents, detectAgentStates, readAllAgents, resolveAgentIcon, type Agent } from "./agents";
 import type { IbCommandResult } from "./ib-commands";
-import { listRepos, repoDisplayName, repoResolutionError, resolveRepo } from "./registry";
+import { listRepos, repoDisplayName, repoResolutionError, resolveRepo, type RepoEntry } from "./registry";
 import { sameRepoPath } from "./repo-identity";
 import { resolveAgentTarget } from "./resolve-target";
 
@@ -32,23 +32,26 @@ export function collectAgents(
 
 export async function listAgents(options: ListOptions, cwd: string): Promise<IbCommandResult> {
   const fail = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
-  const registered = await listRepos();
-  let repos = registered;
+  let repos = await listRepos();
+  let selected: RepoEntry | undefined;
   if (options.repo !== undefined) {
-    const resolved = resolveRepo(options.repo, registered, cwd);
+    const resolved = resolveRepo(options.repo, repos, cwd);
     if (!resolved.ok) return fail(repoResolutionError(options.repo, resolved));
-    repos = [resolved.repo];
+    selected = resolved.repo;
+    repos = [selected];
   }
-  const selected = options.repo === undefined ? undefined : repos[0]!;
   let manager: Agent | null = null;
   if (options.manager !== undefined) {
-    // A bare manager name is looked up in the selected repo first, as it is in the caller's repo without --repo.
-    const resolved = await resolveAgentTarget(options.manager, registered, selected?.path ?? cwd, "local-agent");
-    if (!resolved.agent) return fail(resolved.error ?? `Agent not found: ${options.manager}`);
-    manager = resolved.agent;
-    if (selected && !sameRepoPath(selected.path, manager.repoPath)) {
-      return fail(`Agent not found: ${options.manager} in repo ${repoDisplayName(selected)}`);
+    // With --repo, only that repo is searched, whichever repo the caller is in.
+    const resolved = await resolveAgentTarget(options.manager, repos, selected?.path ?? cwd, "local-agent");
+    if (!resolved.agent) {
+      // The resolver sees one repo here, so it would call every other one unregistered.
+      if (selected && !resolved.incompleteVisibility) {
+        return fail(`Agent not found: ${options.manager} in repo ${repoDisplayName(selected)}`);
+      }
+      return fail(resolved.error ?? `Agent not found: ${options.manager}`);
     }
+    manager = resolved.agent;
   }
 
   const { readPeerAgentGroups, peerAgentJson, formatPeerAgentGroups } = await import("./peer-listing");

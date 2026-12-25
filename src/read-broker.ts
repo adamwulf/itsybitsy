@@ -78,7 +78,7 @@ function validOptions(options: ReadCommandOptions): boolean {
     case "diff": return (options.target === undefined || validBrokerAddress(options.target)) && typeof options.stat === "boolean";
     case "tree": return typeof options.verbose === "boolean" && Number.isInteger(options.width) &&
       options.width >= 1 && options.width <= 1000 && (options.noPeers === undefined || typeof options.noPeers === "boolean") &&
-      (options.repo === undefined || validBrokerAddress(options.repo));
+      (options.repo === undefined || (typeof options.repo === "string" && !!options.repo));
     case "questions": return typeof options.all === "boolean";
     case "roster": return typeof options.team === "string" && options.team.length <= 65 && isValidTeamName(normalizeTeamName(options.team));
     case "state": return typeof options.json === "boolean" && typeof options.verbose === "boolean" &&
@@ -231,11 +231,11 @@ export async function handleReadRequest(ctx: ReadBrokerContext, op: ReadBrokerOp
       return readSuccess(formatAgentInfo(cleanAgentDisplay(agent, MAX_STDOUT_BYTES)));
     }
 
-    const repoKey = request.op === "tree" ? request.repo : undefined;
-    if (repoKey !== undefined) {
-      const selected = context.findRepo(repoKey);
-      if (!selected.ok) return brokerFail(repoResolutionError(repoKey, selected));
-      repos = [selected.repo];
+    if (request.op === "tree" && request.repo !== undefined) {
+      const selected = context.findRepo(request.repo);
+      if (!selected.ok) return brokerFail(cleanBrokerOutput(repoResolutionError(request.repo, selected)));
+      if (!selected.physical) return readSuccess(formatAgentTree([], [selected.repo], request.width));
+      repos = [selected.physical];
     }
     let manager: Agent | null = null;
     if (request.op === "state" && request.manager) {
@@ -305,8 +305,8 @@ export async function handleReadRequest(ctx: ReadBrokerContext, op: ReadBrokerOp
     }
     const { readSystemCoordinatorListing } = await import("./coordinator");
     const { readPeerAgentGroups } = await import("./peer-listing");
-    const peers = await readPeerAgentGroups(request.noPeers || repoKey !== undefined);
-    const coordinator = repoKey === undefined ? await readSystemCoordinatorListing() : undefined;
+    const peers = await readPeerAgentGroups(request.noPeers || request.repo !== undefined);
+    const coordinator = request.repo === undefined ? await readSystemCoordinatorListing() : undefined;
     return readSuccess(formatAgentTree(visible.map(agent => cleanAgentDisplay(agent, request.width)), repos,
       request.width, coordinator, peers), stderr);
   });

@@ -2558,13 +2558,17 @@ describe("ib list and ib tree --repo", () => {
     expect(rows.every(row => row.repoPath === other)).toBe(true);
   });
 
-  test("ib list --repo looks up a bare --manager in that repo and refuses one from another repo", async () => {
+  test("ib list --repo looks up --manager in that repo only", async () => {
     for (const [repo, child] of [["app", "agent-app-child"], ["other", "agent-other-child"]] as const) {
       const result = await cli.run(["list", "--json", "--repo", repo, "--manager", "lead"], { cwd: app });
       expect(result).toMatchObject({ exitCode: 0, stderr: "" });
       expect(JSON.parse(result.stdout)).toMatchObject([{ id: child }]);
     }
-    for (const manager of ["agent-other-boss", "@other/lead"]) {
+    // A nickname that two other repos share is not found here, rather than ambiguous.
+    const third = await cli.addRepo("third");
+    await cli.addAgent(other, "agent-shared-one", { nickname: "shared", tmux_session: "" });
+    await cli.addAgent(third, "agent-shared-two", { nickname: "shared", tmux_session: "" });
+    for (const manager of ["agent-other-boss", "@other/lead", "shared"]) {
       const result = await cli.run(["list", "--repo", "app", "--manager", manager]);
       expect(result).toMatchObject({ exitCode: 1, stdout: "", stderr: `Agent not found: ${manager} in repo Main\n` });
     }

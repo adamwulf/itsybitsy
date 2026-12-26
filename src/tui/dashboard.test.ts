@@ -12049,6 +12049,17 @@ describe("Unified peer repos in the Agents tree", () => {
     return { dashboard, service, local };
   }
 
+  /** The screen as of `at`. To compare two renders, take both at one instant:
+   * agent rows show an age in seconds, and the footer shows the time. */
+  function renderAt(dashboard: DashboardComponent, at: Date): string[] {
+    setSystemTime(at);
+    try {
+      return dashboard.render(WIDTH);
+    } finally {
+      setSystemTime();
+    }
+  }
+
   const keyOf = (dashboard: DashboardComponent): string | null => {
     const row = dashboard.agentTree.selectedRemote;
     return row ? peerEntryKey(row) : null;
@@ -14491,14 +14502,15 @@ describe("Unified peer repos in the Agents tree", () => {
   test("a pending remote send shows in the header alert and leaves the layout in place", async () => {
     const { dashboard, service } = setup();
     selectByKey(dashboard, WORKER_KEY);
-    const before = dashboard.render(WIDTH).map(stripAnsi);
+    const at = new Date();
+    const before = renderAt(dashboard, at).map(stripAnsi);
     const pending = Promise.withResolvers<string>();
     service.sendRemoteMessage.mockImplementationOnce(() => pending.promise);
     dashboard.handleInput("s");
     assertDialog(dashboard.dialog, "textarea").onSubmit("hello");
     await waitFor(() => service.sendRemoteMessage.mock.calls.length === 1);
     dashboard.closeDialog();
-    const during = dashboard.render(WIDTH);
+    const during = renderAt(dashboard, at);
     expect(during).toHaveLength(before.length);
     expect(stripAnsi(during[0]!)).toStartWith("ib — sending to Laptop B/abc-nick…");
     expect(during[0]).toContain(YELLOW);
@@ -15040,11 +15052,12 @@ describe("Unified peer repos in the Agents tree", () => {
 
   test("an inbound transfer shows in the header alert; Ctrl-T selects it and Esc aborts that receipt", () => {
     const { dashboard, service } = setup();
-    const before = dashboard.render(WIDTH).map(stripAnsi);
+    const at = new Date();
+    const before = renderAt(dashboard, at).map(stripAnsi);
     service.set({ incoming: [{ id: "first", label: "Laptop → worker", bytes: 3, total: 12 }] });
     const header = () => stripAnsi(dashboard.render(WIDTH)[0]!);
     expect(header()).toStartWith("ib — receiving Laptop → worker  3 / 12 bytes  Ctrl-T: select");
-    expect(dashboard.render(WIDTH).slice(1).map(stripAnsi)).toEqual(before.slice(1));
+    expect(renderAt(dashboard, at).slice(1).map(stripAnsi)).toEqual(before.slice(1));
     dashboard.handleInput("\x14");
     expect(header()).toStartWith("ib — › receiving Laptop → worker  3 / 12 bytes  Esc: cancel");
     dashboard.handleInput("\x1b");
@@ -15519,14 +15532,15 @@ describe("Unified peer repos in the Agents tree", () => {
     expect(assertDialog(dashboard.dialog, "confirm").focusedButton).toBe("cancel");
     dashboard.closeDialog();
     expect(run).toHaveBeenCalledTimes(2);
-    const before = dashboard.render(WIDTH).map(stripAnsi);
+    const at = new Date();
+    const before = renderAt(dashboard, at).map(stripAnsi);
     dashboard.handleInput("x");
     const pending = Promise.withResolvers<{ output: string }>();
     run.mockReturnValueOnce(pending.promise);
     assertDialog(dashboard.dialog, "confirm").onYes();
     // The pending command is a yellow alert in the header row, after the
     // notice, and leaves every other row in place.
-    const rows = dashboard.render(WIDTH);
+    const rows = renderAt(dashboard, at);
     expect(rows[0]).toContain(`${YELLOW}retire ${WORKER_KEY}…`);
     expect(stripAnsi(rows[0]!)).toStartWith(`ib — ${WORKER_KEY}: Nothing to merge: branch is current  ·  retire ${WORKER_KEY}…`);
     expect(rows).toHaveLength(before.length);

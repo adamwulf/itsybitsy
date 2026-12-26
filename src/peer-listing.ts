@@ -3,6 +3,7 @@ import { computeAge } from "./agents";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { readConnectedPeers, type CachedAgent } from "./peers/remote-agents";
 import { cleanPeerName } from "./peers/store";
+import { repoDisplayName, repoResolutionError, type RepoEntry, type RepoResolution } from "./registry";
 import { nestByManager, treeConnectors } from "./tui/agent-forest";
 import { displayState } from "./tui/agent-tree";
 import { getStateColors } from "./tui/color-scheme";
@@ -11,17 +12,32 @@ import { elideLeft } from "./tui/dialog-handler";
 import { truncatePeerField } from "./tui/peer-repos";
 import { fullyQualifiedAgentId } from "./tui/row-keys";
 
-export async function readPeerAgentGroups(noPeers: boolean | undefined) {
+/** `repoName` keeps the groups of one repo, matched by registry name ignoring case, as everywhere else. */
+export async function readPeerAgentGroups(noPeers: boolean | undefined, repoName?: string) {
   if (noPeers) return [];
+  const wanted = repoName?.toLowerCase();
   return (await readConnectedPeers()).flatMap(peer =>
     [...Map.groupBy(peer.agents, agent => agent.repo)].map(([repo, agents]) => ({
       peer: cleanPeerName(peer),
       repo,
       agents,
-    })));
+    }))).filter(({ repo }) => wanted === undefined || repo.toLowerCase() === wanted);
 }
 
 export type PeerAgentGroup = Awaited<ReturnType<typeof readPeerAgentGroups>>[number];
+
+/** What `--repo` lists: the registered repo and the peers' repos with its registry
+ * name. A repo that only a peer has is selected by that name, and `repos` is empty.
+ * Only its agents make a peer's repo known here, so one without agents is not found. */
+export async function selectListedRepo(key: string, resolved: RepoResolution, noPeers: boolean | undefined): Promise<
+  { error: string } | { error?: undefined; name: string; repos: RepoEntry[]; peers: PeerAgentGroup[] }> {
+  if (!resolved.ok && resolved.reason === "ambiguous") return { error: repoResolutionError(key, resolved) };
+  const peers = await readPeerAgentGroups(noPeers, resolved.ok ? resolved.repo.name : key.trim());
+  if (!resolved.ok && !peers.length) return { error: repoResolutionError(key, resolved) };
+  return resolved.ok
+    ? { name: repoDisplayName(resolved.repo), repos: [resolved.repo], peers }
+    : { name: peers[0]!.repo, repos: [], peers };
+}
 
 function peerAgentRows(agents: CachedAgent[], tree = false) {
   const byId = new Map(agents.map(agent => [agent.id, agent]));

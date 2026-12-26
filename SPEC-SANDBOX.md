@@ -868,9 +868,10 @@ Required in the baseline:
   second lesson in the codex-roots code; the plan previously used it only for the
   gitdir computation.)
 - **`ib list` / `ib ls`** use the worktree agent's own watchdog for cross-repo
-  reads. A list request carries only the manager address and display flags.
-  The watchdog verifies its requester, resolves the manager, and reads the
-  registered agent trees with reaping disabled (SPEC.md §9.3). As with the
+  reads. A list request carries only the manager address, the `--repo` key and
+  display flags. The watchdog verifies its requester, resolves the repo and
+  the manager, and reads the registered agent trees with reaping disabled
+  (SPEC.md §9.3). As with the
   other broker operations, the queue requires the real agent directories
   created by `ib`. The watchdog refuses symlinks in the result path.
 - **`ib look <agent>`** also resolves its target in the worktree agent's
@@ -890,8 +891,9 @@ Required in the baseline:
   manager for `state --manager`. It can read other repos even when their
   agent directories are invisible to the caller. Brokered `state` returns
   diagnostics tied to registered agents. Machine-wide orphan diagnostics
-  belong to the direct operator view. The inspection request accepts display
-  options only. `state --cleanup` uses its existing direct route.
+  belong to the direct operator view. The inspection request accepts only that
+  target or manager, the `--repo` key for `tree`, and display options.
+  `state --cleanup` uses its existing direct route.
 - **`ib status <agent>`, `ib diff <agent>`, and `ib merge-check <agent>`**
   resolve the target in the watchdog and read Git objects directly from the
   registered repository. Diff runs Git's built-in branch diff in the verified

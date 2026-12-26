@@ -7,7 +7,7 @@ import * as runtimeNames from "./runtime-names";
  * CLI entrypoint
  */
 
-import { isAbsolute, join } from "path";
+import { isAbsolute, join, resolve } from "path";
 import { userHome } from "./home";
 import { addRepo, removeRepo, listRepos, repoDisplayName, resolveRepo, repoResolutionError, setRepoNotes, type RepoEntry } from "./registry";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
@@ -17,6 +17,7 @@ import { resolvePathsConfig } from "./sandbox";
 import { isValidAgentId, isValidPeerSenderIdSegment, isValidShellPath, tmuxSessionTarget } from "./validation";
 import { resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./hooks/shared";
 import { collectAgents, listAgents, type ListOptions } from "./list-command";
+import type { PeerAgentGroup } from "./peer-listing";
 import { findOwnRepo, matchAgentById, resolveAgentTarget, resolveTarget } from "./resolve-target";
 import { getIbBuildIdentity } from "./ib-version";
 
@@ -450,9 +451,11 @@ const COMMAND_HELP: Record<string, string> = {
     "Usage: ib remove <path|name>\n" +
     "  Unregister a previously added repo by absolute path or display name.",
   list:
-    "Usage: ib list [--manager <id>] [--json] [--no-peers] [--verbose|-v]\n" +
+    "Usage: ib list [--repo <name|path>] [--manager <id>] [--json] [--no-peers] [--verbose|-v]\n" +
     "  Aliases: ls\n" +
     "  List repos and their agents, including connected peers reported by ib watch.\n" +
+    "  --repo <name|path>\n" +
+    "                  Only show agents in the given repo, here and on connected peers\n" +
     "  --manager <id>  Only show descendants of the given local manager\n" +
     "  --json          Emit machine-readable JSON\n" +
     "  --no-peers      Only show local agents\n" +
@@ -496,10 +499,12 @@ const COMMAND_HELP: Record<string, string> = {
     "  Run the per-agent watchdog loop for an agent. Internal — used by the\n" +
     "  agent lifecycle; not normally invoked by users.",
   agents:
-    "Usage: ib agents [--no-peers] [--verbose|-v]\n" +
+    "Usage: ib agents [--repo <name|path>] [--no-peers] [--verbose|-v]\n" +
     "  Aliases: tree\n" +
     "  Show a tree of agents with state, age, model, and prompt summary,\n" +
     "  including connected peers reported by ib watch.\n" +
+    "  --repo <name|path>\n" +
+    "                  Only show agents in the given repo, here and on connected peers\n" +
     "  --no-peers      Only show local agents\n" +
     "  --verbose, -v   Print warnings about unreadable agent dirs",
   look:
@@ -1034,7 +1039,7 @@ function printUsage(): void {
   console.log("  add [path] [name]   Register a repo (default: cwd; name: the folder's)");
   console.log("  clone <git-url> [subfolder]  Clone under repos.cloneRoot and register the repo");
   console.log("  remove <path>       Unregister a repo");
-  console.log("  list, ls            List repos and their agents (--manager <id>, --json, --no-peers)");
+  console.log("  list, ls            List repos and their agents (--repo <name>, --manager <id>, --json, --no-peers)");
   console.log("  list-repos, repos   List registered repos and their notes, no agents (--json, --md)");
   console.log("  state               List agents with PID/liveness diagnostics + orphan detection (--manager <id>, --json, --cleanup, --dry-run)");
   console.log("  check               Report local installation health (--repo <name|path>, --json)");
@@ -1047,7 +1052,7 @@ function printUsage(): void {
   console.log("Monitoring:");
   console.log("  watch               Launch TUI dashboard");
   console.log("  watchdog <id>       Run per-agent watchdog");
-  console.log("  agents, tree        Show agent trees with states (--no-peers)");
+  console.log("  agents, tree        Show agent trees with states (--repo <name>, --no-peers)");
   console.log("  look <id>           Show agent's live tmux output (--lines N, --all, --follow)");
   console.log("  status <id>         Show agent's git log and status");
   console.log("  diff <id>           Show agent's git diff from parent (--stat)");
@@ -1149,6 +1154,19 @@ export const cliActions = {
   nukeAgent: async (...a: Parameters<IbCommands["nukeAgent"]>) => (await import("./ib-commands")).nukeAgent(...a),
   askQuestion: async (...a: Parameters<IbCommands["askQuestion"]>) => (await import("./ib-commands")).askQuestion(...a),
 };
+
+/** Read `--repo` for `ib list` and `ib tree`. A path is made absolute here
+ * because an agent's watchdog, which answers for it, runs in another directory. */
+function parseRepoFilter(args: string[]): string | undefined {
+  const index = args.indexOf("--repo");
+  if (index === -1) return undefined;
+  const repo = args[index + 1];
+  if (!repo?.trim() || repo.startsWith("-")) {
+    console.error("Error: --repo requires a repo name or path");
+    process.exit(1);
+  }
+  return repo.includes("/") ? resolve(repo) : repo;
+}
 
 // Exported so the root `index.ts` shim can dispatch it. That shim is the entry
 // point for AGENTS.md's documented `bun build --compile ... index.ts`, where
@@ -1422,6 +1440,7 @@ export async function main() {
       }
       const options: ListOptions = {
         manager,
+        repo: parseRepoFilter(args),
         json: args.includes("--json"),
         verbose: args.includes("--verbose") || args.includes("-v"),
         noPeers: args.includes("--no-peers") || undefined,
@@ -1760,25 +1779,39 @@ export async function main() {
     case "tree": {
       const verbose = args.includes("--verbose") || args.includes("-v");
       const noPeers = args.includes("--no-peers") || undefined;
+      const repoKey = parseRepoFilter(args);
       const width = process.stdout.columns || 120;
       const { routeReadThroughWatchdog } = await import("./read-broker");
-      const routed = await routeReadThroughWatchdog({ op: "tree", verbose, noPeers, width: Math.min(1000, width) });
+      const routed = await routeReadThroughWatchdog({ op: "tree", verbose, noPeers, repo: repoKey, width: Math.min(1000, width) });
       if (routed) await printAndExit(routed);
 
       const { readAllAgents, detectAgentStates } = await import("./agents");
       const { formatAgentTree } = await import("./read-command-format");
-      const { readPeerAgentGroups } = await import("./peer-listing");
-      const repos = await listRepos();
-      const peers = await readPeerAgentGroups(noPeers);
+      const { readPeerAgentGroups, selectListedRepo } = await import("./peer-listing");
+      let repos = await listRepos();
+      let peers: PeerAgentGroup[];
+      let selectedRepo: string | undefined;
+      if (repoKey === undefined) {
+        peers = await readPeerAgentGroups(noPeers);
+      } else {
+        const selection = await selectListedRepo(repoKey, resolveRepo(repoKey, repos), noPeers);
+        if (selection.error !== undefined) {
+          console.error(selection.error);
+          process.exit(1);
+        }
+        ({ name: selectedRepo, repos, peers } = selection);
+      }
       if (!repos.length) {
-        console.log(formatAgentTree([], repos, width, undefined, peers));
+        console.log(formatAgentTree([], repos, width, undefined, peers, selectedRepo));
         break;
       }
       const { agents, errors } = await readAllAgents(repos.map(r => ({ path: r.path, name: repoDisplayName(r) })), false);
       if (verbose) for (const { error } of errors) console.error(`Warning: ${error}`);
       await detectAgentStates(agents, { reap: false });
+      // The system coordinator belongs to no repo.
       const { readSystemCoordinatorListing } = await import("./coordinator");
-      console.log(formatAgentTree(agents, repos, width, await readSystemCoordinatorListing(), peers));
+      const coordinator = repoKey === undefined ? await readSystemCoordinatorListing() : undefined;
+      console.log(formatAgentTree(agents, repos, width, coordinator, peers, selectedRepo));
       break;
     }
     case "look": {

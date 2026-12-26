@@ -12,6 +12,7 @@ import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory"
 import { brokerAgentDirectory, brokerTmuxSession, readBrokerRepoId, resolveReadBrokerTarget, validBrokerAddress,
   verifyReadBrokerContext, withReadBrokerLookup, type ReadBrokerContext } from "./read-broker-context";
 import { formatAgentInfo, formatAgentTree, formatQuestions, formatTeamRoster } from "./read-command-format";
+import type { PeerAgentGroup } from "./peer-listing";
 import { repoDisplayName } from "./registry";
 import { formatStateView, gatherStateRows } from "./state-command";
 import * as runtimeNames from "./runtime-names";
@@ -52,7 +53,7 @@ export type ReadCommandOptions =
   | { op: "status"; target?: string }
   | { op: "merge-check"; target: string }
   | { op: "diff"; target?: string; stat: boolean }
-  | { op: "tree"; verbose: boolean; width: number; noPeers?: boolean }
+  | { op: "tree"; verbose: boolean; width: number; noPeers?: boolean; repo?: string }
   | { op: "questions"; all: boolean }
   | { op: "roster"; team: string }
   | { op: "state"; json: boolean; verbose: boolean; manager?: string };
@@ -63,7 +64,7 @@ const fields = {
   status: ["target"],
   "merge-check": ["target"],
   diff: ["target", "stat"],
-  tree: ["verbose", "width", "noPeers"],
+  tree: ["verbose", "width", "noPeers", "repo"],
   questions: ["all"],
   roster: ["team"],
   state: ["json", "verbose", "manager"],
@@ -77,7 +78,8 @@ function validOptions(options: ReadCommandOptions): boolean {
     case "status": return options.target === undefined || validBrokerAddress(options.target);
     case "diff": return (options.target === undefined || validBrokerAddress(options.target)) && typeof options.stat === "boolean";
     case "tree": return typeof options.verbose === "boolean" && Number.isInteger(options.width) &&
-      options.width >= 1 && options.width <= 1000 && (options.noPeers === undefined || typeof options.noPeers === "boolean");
+      options.width >= 1 && options.width <= 1000 && (options.noPeers === undefined || typeof options.noPeers === "boolean") &&
+      (options.repo === undefined || (typeof options.repo === "string" && !!options.repo));
     case "questions": return typeof options.all === "boolean";
     case "roster": return typeof options.team === "string" && options.team.length <= 65 && isValidTeamName(normalizeTeamName(options.team));
     case "state": return typeof options.json === "boolean" && typeof options.verbose === "boolean" &&
@@ -214,7 +216,8 @@ export async function handleReadRequest(ctx: ReadBrokerContext, op: ReadBrokerOp
   return withReadBrokerLookup(deps.transferSignal, async signal => {
     const context = await verifyReadBrokerContext(ctx, op, deps, signal);
     if (!context.ok) return context.result;
-    const { repos, budget } = context;
+    const { budget } = context;
+    let { repos } = context;
     if (request.op === "info" || request.op === "nickname") {
       const { agent, error } = await resolveReadBrokerTarget(context, request.target);
       if (!agent) return brokerFail(error ?? `Agent not found: ${request.target}`);
@@ -229,6 +232,18 @@ export async function handleReadRequest(ctx: ReadBrokerContext, op: ReadBrokerOp
       return readSuccess(formatAgentInfo(cleanAgentDisplay(agent, MAX_STDOUT_BYTES)));
     }
 
+    let selected: { name: string; peers: PeerAgentGroup[] } | undefined;
+    if (request.op === "tree" && request.repo !== undefined) {
+      const { selectListedRepo } = await import("./peer-listing");
+      const found = context.findRepo(request.repo);
+      const selection = await selectListedRepo(request.repo, found, request.noPeers);
+      if (selection.error !== undefined) return brokerFail(cleanBrokerOutput(selection.error));
+      if (!found.ok || !found.physical) {
+        return readSuccess(formatAgentTree([], selection.repos, request.width, undefined, selection.peers, selection.name));
+      }
+      repos = [found.physical];
+      selected = selection;
+    }
     let manager: Agent | null = null;
     if (request.op === "state" && request.manager) {
       const { agent, error } = await resolveReadBrokerTarget(context, request.manager);
@@ -297,9 +312,10 @@ export async function handleReadRequest(ctx: ReadBrokerContext, op: ReadBrokerOp
     }
     const { readSystemCoordinatorListing } = await import("./coordinator");
     const { readPeerAgentGroups } = await import("./peer-listing");
-    const peers = await readPeerAgentGroups(request.noPeers);
+    const peers = selected?.peers ?? await readPeerAgentGroups(request.noPeers);
+    const coordinator = request.repo === undefined ? await readSystemCoordinatorListing() : undefined;
     return readSuccess(formatAgentTree(visible.map(agent => cleanAgentDisplay(agent, request.width)), repos,
-      request.width, await readSystemCoordinatorListing(), peers), stderr);
+      request.width, coordinator, peers, selected?.name), stderr);
   });
 }
 

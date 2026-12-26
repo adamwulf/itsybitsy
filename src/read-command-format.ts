@@ -53,11 +53,14 @@ export function formatAgentTree(
   terminalWidth: number,
   coordinator?: { state: string; age: string; model: string },
   peers: PeerAgentGroup[] = [],
+  /** The repo `--repo` selected, named when it has no row to show. */
+  selectedRepo?: string,
 ): string {
+  const noRows = selectedRepo === undefined ? undefined : `No agents found in ${selectedRepo}.`;
   const remote = formatPeerAgentGroups(peers, terminalWidth);
-  if (repos.length === 0) return remote || "No repos registered. Use 'ib add <path>' to add one.";
+  if (repos.length === 0) return remote || noRows || "No repos registered. Use 'ib add <path>' to add one.";
   const flat = flattenAgentTree(buildAgentTree(agents), repos.map(r => ({ name: repoDisplayName(r), path: r.path })), coordinator);
-  if (flat.length === 0) return remote || "No agents found across registered repos.";
+  if (flat.length === 0) return remote || noRows || "No agents found across registered repos.";
 
   type AgentEntry = Extract<FlatEntry, { kind: "agent" }>;
   const rowByEntry = new Map<AgentEntry, { prefix: string; state: string; age: string; model: string }>();

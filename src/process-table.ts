@@ -308,13 +308,14 @@ export async function readBoundedProcessStart(
   }
 }
 
-function parseParentPids(table: string): Map<number, number> {
+/** Null for a table with no processes: ps always lists some, so its output was lost. */
+function parseParentPids(table: string): Map<number, number> | null {
   const parents = new Map<number, number>();
   for (const line of table.split("\n")) {
     const fields = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
     if (fields) parents.set(Number(fields[1]), Number(fields[2]));
   }
-  return parents;
+  return parents.size > 0 ? parents : null;
 }
 
 /** One ancestry snapshot, including the launching service at PID 1. */

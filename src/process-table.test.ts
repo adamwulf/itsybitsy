@@ -132,14 +132,16 @@ test("portable process commands preserve each caller's PATH or absolute lookup",
     await readProcessCommand(pid);
     await readProcessCommand(pid, true);
     await readProcessParent(pid);
-    await readProcessParentsAsync();
+    expect(await readProcessParentsAsync()).toBeNull();
     expect(spawn.mock.calls.map(([argv]) => argv[0])).toEqual([
       "ps", "ps", "ps", "ps", "/bin/ps", "ps", "/bin/ps",
     ]);
 
     readProcessStart(pid);
     readProcessStart(pid, true);
-    readProcessParents();
+    // ps always lists processes, so an empty reply is a failed read: Bun 1.3.14
+    // sometimes loses the output of spawnSync under heavy CPU load.
+    expect(readProcessParents()).toBeNull();
     readProcessCommandSync(pid);
     expect(spawnSync.mock.calls.map(([argv]) => argv[0])).toEqual(["ps", "/bin/ps", "/bin/ps", "/bin/ps"]);
   } finally {

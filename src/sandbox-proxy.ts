@@ -132,12 +132,17 @@ function normalizeHostname(value: string): string | null {
   }
 }
 
-/** Match an allowlist entry using exact-apex or one-or-more-subdomain rules. */
+/**
+ * Match an allowlist entry: `*` is every domain, `*.gov` every domain in a TLD,
+ * `*.x.com` one or more labels under x.com, anything else that exact name. No
+ * entry matches an IP literal.
+ */
 export function sandboxDomainMatches(hostname: string, entry: string): boolean {
   const host = normalizeHostname(hostname);
   if (!host || isIP(host) !== 0) return false;
 
   const trimmed = entry.trim();
+  if (trimmed === "*") return true;
   if (trimmed.startsWith("*.")) {
     const apex = normalizeHostname(trimmed.slice(2));
     return apex !== null && host !== apex && host.endsWith(`.${apex}`);

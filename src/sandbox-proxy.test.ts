@@ -128,6 +128,20 @@ describe("sandbox proxy domain matching", () => {
     expect(sandboxDomainMatches("x.com", "*.x.com")).toBe(false);
   });
 
+  test("*.tld matches every domain in that TLD and no other", () => {
+    expect(sandboxDomainMatches("txdmv.gov", "*.gov")).toBe(true);
+    expect(sandboxDomainMatches("www.txdmv.gov", "*.gov")).toBe(true);
+    expect(sandboxDomainMatches("www.txdmv.gov.", "*.gov")).toBe(true);
+    expect(sandboxDomainMatches("txdmv.gov.example.com", "*.gov")).toBe(false);
+    expect(sandboxDomainMatches("notgov", "*.gov")).toBe(false);
+  });
+
+  test("a bare * matches every domain", () => {
+    expect(sandboxDomainMatches("txdmv.gov", "*")).toBe(true);
+    expect(sandboxDomainMatches("www.txdmv.gov", " * ")).toBe(true);
+    expect(isSandboxDomainAllowed("a.b.example.com", ["github.com", "*"])).toBe(true);
+  });
+
   test("matching is case-insensitive and normalizes IDNs to punycode", () => {
     expect(sandboxDomainMatches("API.GITHUB.COM", "api.github.com")).toBe(true);
     expect(sandboxDomainMatches("xn--bcher-kva.example", "bücher.example")).toBe(true);
@@ -135,7 +149,7 @@ describe("sandbox proxy domain matching", () => {
 
   test("IP literals are always denied", () => {
     expect(isSandboxDomainAllowed("127.0.0.1", ["127.0.0.1", "*"])).toBe(false);
-    expect(isSandboxDomainAllowed("::1", ["::1"])).toBe(false);
+    expect(isSandboxDomainAllowed("::1", ["::1", "*"])).toBe(false);
   });
 });
 

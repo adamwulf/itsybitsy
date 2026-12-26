@@ -1872,6 +1872,11 @@ re-verify exact paths on the target install (Claude-version/layout-dependent).
     behavior is implemented and tested — there is no implicit subtree match.
   - `*.x.com` matches one or more labels (`a.x.com` and `a.b.x.com`) but not the
     apex `x.com`; list the apex separately when both are required.
+  - `*.gov` is the same rule on a TLD: it matches every domain in `.gov`.
+  - `*` alone matches every domain. The port and IP-literal rules below still
+    apply. Any other use of `*` (`*.*`, `api.*.com`) is not a wildcard.
+  - Quote a wildcard entry in the type file: YAML reads an unquoted leading `*`
+    as an alias.
   - CONNECT ports: allow 443/80 only by default (the proxy only needs to gate TLS
     tunnels + plain HTTP); reject other ports.
   - **IP-literal CONNECT → deny** (an IP bypasses domain semantics entirely).

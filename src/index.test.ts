@@ -1,5 +1,6 @@
 import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm, utimes } from "fs/promises";
+import { utimesSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { makeAgent, makeSpawnResult } from "./test-utils";
@@ -21,7 +22,8 @@ import { systemCoordinatorDeliveryTargetCtx, drainOutbox, setSendSpawnRunner, re
 import { enqueueOutbox, readOutbox } from "./outbox";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
 import { coordinatorSpawnCtx, getSystemClaudeCommandTarget, IB_COORDINATOR_SESSION, isClearedSystemCommandTarget, recordClearedSystemCommandTarget, recordSystemClaudeSession, sendBoundSystemClaudeInput } from "./coordinator";
-import { buildAgentTree, collectManagedAgents, type Agent } from "./agents";
+import { AGENT_STATE_NAMES } from "./agent-snapshot";
+import { buildAgentTree, collectManagedAgents, writeAgentTransient, type Agent } from "./agents";
 import type { RepoEntry } from "./registry";
 import type { RecordedCliAction } from "./test-cli-driver";
 import {
@@ -2653,5 +2655,153 @@ describe("ib list and ib tree --repo", () => {
     const ambiguous = await cli.run([command, "--repo", "other"]);
     expect(ambiguous).toMatchObject({ exitCode: 1, stdout: "" });
     expect(ambiguous.stderr).toContain('Ambiguous repo "other" matches multiple registered repos');
+  });
+});
+
+describe("ib list --status", () => {
+  let cli: CliFixture;
+  let app: string;
+  let renewLease: ReturnType<typeof setInterval>;
+  const TMUX_READ = { allowedProcesses: [["tmux"]] };
+
+  /** An agent in `state`, as its watchdog reports it. */
+  const addLive = async (repo: string, id: string, state: string, meta: Record<string, unknown> = {}) => {
+    const { agentDir } = await cli.addAgent(repo, id, { state, ...meta });
+    await writeAgentTransient(agentDir, {
+      tmux_compacting: false, tmux_rate_limited: false, tmux_api_error: false, tmux_api_terms: false,
+      tmux_api_safeguard: false, has_background_tasks: false,
+      // Ahead of the clock, so the report is still fresh when a loaded machine gets to it.
+      updated_at_ms: Date.now() + 600_000, watchdog_pid: process.pid,
+    });
+  };
+  const jsonIds = async (args: string[]) => {
+    const result = await cli.run(["list", "--json", ...args], TMUX_READ);
+    expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+    return (JSON.parse(result.stdout) as { id: string }[]).map(row => row.id);
+  };
+
+  beforeEach(async () => {
+    cli = await createCliFixture();
+    app = await cli.addRepo("app");
+    const other = await cli.addRepo("other");
+    await cli.addAgent(app, "app-lead", { tmux_session: "", created_epoch: 100 });
+    await addLive(app, "app-child", "running", { manager: "app-lead", created_epoch: 200 });
+    await addLive(app, "app-grandchild", "waiting", { manager: "app-child", created_epoch: 300 });
+    await addLive(app, "app-deep", "running", { manager: "app-grandchild", created_epoch: 400 });
+    await addLive(other, "other-solo", "waiting", { created_epoch: 100 });
+    const generation = crypto.randomUUID();
+    const peerDir = join(cli.home, ".itsybitsy", "peer");
+    const lock = join(peerDir, "endpoint.lock");
+    await Bun.write(lock, `${process.pid}\n${generation}`);
+    // Peers are listed only while the lock's lease is fresh. ib watch renews it on every poll;
+    // without that, a loaded machine can outlast the lease before a test's last command.
+    renewLease = setInterval(() => utimesSync(lock, new Date(), new Date()), 1_000);
+    await Bun.write(join(peerDir, "remote-agents.json"), JSON.stringify({ generation, peers: [
+      { name: "laptop-b", connected: true, agents: [
+        { repo: "app", id: "peer-lead", state: "complete" },
+        { repo: "app", id: "peer-child", state: "running", manager: "peer-lead" },
+        { repo: "elsewhere", id: "peer-unknown", state: "unknown" },
+      ] },
+    ] }));
+  });
+  afterEach(async () => {
+    clearInterval(renewLease);
+    await cli.cleanup();
+  });
+
+  test("shows only the agents in that state, here and on peers", async () => {
+    expect(await jsonIds([])).toEqual([
+      "@system", "app-lead", "app-child", "app-grandchild", "app-deep", "other-solo", "peer-lead", "peer-child", "peer-unknown",
+    ]);
+    expect(await jsonIds(["--status", "waiting"])).toEqual(["app-grandchild", "other-solo"]);
+    expect(await jsonIds(["--status", "complete"])).toEqual(["peer-lead"]);
+    expect(await jsonIds(["--status", "stopped"])).toEqual(["@system", "app-lead"]);
+    expect(await jsonIds(["--status", "merging"])).toEqual([]);
+  });
+
+  test("running includes agents of unknown state, which the list shows as running", async () => {
+    expect(await jsonIds(["--status", "running"])).toEqual(["app-child", "app-deep", "peer-child", "peer-unknown"]);
+    expect(await jsonIds(["--status", "unknown"])).toEqual(["peer-unknown"]);
+  });
+
+  test("combines with --repo, --manager and --no-peers", async () => {
+    expect(await jsonIds(["--status", "running", "--repo", "app"])).toEqual(["app-child", "app-deep", "peer-child"]);
+    expect(await jsonIds(["--status", "running", "--no-peers"])).toEqual(["app-child", "app-deep"]);
+    expect(await jsonIds(["--status", "running", "--manager", "app-child", "--repo", "app"])).toEqual(["app-deep"]);
+  });
+
+  test("text output nests a match beneath its listed ancestors and leaves out repos without one", async () => {
+    const result = await cli.run(["ls", "--status", "running"], TMUX_READ);
+    expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+    const lines = Bun.stripANSI(result.stdout).trimEnd().split("\n");
+    // app-child's manager is stopped and app-deep's is waiting; neither match is marked orphaned.
+    expect(lines).toEqual([
+      expect.stringMatching(/^app  →  /),
+      expect.stringMatching(/^\S+ app-child  running  /),
+      expect.stringMatching(/^  \S+ app-deep  running  /),
+      "",
+      "laptop-b/app",
+      expect.stringMatching(/^\S+ laptop-b\/app\/peer-child  running  /),
+      "",
+      "laptop-b/elsewhere",
+      expect.stringMatching(/^\S+ laptop-b\/elsewhere\/peer-unknown  running  /),
+    ]);
+    expect(result.stdout).not.toContain("⚠");
+  });
+
+  test("--show-empty also shows the repos without a match, here and on peers", async () => {
+    const result = await cli.run(["list", "--status", "complete", "--show-empty"], TMUX_READ);
+    expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(Bun.stripANSI(result.stdout).trimEnd().split("\n")).toEqual([
+      expect.stringMatching(/^app  →  /),
+      "  (no complete agents)",
+      "",
+      expect.stringMatching(/^other  →  /),
+      "  (no complete agents)",
+      "",
+      "laptop-b/app",
+      expect.stringMatching(/^\S+ laptop-b\/app\/peer-lead  complete  /),
+      "",
+      "laptop-b/elsewhere",
+      "  (no complete agents)",
+    ]);
+  });
+
+  test("without --status a repo without agents is shown, with or without --show-empty", async () => {
+    await cli.addRepo("empty");
+    for (const args of [[], ["--show-empty"]]) {
+      const result = await cli.run(["list", ...args], TMUX_READ);
+      expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+      expect(Bun.stripANSI(result.stdout)).toMatch(/^empty  →  .*\n  \(no agents\)$/m);
+    }
+  });
+
+  test("says so when no agent matches", async () => {
+    for (const args of [["--repo", "app"], ["--repo", "elsewhere"], ["--manager", "app-lead", "--repo", "app"]]) {
+      expect(await cli.run(["list", "--status", "merging", ...args])).toMatchObject({
+        exitCode: 0, stdout: "No merging agents found.\n", stderr: "",
+      });
+    }
+  });
+
+  test.each(["list", "ls"])("ib %s refuses an unknown or missing --status and lists the valid states", async (command) => {
+    const valid = `Valid states: ${AGENT_STATE_NAMES.join(", ")}\n`;
+    for (const state of ["runing", "Running", "constructor"]) {
+      expect(await cli.run([command, "--status", state])).toMatchObject({
+        exitCode: 1, stdout: "", stderr: `Error: unknown state "${state}". ${valid}`,
+      });
+    }
+    for (const args of [["--status"], ["--status", ""], ["--status", "--json"]]) {
+      expect(await cli.run([command, ...args])).toMatchObject({
+        exitCode: 1, stdout: "", stderr: `Error: --status requires a state. ${valid}`,
+      });
+    }
+  });
+
+  test("the help lists every state", async () => {
+    const { stdout } = await runIsolatedCli(["list", "--help"]);
+    expect(stdout).toContain("[--status <state> [--show-empty]]");
+    const described = stdout.slice(stdout.indexOf("  --status"), stdout.indexOf("  --show-empty"));
+    for (const state of AGENT_STATE_NAMES) expect(described).toMatch(new RegExp(`\\b${state}\\b`));
   });
 });

@@ -1,6 +1,8 @@
 import { visibleWidth } from "@mariozechner/pi-tui";
 import { computeAge } from "./agents";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
+import { filterRows, type ListOptions } from "./list-command";
+import type { AgentState } from "./parse-state";
 import { readConnectedPeers, type CachedAgent } from "./peers/remote-agents";
 import { cleanPeerName } from "./peers/store";
 import { repoDisplayName, repoResolutionError, type RepoEntry, type RepoResolution } from "./registry";
@@ -39,6 +41,13 @@ export async function selectListedRepo(key: string, resolved: RepoResolution, no
     : { name: peers[0]!.repo, repos: [], peers };
 }
 
+/** Whether `ib list --status` lists an agent in `state`: by the state the listing shows,
+ * so `running` includes `unknown`, which it shows as running. `unknown` lists only those. */
+export function matchesStatus(state: string | undefined, status: AgentState | undefined): boolean {
+  const known = state ?? "unknown";
+  return status === undefined || known === status || displayState(known) === status;
+}
+
 function peerAgentRows(agents: CachedAgent[], tree = false) {
   const byId = new Map(agents.map(agent => [agent.id, agent]));
   const { roots, children } = nestByManager(agents, {
@@ -62,8 +71,14 @@ function peerAgentRows(agents: CachedAgent[], tree = false) {
   return rows;
 }
 
-export function peerAgentJson(groups: PeerAgentGroup[]) {
-  return groups.flatMap(({ peer, repo, agents }) => peerAgentRows(agents).map(({ agent, age, orphaned }) => ({
+/** The rows of one peer repo in `ib list`. The filter runs on the nested rows, so an
+ * agent whose manager is left out is not marked orphaned. */
+function listedPeerRows(agents: CachedAgent[], status: AgentState | undefined) {
+  return filterRows(peerAgentRows(agents), ({ agent }) => matchesStatus(agent.state, status));
+}
+
+export function peerAgentJson(groups: PeerAgentGroup[], status?: AgentState) {
+  return groups.flatMap(({ peer, repo, agents }) => listedPeerRows(agents, status).map(({ agent, age, orphaned }) => ({
     id: agent.id,
     nickname: agent.nickname ?? null,
     state: agent.state,
@@ -82,12 +97,15 @@ export function peerAgentJson(groups: PeerAgentGroup[]) {
   })));
 }
 
-export function formatPeerAgentGroups(groups: PeerAgentGroup[], treeWidth?: number): string {
+/** `status` and `showEmpty` are for the `ib list` form only; `ib tree`, which gives `treeWidth`, has no such flags. */
+export function formatPeerAgentGroups(
+  groups: PeerAgentGroup[], treeWidth?: number, { status, showEmpty }: Pick<ListOptions, "status" | "showEmpty"> = {},
+): string {
   if (!groups.length) return "";
   const colors = getStateColors();
   return groups.flatMap(({ peer, repo, agents }) => {
-    const rows = peerAgentRows(agents, treeWidth !== undefined);
-    if (!rows.length) return [];
+    const rows = treeWidth === undefined ? listedPeerRows(agents, status) : peerAgentRows(agents, true);
+    if (!rows.length && !(status && showEmpty)) return [];
     const connectors = treeWidth === undefined ? [] : treeConnectors(rows.map(row => row.parent), { capped: () => true });
     const lines = rows.flatMap(({ agent, age, depth, orphaned }, i) => {
       const prefix = connectors[i] ?? "  ".repeat(Math.min(depth, 8));
@@ -127,6 +145,7 @@ export function formatPeerAgentGroups(groups: PeerAgentGroup[], treeWidth?: numb
       }
       return output;
     });
+    if (!rows.length) lines.push(`  ${DIM}(no ${status} agents)${RESET}`);
     const header = `${peer}/${repo}`;
     return [`${BOLD}${treeWidth === undefined ? header : truncatePeerField(header, treeWidth)}${RESET}`, ...lines].join("\n");
   }).join("\n\n");

@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { basename, resolve } from "node:path";
+import { isAgentState } from "./agent-snapshot";
 import { readAgentMeta, selfProcessStartEpochSeconds } from "./agents";
 import type { IbCommandResult } from "./ib-commands";
 import type { ListOptions } from "./list-command";
@@ -61,10 +62,10 @@ export async function routeListThroughWatchdog(options: ListOptions): Promise<Ib
   return result;
 }
 
-const listFields = new Set(["v", "id", "op", "json", "verbose", "manager", "repo", "noPeers"]);
+const listFields = new Set(["v", "id", "op", "json", "verbose", "manager", "repo", "noPeers", "status", "showEmpty"]);
 
 /** The watchdog supplies the requester's repo. The only client inputs are
- * display flags and the manager address and repo accepted by the ordinary list command. */
+ * display flags and the manager address, repo and status accepted by the ordinary list command. */
 export async function handleListRequest(
   ctx: { id: string; text: string; agentId: string; repoPath: string; agentDir: string },
   deps: SpawnServerDeps,
@@ -74,6 +75,8 @@ export async function handleListRequest(
       Object.keys(request).some(key => !listFields.has(key)) ||
       typeof request.json !== "boolean" || typeof request.verbose !== "boolean" ||
       (request.noPeers !== undefined && typeof request.noPeers !== "boolean") ||
+      (request.showEmpty !== undefined && typeof request.showEmpty !== "boolean") ||
+      (request.status !== undefined && (typeof request.status !== "string" || !isAgentState(request.status))) ||
       (request.repo !== undefined && (typeof request.repo !== "string" || !request.repo)) ||
       (request.manager !== undefined && (typeof request.manager !== "string" || !request.manager))) {
     return brokerFail("Error: invalid list request");
@@ -81,6 +84,6 @@ export async function handleListRequest(
   const requester = await verifyBrokerRequester(ctx.agentId, ctx.repoPath, ctx.agentDir, "list", deps);
   if (!requester.ok) return requester.result;
   const { listAgents } = await import("./list-command");
-  const { json, verbose, manager, repo, noPeers } = request;
-  return (deps.listAgents ?? listAgents)({ json, verbose, manager, repo, noPeers }, ctx.repoPath);
+  const { json, verbose, manager, repo, noPeers, status, showEmpty } = request;
+  return (deps.listAgents ?? listAgents)({ json, verbose, manager, repo, noPeers, status, showEmpty }, ctx.repoPath);
 }

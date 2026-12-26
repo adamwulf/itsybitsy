@@ -1,5 +1,6 @@
 import { buildAgentTree, collectManagedAgents, detectAgentStates, readAllAgents, resolveAgentIcon, type Agent } from "./agents";
 import type { IbCommandResult } from "./ib-commands";
+import type { AgentState } from "./parse-state";
 import type { PeerAgentGroup } from "./peer-listing";
 import { listRepos, repoDisplayName, resolveRepo, type RepoEntry } from "./registry";
 import { sameRepoPath } from "./repo-identity";
@@ -12,6 +13,23 @@ export interface ListOptions {
   json: boolean;
   verbose: boolean;
   noPeers?: boolean;
+  /** Only agents shown in this state (see `matchesStatus`), and only repos that have one. */
+  status?: AgentState;
+  /** With `status`, also the repos without a match. */
+  showEmpty?: boolean;
+}
+
+/** The rows `keep` accepts, from rows in depth-first order. A kept row moves up one
+ * level for each ancestor left out, so it is never indented beneath an unrelated row. */
+export function filterRows<T extends { depth: number }>(rows: T[], keep: (row: T) => boolean): T[] {
+  const ancestors: { depth: number; kept: boolean }[] = [];
+  return rows.flatMap((row) => {
+    while (ancestors.length > 0 && ancestors.at(-1)!.depth >= row.depth) ancestors.pop();
+    const leftOut = ancestors.filter((ancestor) => !ancestor.kept).length;
+    const kept = keep(row);
+    ancestors.push({ depth: row.depth, kept });
+    return kept ? [{ ...row, depth: row.depth - leftOut }] : [];
+  });
 }
 
 /** Collect non-archived rows from the drawn tree. Manager listings use collectManagedAgents. */
@@ -33,7 +51,8 @@ export function collectAgents(
 
 export async function listAgents(options: ListOptions, cwd: string): Promise<IbCommandResult> {
   const fail = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
-  const { readPeerAgentGroups, selectListedRepo, peerAgentJson, formatPeerAgentGroups } = await import("./peer-listing");
+  const { readPeerAgentGroups, selectListedRepo, matchesStatus, peerAgentJson, formatPeerAgentGroups } = await import("./peer-listing");
+  const { status } = options;
   const registered = await listRepos();
   // A manager is a local agent, so its listing has no peers.
   const noPeers = options.noPeers || options.manager !== undefined;
@@ -78,12 +97,14 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
   const roots = buildAgentTree(agents);
   // The system coordinator belongs to no repo, so a repo listing omits it; a manager listing is about that manager's team.
   const { readSystemCoordinatorListing } = await import("./coordinator");
-  const coordinator = manager || options.repo !== undefined || !repos.length ? null : await readSystemCoordinatorListing();
+  const system = manager || options.repo !== undefined || !repos.length ? null : await readSystemCoordinatorListing();
+  const coordinator = system && matchesStatus(system.state, status) ? system : null;
+  const withStatus = (rows: { agent: Agent; depth: number }[]) => filterRows(rows, ({ agent }) => matchesStatus(agent.state, status));
 
   if (options.json) {
     const rows = manager ? collectManagedAgents(agents, manager) : [];
     if (!manager) for (const root of roots) collectAgents(root, 0, null, rows);
-    const jsonData = rows.map(({ agent: a }) => ({
+    const jsonData = withStatus(rows).map(({ agent: a }) => ({
       id: a.id,
       nickname: a.meta.nickname ?? null,
       state: a.state,
@@ -115,7 +136,7 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
         orphaned: false,
       } as unknown as (typeof jsonData)[number]);
     }
-    return { ok: true, exitCode: 0, stdout: JSON.stringify([...jsonData, ...peerAgentJson(peers)], null, 2), stderr };
+    return { ok: true, exitCode: 0, stdout: JSON.stringify([...jsonData, ...peerAgentJson(peers, status)], null, 2), stderr };
   }
 
   const { BOLD, DIM, RESET } = await import("./tui/colors");
@@ -134,10 +155,6 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
 
   for (const repo of repos) {
     const name = repoDisplayName(repo);
-
-    if (lines.length > 0) lines.push("");
-    lines.push(`${BOLD}${name}${RESET}  ${DIM}→  ${repo.path}${RESET}`);
-
     let rows: { agent: Agent; depth: number }[] = [];
     if (manager) {
       if (sameRepoPath(repo.path, manager.repoPath)) rows = managedRows;
@@ -145,8 +162,13 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
       const repoRoots = roots.filter((agent) => agent.repoName === name && !agent.archived);
       for (const root of repoRoots) collectAgents(root, 0, null, rows);
     }
+    rows = withStatus(rows);
+    if (status && rows.length === 0 && !options.showEmpty) continue;
+
+    if (lines.length > 0) lines.push("");
+    lines.push(`${BOLD}${name}${RESET}  ${DIM}→  ${repo.path}${RESET}`);
     if (rows.length === 0) {
-      lines.push(`  ${DIM}(no agents)${RESET}`);
+      lines.push(`  ${DIM}(no ${status ? `${status} ` : ""}agents)${RESET}`);
     }
     for (const { agent, depth } of rows) {
       const indent = "  ".repeat(depth);
@@ -161,5 +183,8 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
       lines.push(`${indent}${orphanMark}${icon} ${nameLabel}  ${colorCode}${state}${RESET}  ${agent.age}  ${DIM}${agent.meta.model}${RESET}${mgr}`);
     }
   }
-  return { ok: true, exitCode: 0, stdout: [lines.join("\n"), formatPeerAgentGroups(peers)].filter(Boolean).join("\n\n"), stderr };
+  const stdout = [lines.join("\n"), formatPeerAgentGroups(peers, undefined, options)].filter(Boolean).join("\n\n");
+  // A status that no agent has can leave nothing to print.
+  const none = status ? `No ${status} agents found.` : "";
+  return { ok: true, exitCode: 0, stdout: stdout || none, stderr };
 }

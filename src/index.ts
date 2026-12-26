@@ -451,17 +451,19 @@ const COMMAND_HELP: Record<string, string> = {
     "Usage: ib remove <path|name>\n" +
     "  Unregister a previously added repo by absolute path or display name.",
   list:
-    "Usage: ib list [--repo <name|path>] [--manager <id>] [--status <state>] [--json] [--no-peers] [--verbose|-v]\n" +
+    "Usage: ib list [--repo <name|path>] [--manager <id>] [--status <state> [--show-empty]] [--json] [--no-peers] [--verbose|-v]\n" +
     "  Aliases: ls\n" +
     "  List repos and their agents, including connected peers reported by ib watch.\n" +
     "  --repo <name|path>\n" +
     "                  Only show agents in the given repo, here and on connected peers\n" +
     "  --manager <id>  Only show descendants of the given local manager\n" +
     "  --status <state>\n" +
-    "                  Only show agents in the given state: creating, running, waiting,\n" +
-    "                  complete, compacting, rate_limited, api_error, api_terms,\n" +
-    "                  api_safeguard, stopped, merging, restarting, op_stuck, unknown.\n" +
+    "                  Only show agents in the given state, and only repos that have\n" +
+    "                  one. States: creating, running, waiting, complete, compacting,\n" +
+    "                  rate_limited, api_error, api_terms, api_safeguard, stopped,\n" +
+    "                  merging, restarting, op_stuck, unknown.\n" +
     "                  The list shows an unknown state as running, so running includes it\n" +
+    "  --show-empty    With --status, also show repos without a matching agent\n" +
     "  --json          Emit machine-readable JSON\n" +
     "  --no-peers      Only show local agents\n" +
     "  --verbose, -v   Print warnings about unreadable agent dirs",
@@ -1044,7 +1046,7 @@ function printUsage(): void {
   console.log("  add [path] [name]   Register a repo (default: cwd; name: the folder's)");
   console.log("  clone <git-url> [subfolder]  Clone under repos.cloneRoot and register the repo");
   console.log("  remove <path>       Unregister a repo");
-  console.log("  list, ls            List repos and their agents (--repo <name>, --manager <id>, --status <state>, --json, --no-peers)");
+  console.log("  list, ls            List repos and their agents (--repo <name>, --manager <id>, --status <state>, --show-empty, --json, --no-peers)");
   console.log("  list-repos, repos   List registered repos and their notes, no agents (--json, --md)");
   console.log("  state               List agents with PID/liveness diagnostics + orphan detection (--manager <id>, --json, --cleanup, --dry-run)");
   console.log("  check               Report local installation health (--repo <name|path>, --json)");
@@ -1468,6 +1470,7 @@ export async function main() {
         verbose: args.includes("--verbose") || args.includes("-v"),
         noPeers: args.includes("--no-peers") || undefined,
         status: await parseStatusFilter(args),
+        showEmpty: args.includes("--show-empty") || undefined,
       };
       const { routeListThroughWatchdog } = await import("./list-broker");
       const result = await routeListThroughWatchdog(options) ?? await listAgents(options, process.cwd());

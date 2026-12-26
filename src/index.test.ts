@@ -2730,7 +2730,7 @@ describe("ib list --status", () => {
     expect(await jsonIds(["--status", "running", "--manager", "app-child", "--repo", "app"])).toEqual(["app-deep"]);
   });
 
-  test("text output nests a match beneath its listed ancestors and names the state in an empty repo", async () => {
+  test("text output nests a match beneath its listed ancestors and leaves out repos without one", async () => {
     const result = await cli.run(["ls", "--status", "running"], TMUX_READ);
     expect(result).toMatchObject({ exitCode: 0, stderr: "" });
     const lines = Bun.stripANSI(result.stdout).trimEnd().split("\n");
@@ -2739,9 +2739,6 @@ describe("ib list --status", () => {
       expect.stringMatching(/^app  →  /),
       expect.stringMatching(/^\S+ app-child  running  /),
       expect.stringMatching(/^  \S+ app-deep  running  /),
-      "",
-      expect.stringMatching(/^other  →  /),
-      "  (no running agents)",
       "",
       "laptop-b/app",
       expect.stringMatching(/^\S+ laptop-b\/app\/peer-child  running  /),
@@ -2752,10 +2749,39 @@ describe("ib list --status", () => {
     expect(result.stdout).not.toContain("⚠");
   });
 
-  test("says so when a repo that only a peer has holds no match", async () => {
-    expect(await cli.run(["list", "--repo", "elsewhere", "--status", "waiting"])).toMatchObject({
-      exitCode: 0, stdout: "No waiting agents found.\n", stderr: "",
-    });
+  test("--show-empty also shows the repos without a match, here and on peers", async () => {
+    const result = await cli.run(["list", "--status", "complete", "--show-empty"], TMUX_READ);
+    expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(Bun.stripANSI(result.stdout).trimEnd().split("\n")).toEqual([
+      expect.stringMatching(/^app  →  /),
+      "  (no complete agents)",
+      "",
+      expect.stringMatching(/^other  →  /),
+      "  (no complete agents)",
+      "",
+      "laptop-b/app",
+      expect.stringMatching(/^\S+ laptop-b\/app\/peer-lead  complete  /),
+      "",
+      "laptop-b/elsewhere",
+      "  (no complete agents)",
+    ]);
+  });
+
+  test("without --status a repo without agents is shown, with or without --show-empty", async () => {
+    await cli.addRepo("empty");
+    for (const args of [[], ["--show-empty"]]) {
+      const result = await cli.run(["list", ...args], TMUX_READ);
+      expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+      expect(Bun.stripANSI(result.stdout)).toMatch(/^empty  →  .*\n  \(no agents\)$/m);
+    }
+  });
+
+  test("says so when no agent matches", async () => {
+    for (const args of [["--repo", "app"], ["--repo", "elsewhere"], ["--manager", "app-lead", "--repo", "app"]]) {
+      expect(await cli.run(["list", "--status", "merging", ...args])).toMatchObject({
+        exitCode: 0, stdout: "No merging agents found.\n", stderr: "",
+      });
+    }
   });
 
   test.each(["list", "ls"])("ib %s refuses an unknown or missing --status and lists the valid states", async (command) => {
@@ -2774,8 +2800,8 @@ describe("ib list --status", () => {
 
   test("the help lists every state", async () => {
     const { stdout } = await runIsolatedCli(["list", "--help"]);
-    expect(stdout).toContain("[--status <state>]");
-    const described = stdout.slice(stdout.indexOf("  --status"), stdout.indexOf("  --json"));
+    expect(stdout).toContain("[--status <state> [--show-empty]]");
+    const described = stdout.slice(stdout.indexOf("  --status"), stdout.indexOf("  --show-empty"));
     for (const state of AGENT_STATE_NAMES) expect(described).toMatch(new RegExp(`\\b${state}\\b`));
   });
 });

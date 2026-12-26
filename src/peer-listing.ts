@@ -1,7 +1,7 @@
 import { visibleWidth } from "@mariozechner/pi-tui";
 import { computeAge } from "./agents";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
-import { filterRows } from "./list-command";
+import { filterRows, type ListOptions } from "./list-command";
 import type { AgentState } from "./parse-state";
 import { readConnectedPeers, type CachedAgent } from "./peers/remote-agents";
 import { cleanPeerName } from "./peers/store";
@@ -97,13 +97,15 @@ export function peerAgentJson(groups: PeerAgentGroup[], status?: AgentState) {
   })));
 }
 
-/** `status` filters the `ib list` form only; `ib tree`, which gives `treeWidth`, has no such flag. */
-export function formatPeerAgentGroups(groups: PeerAgentGroup[], treeWidth?: number, status?: AgentState): string {
+/** `status` and `showEmpty` are for the `ib list` form only; `ib tree`, which gives `treeWidth`, has no such flags. */
+export function formatPeerAgentGroups(
+  groups: PeerAgentGroup[], treeWidth?: number, { status, showEmpty }: Pick<ListOptions, "status" | "showEmpty"> = {},
+): string {
   if (!groups.length) return "";
   const colors = getStateColors();
   return groups.flatMap(({ peer, repo, agents }) => {
     const rows = treeWidth === undefined ? listedPeerRows(agents, status) : peerAgentRows(agents, true);
-    if (!rows.length) return [];
+    if (!rows.length && !(status && showEmpty)) return [];
     const connectors = treeWidth === undefined ? [] : treeConnectors(rows.map(row => row.parent), { capped: () => true });
     const lines = rows.flatMap(({ agent, age, depth, orphaned }, i) => {
       const prefix = connectors[i] ?? "  ".repeat(Math.min(depth, 8));
@@ -143,6 +145,7 @@ export function formatPeerAgentGroups(groups: PeerAgentGroup[], treeWidth?: numb
       }
       return output;
     });
+    if (!rows.length) lines.push(`  ${DIM}(no ${status} agents)${RESET}`);
     const header = `${peer}/${repo}`;
     return [`${BOLD}${treeWidth === undefined ? header : truncatePeerField(header, treeWidth)}${RESET}`, ...lines].join("\n");
   }).join("\n\n");

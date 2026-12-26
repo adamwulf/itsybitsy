@@ -13,8 +13,10 @@ export interface ListOptions {
   json: boolean;
   verbose: boolean;
   noPeers?: boolean;
-  /** Only agents shown in this state (see `matchesStatus`). */
+  /** Only agents shown in this state (see `matchesStatus`), and only repos that have one. */
   status?: AgentState;
+  /** With `status`, also the repos without a match. */
+  showEmpty?: boolean;
 }
 
 /** The rows `keep` accepts, from rows in depth-first order. A kept row moves up one
@@ -153,10 +155,6 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
 
   for (const repo of repos) {
     const name = repoDisplayName(repo);
-
-    if (lines.length > 0) lines.push("");
-    lines.push(`${BOLD}${name}${RESET}  ${DIM}→  ${repo.path}${RESET}`);
-
     let rows: { agent: Agent; depth: number }[] = [];
     if (manager) {
       if (sameRepoPath(repo.path, manager.repoPath)) rows = managedRows;
@@ -165,6 +163,10 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
       for (const root of repoRoots) collectAgents(root, 0, null, rows);
     }
     rows = withStatus(rows);
+    if (status && rows.length === 0 && !options.showEmpty) continue;
+
+    if (lines.length > 0) lines.push("");
+    lines.push(`${BOLD}${name}${RESET}  ${DIM}→  ${repo.path}${RESET}`);
     if (rows.length === 0) {
       lines.push(`  ${DIM}(no ${status ? `${status} ` : ""}agents)${RESET}`);
     }
@@ -181,8 +183,8 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
       lines.push(`${indent}${orphanMark}${icon} ${nameLabel}  ${colorCode}${state}${RESET}  ${agent.age}  ${DIM}${agent.meta.model}${RESET}${mgr}`);
     }
   }
-  const stdout = [lines.join("\n"), formatPeerAgentGroups(peers, undefined, status)].filter(Boolean).join("\n\n");
-  // With no registered repo to list, a status that no peer agent has leaves nothing to print.
+  const stdout = [lines.join("\n"), formatPeerAgentGroups(peers, undefined, options)].filter(Boolean).join("\n\n");
+  // A status that no agent has can leave nothing to print.
   const none = status ? `No ${status} agents found.` : "";
   return { ok: true, exitCode: 0, stdout: stdout || none, stderr };
 }

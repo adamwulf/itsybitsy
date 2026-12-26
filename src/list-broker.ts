@@ -62,7 +62,7 @@ export async function routeListThroughWatchdog(options: ListOptions): Promise<Ib
   return result;
 }
 
-const listFields = new Set(["v", "id", "op", "json", "verbose", "manager", "repo", "noPeers", "status"]);
+const listFields = new Set(["v", "id", "op", "json", "verbose", "manager", "repo", "noPeers", "status", "showEmpty"]);
 
 /** The watchdog supplies the requester's repo. The only client inputs are
  * display flags and the manager address, repo and status accepted by the ordinary list command. */
@@ -75,6 +75,7 @@ export async function handleListRequest(
       Object.keys(request).some(key => !listFields.has(key)) ||
       typeof request.json !== "boolean" || typeof request.verbose !== "boolean" ||
       (request.noPeers !== undefined && typeof request.noPeers !== "boolean") ||
+      (request.showEmpty !== undefined && typeof request.showEmpty !== "boolean") ||
       (request.status !== undefined && (typeof request.status !== "string" || !isAgentState(request.status))) ||
       (request.repo !== undefined && (typeof request.repo !== "string" || !request.repo)) ||
       (request.manager !== undefined && (typeof request.manager !== "string" || !request.manager))) {
@@ -83,6 +84,6 @@ export async function handleListRequest(
   const requester = await verifyBrokerRequester(ctx.agentId, ctx.repoPath, ctx.agentDir, "list", deps);
   if (!requester.ok) return requester.result;
   const { listAgents } = await import("./list-command");
-  const { json, verbose, manager, repo, noPeers, status } = request;
-  return (deps.listAgents ?? listAgents)({ json, verbose, manager, repo, noPeers, status }, ctx.repoPath);
+  const { json, verbose, manager, repo, noPeers, status, showEmpty } = request;
+  return (deps.listAgents ?? listAgents)({ json, verbose, manager, repo, noPeers, status, showEmpty }, ctx.repoPath);
 }

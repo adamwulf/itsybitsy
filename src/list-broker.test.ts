@@ -63,7 +63,7 @@ describe("ib list watchdog broker", () => {
     expect(result.stdout).not.toContain("other-child");
   });
 
-  test("the watchdog applies --status", async () => {
+  test("the watchdog applies --status and --show-empty", async () => {
     const own = await cli.addRepo("own");
     const caller = await cli.addAgent(own, "caller", { state: "running" });
     await cli.addAgent(own, "idle", { tmux_session: "" });
@@ -73,6 +73,12 @@ describe("ib list watchdog broker", () => {
       }));
     expect(result).toMatchObject({ exitCode: 0, stderr: "" });
     expect(JSON.parse(result.stdout)).toMatchObject([{ id: "idle", state: "stopped" }]);
+
+    const empty = await withFixtureWatchdog(caller, { verifySeal: async () => ({ ok: true }) }, () =>
+      cli.run(["list", "--repo", "own", "--status", "merging", "--show-empty"], {
+        cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd,
+      }));
+    expect(Bun.stripANSI(empty.stdout)).toBe(`own  →  ${own}\n  (no merging agents)\n`);
   });
 
   test("a shared checkout lists directly even with a fresh watchdog heartbeat", async () => {
@@ -113,6 +119,7 @@ describe("ib list watchdog broker", () => {
     expect((await send({ noPeers: "true" })).stderr).toContain("invalid list request");
     expect((await send({ repo: 42 })).stderr).toContain("invalid list request");
     expect((await send({ repo: "" })).stderr).toContain("invalid list request");
+    expect((await send({ showEmpty: "true" })).stderr).toContain("invalid list request");
     for (const status of ["runing", "", 42, ["running"]]) {
       expect((await send({ status })).stderr).toContain("invalid list request");
     }

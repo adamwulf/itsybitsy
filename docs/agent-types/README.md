@@ -155,6 +155,19 @@ sandbox:
 
 The most specific explicit value wins: `_all.md` → `_non_coordinator.md` (except coordinators) → oldest ancestor → child type. A child can turn sandboxing off or back on. Omitting `sandbox` or adding only sandbox lists inherits the existing setting. The `rawAllow` and `domains` lists continue to union across all applicable files, including when a boolean shorthand overrides enablement. A deny in `rawAllow` must be one top-level `(deny …)` rule without its own `(with message …)`: itsybitsy adds the launch's attribution tag to every deny, so the kernel-denial collector can attribute its reports. A deny nested in another form is a validation error.
 
+Entries in `domains` take these forms:
+
+| Entry | Allows |
+|---|---|
+| `github.com` | that exact name, not its subdomains |
+| `"*.github.com"` | every subdomain at any depth, not `github.com` itself |
+| `"*.gov"` | every domain in that TLD |
+| `"*"` | every domain |
+
+Every form allows ports 80 and 443 only, and none allows a raw IP address.
+
+Quote an entry that starts with `*`. An unquoted `*` still allows every domain for ordinary agents, but it is not valid YAML, and the system coordinator's strict read of `_all.md` and `system-coordinator.md` fails on it.
+
 When enabled, repository agents and per-repository coordinators run inside the itsybitsy `sandbox-exec` profile and egress proxy; the resolved path configuration supplies the coarse kernel rules, while hooks enforce agent-type tool permissions and fine-grained paths. Failure to establish the enabled wrapper or proxy stops launch. With explicit `false`, only the itsybitsy wrapper, proxy, and kernel-denial collector are skipped, restoring pre-sandbox process behavior. Hooks remain active and resolve every tool allow/deny without native user prompts in both modes.
 
 CLI details are fixed by that contract: Codex/Fugu always use `-a never`, with `-s danger-full-access` under the itsybitsy wrapper. When the wrapper is off they use no `-s` but an inline `itsybitsy_agent` Codex permission profile. It extends `:workspace`, enables network, and adds a write grant for the worktree's exact Git admin dir so `git commit` works. It replaces the earlier `-s workspace-write`. The existing `--add-dir` grants, including the whole common Git dir, are unchanged. No Codex config file is written, and live checks of this profile have not passed yet (see [SPEC-CODEX-MODEL.md](../../SPEC-CODEX-MODEL.md)). Agy always uses `--dangerously-skip-permissions --mode=accept-edits`, retaining its fail-closed hooks in both modes. Claude adds `--dangerously-skip-permissions` only when the kernel is enabled; when disabled it emits neither that flag nor `--permission-mode`. Claude PreToolUse explicitly allows or denies before native permission resolution, checking `permissions.deny` first, so neither mode prompts. The global `@system` coordinator remains outside this rollout.

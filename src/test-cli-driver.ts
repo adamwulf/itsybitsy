@@ -119,16 +119,18 @@ function installExternalGuards(config: CliDriverConfig, block: (violation: CliVi
       if (probesTmux(argv)) {
         return { stdout: new Blob([]).stream(), stderr: new Blob([]).stream(), exited: Promise.resolve(1), exitCode: 1, kill: () => {} };
       }
+      if (argv.length === 6 && argv[0] === "tmux" && argv[1] === "display-message" && argv[2] === "-p" &&
+          argv[3] === "-t" && argv[4] === process.env.TMUX_PANE && argv[5] === "#{session_name}\t#{pane_start_command}") {
+        const name = config.ancestry?.tmuxSession;
+        const exitCode = name ? 0 : 1;
+        const stdout = name ? name + "\t" + (config.ancestry?.paneStartCommand ?? "") + "\n" : "";
+        return { stdout: new Blob([stdout]).stream(), stderr: null, exited: Promise.resolve(exitCode), exitCode, kill: () => {} };
+      }
       if (!allowed(argv)) block({ kind: "process", detail: { argv } });
       return realSpawn(...spawnArgs);
     },
     spawnSync: (...spawnArgs: unknown[]) => {
       const argv = argvOf(spawnArgs[0]);
-      if (argv.length === 6 && argv[0] === "tmux" && argv[1] === "display-message" && argv[2] === "-p" &&
-          argv[3] === "-t" && argv[4] === process.env.TMUX_PANE && argv[5] === "#{session_name}\t#{pane_start_command}") {
-        const name = config.ancestry?.tmuxSession;
-        return { exitCode: name ? 0 : 1, stdout: Buffer.from(name ? name + "\t" + (config.ancestry?.paneStartCommand ?? "") + "\n" : "") };
-      }
       if (!allowed(argv)) block({ kind: "process", detail: { argv } });
       return realSpawnSync(...spawnArgs);
     },

@@ -451,12 +451,17 @@ const COMMAND_HELP: Record<string, string> = {
     "Usage: ib remove <path|name>\n" +
     "  Unregister a previously added repo by absolute path or display name.",
   list:
-    "Usage: ib list [--repo <name|path>] [--manager <id>] [--json] [--no-peers] [--verbose|-v]\n" +
+    "Usage: ib list [--repo <name|path>] [--manager <id>] [--status <state>] [--json] [--no-peers] [--verbose|-v]\n" +
     "  Aliases: ls\n" +
     "  List repos and their agents, including connected peers reported by ib watch.\n" +
     "  --repo <name|path>\n" +
     "                  Only show agents in the given repo, here and on connected peers\n" +
     "  --manager <id>  Only show descendants of the given local manager\n" +
+    "  --status <state>\n" +
+    "                  Only show agents in the given state: creating, running, waiting,\n" +
+    "                  complete, compacting, rate_limited, api_error, api_terms,\n" +
+    "                  api_safeguard, stopped, merging, restarting, op_stuck, unknown.\n" +
+    "                  The list shows an unknown state as running, so running includes it\n" +
     "  --json          Emit machine-readable JSON\n" +
     "  --no-peers      Only show local agents\n" +
     "  --verbose, -v   Print warnings about unreadable agent dirs",
@@ -1039,7 +1044,7 @@ function printUsage(): void {
   console.log("  add [path] [name]   Register a repo (default: cwd; name: the folder's)");
   console.log("  clone <git-url> [subfolder]  Clone under repos.cloneRoot and register the repo");
   console.log("  remove <path>       Unregister a repo");
-  console.log("  list, ls            List repos and their agents (--repo <name>, --manager <id>, --json, --no-peers)");
+  console.log("  list, ls            List repos and their agents (--repo <name>, --manager <id>, --status <state>, --json, --no-peers)");
   console.log("  list-repos, repos   List registered repos and their notes, no agents (--json, --md)");
   console.log("  state               List agents with PID/liveness diagnostics + orphan detection (--manager <id>, --json, --cleanup, --dry-run)");
   console.log("  check               Report local installation health (--repo <name|path>, --json)");
@@ -1166,6 +1171,24 @@ function parseRepoFilter(args: string[]): string | undefined {
     process.exit(1);
   }
   return repo.includes("/") ? resolve(repo) : repo;
+}
+
+/** Read `--status` for `ib list`. */
+async function parseStatusFilter(args: string[]): Promise<ListOptions["status"]> {
+  const index = args.indexOf("--status");
+  if (index === -1) return undefined;
+  const status = args[index + 1];
+  const { AGENT_STATE_NAMES, isAgentState } = await import("./agent-snapshot");
+  const valid = `Valid states: ${AGENT_STATE_NAMES.join(", ")}`;
+  if (!status?.trim() || status.startsWith("-")) {
+    console.error(`Error: --status requires a state. ${valid}`);
+    process.exit(1);
+  }
+  if (!isAgentState(status)) {
+    console.error(`Error: unknown state "${status}". ${valid}`);
+    process.exit(1);
+  }
+  return status;
 }
 
 // Exported so the root `index.ts` shim can dispatch it. That shim is the entry
@@ -1444,6 +1467,7 @@ export async function main() {
         json: args.includes("--json"),
         verbose: args.includes("--verbose") || args.includes("-v"),
         noPeers: args.includes("--no-peers") || undefined,
+        status: await parseStatusFilter(args),
       };
       const { routeListThroughWatchdog } = await import("./list-broker");
       const result = await routeListThroughWatchdog(options) ?? await listAgents(options, process.cwd());

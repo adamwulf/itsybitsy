@@ -868,8 +868,8 @@ Required in the baseline:
   second lesson in the codex-roots code; the plan previously used it only for the
   gitdir computation.)
 - **`ib list` / `ib ls`** use the worktree agent's own watchdog for cross-repo
-  reads. A list request carries only the manager address, the `--repo` key and
-  display flags. The watchdog verifies its requester, resolves the repo and
+  reads. A list request carries only the manager address, the `--repo` key, the
+  `--status` state and display flags. The watchdog verifies its requester, resolves the repo and
   the manager, and reads the registered agent trees with reaping disabled
   (SPEC.md §9.3). As with the
   other broker operations, the queue requires the real agent directories

@@ -63,6 +63,18 @@ describe("ib list watchdog broker", () => {
     expect(result.stdout).not.toContain("other-child");
   });
 
+  test("the watchdog applies --status", async () => {
+    const own = await cli.addRepo("own");
+    const caller = await cli.addAgent(own, "caller", { state: "running" });
+    await cli.addAgent(own, "idle", { tmux_session: "" });
+    const result = await withFixtureWatchdog(caller, { verifySeal: async () => ({ ok: true }) }, () =>
+      cli.run(["list", "--json", "--repo", "own", "--status", "stopped"], {
+        cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd,
+      }));
+    expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(JSON.parse(result.stdout)).toMatchObject([{ id: "idle", state: "stopped" }]);
+  });
+
   test("a shared checkout lists directly even with a fresh watchdog heartbeat", async () => {
     const caller = await cli.addAgent(await cli.addRepo("own"), "caller", { worktree: false });
     const result = await withFixtureWatchdog(caller, {}, () => cli.run(["list"], {
@@ -101,6 +113,9 @@ describe("ib list watchdog broker", () => {
     expect((await send({ noPeers: "true" })).stderr).toContain("invalid list request");
     expect((await send({ repo: 42 })).stderr).toContain("invalid list request");
     expect((await send({ repo: "" })).stderr).toContain("invalid list request");
+    for (const status of ["runing", "", 42, ["running"]]) {
+      expect((await send({ status })).stderr).toContain("invalid list request");
+    }
     expect((await send({})).stderr).toContain("does not match its sealed record");
   });
 });

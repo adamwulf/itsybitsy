@@ -53,6 +53,9 @@ const AGENT_STATES: Readonly<Record<AgentState, true>> = {
   op_stuck: true, unknown: true,
 };
 
+/** The agent states by name, to list them in help and errors. */
+export const AGENT_STATE_NAMES: readonly string[] = Object.keys(AGENT_STATES);
+
 /** Whether `value` is one of the agent states, by own key, so `constructor` is none. */
 export function isAgentState(value: string): value is AgentState {
   return Object.hasOwn(AGENT_STATES, value);

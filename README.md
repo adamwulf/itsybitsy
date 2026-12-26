@@ -121,7 +121,7 @@ The global `@system` coordinator remains unsandboxed in this staged rollout. Exi
 
 A sandboxed agent cannot use `git@github.com:` remotes out of the box. Its proxy forwards only ports 80 and 443, so `github.com:22` is unreachable, and the default `_all.md` denies `~/.ssh`. GitHub also serves SSH on `ssh.github.com:443`, so agents can tunnel through their proxy instead. Your private key stays in `~/.ssh`, which agents still cannot read: macOS's `ssh-agent` holds the key outside the sandbox and signs for the agent's `ssh`. Agents can use the key but cannot read or copy it.
 
-1. Add `ssh.github.com` to `sandbox.domains` in `~/.itsybitsy/agent-types/_all.md`. Entries match exactly, so a `github.com` entry does not cover it.
+1. Add `ssh.github.com` to `sandbox.domains` in `~/.itsybitsy/agent-types/_all.md`. An entry without a wildcard matches exactly, so a `github.com` entry does not cover it ([all entry forms](docs/agent-types/README.md#sandboxing-defaults-to-enabled-sandbox--paths)).
 
 2. From your own terminal, not an agent, create the files `ssh` needs that are not secret, then point git at the wrapper. Agents can read `~/.itsybitsy/ssh/` but cannot write to it.
 

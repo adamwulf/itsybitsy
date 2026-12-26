@@ -1875,8 +1875,10 @@ re-verify exact paths on the target install (Claude-version/layout-dependent).
   - `*.gov` is the same rule on a TLD: it matches every domain in `.gov`.
   - `*` alone matches every domain. The port and IP-literal rules below still
     apply. Any other use of `*` (`*.*`, `api.*.com`) is not a wildcard.
-  - Quote a wildcard entry in the type file: YAML reads an unquoted leading `*`
-    as an alias.
+  - Quote a wildcard entry in the type file. The ordinary type loader accepts an
+    unquoted `*` or `*.gov` with the same meaning, but it is not valid YAML, and
+    the system coordinator's strict read of `_all.md` and `system-coordinator.md`
+    fails on it.
   - CONNECT ports: allow 443/80 only by default (the proxy only needs to gate TLS
     tunnels + plain HTTP); reject other ports.
   - **IP-literal CONNECT → deny** (an IP bypasses domain semantics entirely).

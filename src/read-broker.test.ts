@@ -140,45 +140,56 @@ describe("typed watchdog views", () => {
     expect(visibleWidth(stateLines[releaseRow + 1]!)).toBeLessThanOrEqual(14);
   });
 
-  test("list and tree --repo show one repo through the watchdog, by name or path", async () => {
-    const own = await cli.addRepo("own");
-    const other = await cli.addRepo("other");
-    const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
-    await cli.addAgent(other, "target", { tmux_session: "" });
-    const generation = crypto.randomUUID();
-    const peerDir = join(cli.home, ".itsybitsy", "peer");
-    await Bun.write(join(peerDir, "endpoint.lock"), `${process.pid}\n${generation}`);
-    await Bun.write(join(peerDir, "remote-agents.json"), JSON.stringify({ generation, peers: [
-      { name: "laptop-b", connected: true, agents: [
-        { repo: "other", id: "remote-target", state: "waiting" },
-        { repo: "elsewhere", id: "remote-only", state: "waiting" },
-      ] },
-    ] }));
-    const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
-    await withFixtureWatchdog(caller, deps, async () => {
-      for (const command of ["list", "tree"]) {
-        // The relative path is relative to the caller, not to its watchdog.
-        for (const key of ["other", other, relative(caller.sessionCwd, other)]) {
-          const result = await cli.run([command, "--repo", key], options);
-          expect(result).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
-          for (const shown of [" target ", "laptop-b/other/remote-target"]) expect(result.stdout).toContain(shown);
-          for (const hidden of ["caller", "@system", "remote-only"]) expect(result.stdout).not.toContain(hidden);
-        }
-        const local = await cli.run([command, "--repo", "other", "--no-peers"], options);
-        expect(local).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
-        expect(local.stdout).toContain(" target ");
-        expect(local.stdout).not.toContain("laptop-b");
-        const peerOnly = await cli.run([command, "--repo", "elsewhere"], options);
-        expect(peerOnly).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
-        expect(peerOnly.stdout).toContain("laptop-b/elsewhere/remote-only");
-        expect(peerOnly.stdout).not.toContain(" target ");
-        const missing = await cli.run([command, "--repo", "missing"], options);
-        expect(missing).toMatchObject({ exitCode: 1, stdout: "", stderr: "Repo not found: missing\n", violations: [] });
-      }
+  // One brokered command per test: each takes a noticeable part of the 5 s limit on a busy machine.
+  describe.each(["list", "tree"])("%s --repo through the watchdog", (command) => {
+    async function runFiltered(key: (other: string, cwd: string) => string, flags: readonly string[] = []) {
+      const own = await cli.addRepo("own");
+      const other = await cli.addRepo("other");
+      const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
+      await cli.addAgent(other, "target", { tmux_session: "" });
+      const generation = crypto.randomUUID();
+      const peerDir = join(cli.home, ".itsybitsy", "peer");
+      await Bun.write(join(peerDir, "endpoint.lock"), `${process.pid}\n${generation}`);
+      await Bun.write(join(peerDir, "remote-agents.json"), JSON.stringify({ generation, peers: [
+        { name: "laptop-b", connected: true, agents: [
+          { repo: "other", id: "remote-target", state: "waiting" },
+          { repo: "elsewhere", id: "remote-only", state: "waiting" },
+        ] },
+      ] }));
+      return withFixtureWatchdog(caller, deps, () =>
+        cli.run([command, "--repo", key(other, caller.sessionCwd), ...flags], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true }));
+    }
+    const both = { shown: [" target ", "laptop-b/other/remote-target"], hidden: ["caller", "@system", "remote-only"] };
+
+    test.each([
+      { by: "a name", key: () => "other", ...both },
+      { by: "a path", key: (other: string) => other, ...both },
+      // Relative to the caller, not to its watchdog.
+      { by: "a relative path", key: (other: string, cwd: string) => relative(cwd, other), ...both },
+      { by: "a name with --no-peers", key: () => "other", flags: ["--no-peers"], shown: [" target "], hidden: ["laptop-b"] },
+      { by: "the name of a repo that only a peer has", key: () => "elsewhere",
+        shown: ["laptop-b/elsewhere/remote-only"], hidden: [" target ", "@system"] },
+    ])("selects by $by", async ({ key, flags, shown, hidden }) => {
+      const result = await runFiltered(key, flags);
+      expect(result).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+      for (const text of shown) expect(result.stdout).toContain(text);
+      for (const text of hidden) expect(result.stdout).not.toContain(text);
+    });
+
+    test("refuses an unknown repo", async () => {
+      expect(await runFiltered(() => "missing")).toMatchObject({
+        exitCode: 1, stdout: "", stderr: "Repo not found: missing\n", violations: [],
+      });
     });
   });
 
-  test("tree --repo resolves the registry as written, like the direct command", async () => {
+  test.each([
+    { repo: "a linked repo by its registered path", key: "link", exitCode: 0, output: "linked" },
+    { repo: "a linked repo by name", key: "target", exitCode: 0, output: "linked" },
+    { repo: "a linked repo by its physical path", key: "physical", exitCode: 1, output: "Repo not found: " },
+    { repo: "a missing folder by name", key: "gone", exitCode: 0, output: "No agents found in gone." },
+    { repo: "a missing folder by a long path", key: "gonePath", exitCode: 0, output: "No agents found in gone." },
+  ])("tree --repo resolves $repo like the direct command", async ({ key: which, exitCode, output }) => {
     const own = await cli.addRepo("own");
     const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
     const target = await cli.addRepo("target");
@@ -190,21 +201,15 @@ describe("typed watchdog views", () => {
     const { repos } = await Bun.file(registry).json();
     await Bun.write(registry, JSON.stringify({ repos: [...repos.map((repo: { path: string }) =>
       repo.path === target ? { ...repo, path: link } : repo), { path: gone, name: "gone" }] }));
-    await withFixtureWatchdog(caller, deps, async () => {
-      for (const [key, exitCode, output] of [
-        [link, 0, "linked"],
-        ["target", 0, "linked"],
-        [target, 1, `Repo not found: ${target}`],
-        ["gone", 0, "No agents found in gone."],
-        [gone, 0, "No agents found in gone."],
-      ] as const) {
-        const direct = await cli.run(["tree", "--repo", key]);
-        expect(direct.exitCode).toBe(exitCode);
-        expect(direct.stdout + direct.stderr).toContain(output);
-        expect(await cli.run(["tree", "--repo", key], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true }))
-          .toMatchObject({ exitCode, stdout: direct.stdout, stderr: direct.stderr, violations: [] });
-      }
-    });
+    const paths: Record<string, string> = { link, physical: target, gonePath: gone };
+    const key = paths[which] ?? which;
+
+    const direct = await cli.run(["tree", "--repo", key]);
+    expect(direct.exitCode).toBe(exitCode);
+    expect(direct.stdout + direct.stderr).toContain(output);
+    const brokered = await withFixtureWatchdog(caller, deps, () =>
+      cli.run(["tree", "--repo", key], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true }));
+    expect(brokered).toMatchObject({ exitCode, stdout: direct.stdout, stderr: direct.stderr, violations: [] });
   });
 
   test("questions keeps --all and active-agent filtering across repos", async () => {

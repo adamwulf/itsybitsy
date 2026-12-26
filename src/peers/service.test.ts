@@ -3802,6 +3802,8 @@ test("usage scan CLI collects committed results and fetches snapshots from the p
   });
   const countRuns = (index: string) => {
     using db = new Database(index, { readonly: true });
+    // A scan that is closing the index locks it for a moment.
+    db.exec("PRAGMA busy_timeout = 30000");
     return db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM scan_runs").get()!.count;
   };
   const indexOf = (fixture: typeof local) => usageIndexPath(usageDirectory(fixture.home));

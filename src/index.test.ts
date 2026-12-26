@@ -1,5 +1,6 @@
 import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm, utimes } from "fs/promises";
+import { utimesSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { makeAgent, makeSpawnResult } from "./test-utils";
@@ -2660,6 +2661,7 @@ describe("ib list and ib tree --repo", () => {
 describe("ib list --status", () => {
   let cli: CliFixture;
   let app: string;
+  let renewLease: ReturnType<typeof setInterval>;
   const TMUX_READ = { allowedProcesses: [["tmux"]] };
 
   /** An agent in `state`, as its watchdog reports it. */
@@ -2689,7 +2691,11 @@ describe("ib list --status", () => {
     await addLive(other, "other-solo", "waiting", { created_epoch: 100 });
     const generation = crypto.randomUUID();
     const peerDir = join(cli.home, ".itsybitsy", "peer");
-    await Bun.write(join(peerDir, "endpoint.lock"), `${process.pid}\n${generation}`);
+    const lock = join(peerDir, "endpoint.lock");
+    await Bun.write(lock, `${process.pid}\n${generation}`);
+    // Peers are listed only while the lock's lease is fresh. ib watch renews it on every poll;
+    // without that, a loaded machine can outlast the lease before a test's last command.
+    renewLease = setInterval(() => utimesSync(lock, new Date(), new Date()), 1_000);
     await Bun.write(join(peerDir, "remote-agents.json"), JSON.stringify({ generation, peers: [
       { name: "laptop-b", connected: true, agents: [
         { repo: "app", id: "peer-lead", state: "complete" },
@@ -2698,7 +2704,10 @@ describe("ib list --status", () => {
       ] },
     ] }));
   });
-  afterEach(async () => { await cli.cleanup(); });
+  afterEach(async () => {
+    clearInterval(renewLease);
+    await cli.cleanup();
+  });
 
   test("shows only the agents in that state, here and on peers", async () => {
     expect(await jsonIds([])).toEqual([

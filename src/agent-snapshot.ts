@@ -53,7 +53,7 @@ const AGENT_STATES: Readonly<Record<AgentState, true>> = {
   op_stuck: true, unknown: true,
 };
 
-/** The agent states by name, to list them in help and errors. */
+/** The agent states by name, for the errors of `ib list --status`. Its help spells them out, and a test checks it against these. */
 export const AGENT_STATE_NAMES: readonly string[] = Object.keys(AGENT_STATES);
 
 /** Whether `value` is one of the agent states, by own key, so `constructor` is none. */

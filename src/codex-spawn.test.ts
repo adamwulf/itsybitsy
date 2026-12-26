@@ -114,9 +114,14 @@ printf '%s\\0' "$(pwd -P)" "$@" > ${shellQuote(observation)}
       return JSON.parse(payload!.match(/command=("(?:[^"\\]|\\.)*")/)![1]!);
     });
     for (const [i, command] of commands.entries()) {
-      const response = Bun.spawnSync(["/bin/sh", "-c", command], { stdout: "pipe", stderr: "pipe" });
-      expect(response.exitCode, response.stderr.toString()).toBe(0);
-      expect(response.stdout.toString().trim().split("\n")).toEqual([
+      // Not Bun.spawnSync: under heavy CPU load, Bun 1.3.14 sometimes returns
+      // exit code 0 with empty stdout from it.
+      const response = Bun.spawn(["/bin/sh", "-c", command], { stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(response.stdout).text(), new Response(response.stderr).text(), response.exited,
+      ]);
+      expect(exitCode, stderr).toBe(0);
+      expect(stdout.trim().split("\n")).toEqual([
         launchId, "hooks", i === 0 ? "codex-pre-tool-use" : "codex-user-prompt-submit", "project",
       ]);
     }

@@ -45,25 +45,30 @@ describe("watchdog Git inspection", () => {
     const directory = agentDir(repo, id);
     const worktree = agentWorktree(repo, id);
     const { env } = await makeGitIdentity(cli.root);
-    const git = (cwd: string, ...args: string[]) => {
-      const process = Bun.spawnSync(["git", ...args], { cwd, env });
-      if (process.exitCode !== 0) throw new Error(process.stderr.toString());
-      return process.stdout.toString();
+    // Not Bun.spawnSync: under heavy CPU load, Bun 1.3.14 sometimes returns
+    // exit code 0 with empty stdout from it.
+    const git = async (cwd: string, ...args: string[]) => {
+      const process = Bun.spawn(["git", ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(process.stdout).text(), new Response(process.stderr).text(), process.exited,
+      ]);
+      if (exitCode !== 0) throw new Error(stderr);
+      return stdout;
     };
-    git(common, "init", "--initial-branch=main", "--template=");
+    await git(common, "init", "--initial-branch=main", "--template=");
     await Bun.write(join(common, "file.txt"), "original line\n");
-    git(common, "add", "file.txt");
-    git(common, "commit", "-m", "initial commit");
+    await git(common, "add", "file.txt");
+    await git(common, "commit", "-m", "initial commit");
     if (linkedParent) {
-      git(common, "worktree", "add", "-b", "linked", repo);
+      await git(common, "worktree", "add", "-b", "linked", repo);
       await cli.writeRegistry({ repos: [{ path: own, name: "own" }, { path: common, name: "common" }, { path: repo, name: "other" }] });
     }
     await mkdir(directory, { recursive: true });
-    git(repo, "worktree", "add", "-b", `agent/${id}`, worktree);
+    await git(repo, "worktree", "add", "-b", `agent/${id}`, worktree);
     await Bun.write(join(directory, "meta.json"), JSON.stringify({ id, nickname: "alias", worktree: true, claude_pid: "" }));
     await Bun.write(join(worktree, "file.txt"), "changed line\n");
-    git(worktree, "add", "file.txt");
-    git(worktree, "commit", "-m", "agent change");
+    await git(worktree, "add", "file.txt");
+    await git(worktree, "commit", "-m", "agent change");
     return { caller, common, directory, repo, id, worktree, git };
   }
 
@@ -76,10 +81,10 @@ describe("watchdog Git inspection", () => {
     const helper = join(cli.root, "helper.sh");
     await Bun.write(helper, `#!/bin/sh\ntouch ${marker}\n`);
     await chmod(helper, 0o700);
-    git(repo, "config", "core.fsmonitor", helper);
-    git(repo, "config", "diff.external", helper);
-    git(repo, "tag", "agent/target", "refs/heads/main");
-    git(repo, "tag", "main", "refs/heads/agent/target");
+    await git(repo, "config", "core.fsmonitor", helper);
+    await git(repo, "config", "diff.external", helper);
+    await git(repo, "tag", "agent/target", "refs/heads/main");
+    await git(repo, "tag", "main", "refs/heads/agent/target");
     await withFixtureWatchdog(caller, deps, async () => {
       const run = (...args: string[]) => cli.run(args, { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
       const diff = await run("diff", "@other/alias");
@@ -100,12 +105,12 @@ describe("watchdog Git inspection", () => {
 
   test.each([false, true])("reviews a coordinator's worker from a non-main checkout (linked: %s)", async linked => {
     const { caller, directory, repo, worktree, git } = await makeCheckout(linked);
-    if (!linked) git(repo, "switch", "-c", "topic/shared");
-    const branch = git(repo, "branch", "--show-current").trim();
+    if (!linked) await git(repo, "switch", "-c", "topic/shared");
+    const branch = (await git(repo, "branch", "--show-current")).trim();
     await Bun.write(join(repo, "shared.txt"), "shared work\n");
-    git(repo, "add", "shared.txt");
-    git(repo, "commit", "-m", "shared commit");
-    git(worktree, "rebase", branch);
+    await git(repo, "add", "shared.txt");
+    await git(repo, "commit", "-m", "shared commit");
+    await git(worktree, "rebase", branch);
     await Bun.write(join(agentDir(repo, "repo-coord"), "meta.json"),
       JSON.stringify({ id: "repo-coord", worktree: false, claude_pid: "", agentType: "repo-coordinator" }));
     const meta = Bun.file(join(directory, "meta.json"));
@@ -139,8 +144,8 @@ describe("watchdog Git inspection", () => {
   test("the watchdog refuses a patch over its output limit", async () => {
     const { caller, worktree, git } = await makeCheckout();
     await Bun.write(join(worktree, "large.txt"), "a line of text\n".repeat(300_000));
-    git(worktree, "add", "large.txt");
-    git(worktree, "commit", "-m", "large patch");
+    await git(worktree, "add", "large.txt");
+    await git(worktree, "commit", "-m", "large patch");
     const result = await withFixtureWatchdog(caller, deps, () => cli.run(["diff", "@other/alias"], {
       cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
     }));
@@ -218,8 +223,8 @@ describe("watchdog Git inspection", () => {
       expect(clean.stdout).toContain("1 commit(s), no conflicts, no uncommitted changes");
 
       await Bun.write(join(repo, "file.txt"), "conflicting main line\n");
-      git(repo, "add", "file.txt");
-      git(repo, "commit", "-m", "competing main change");
+      await git(repo, "add", "file.txt");
+      await git(repo, "commit", "-m", "competing main change");
       const objectRoot = join(repo, ".git", "objects");
       const before = (await readdir(objectRoot, { recursive: true })).sort();
       const conflict = await run();
@@ -235,7 +240,7 @@ describe("watchdog Git inspection", () => {
   test("merge-check refuses unsafe configuration instead of executing its driver", async () => {
     const { caller, repo, git } = await makeCheckout();
     const marker = join(cli.root, "driver-ran");
-    git(repo, "config", "merge.fixture.driver", `touch ${marker}`);
+    await git(repo, "config", "merge.fixture.driver", `touch ${marker}`);
     const result = await withFixtureWatchdog(caller, deps, () => cli.run(["merge-check", "@other/alias"], {
       cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
     }));
@@ -247,8 +252,8 @@ describe("watchdog Git inspection", () => {
   test("merge preflight bounds the tree entries before starting a scratch replay", async () => {
     const { repo, git } = await makeCheckout();
     await Bun.write(join(repo, "file.txt"), "new main line\n");
-    git(repo, "add", "file.txt");
-    git(repo, "commit", "-m", "diverge");
+    await git(repo, "add", "file.txt");
+    await git(repo, "commit", "-m", "diverge");
     const { agents } = await readBrokerTargetAgents([{ path: repo, name: "other" }]);
     const treeEntries = [2048, 2048, 1];
     let startedMerge = false;
@@ -295,11 +300,11 @@ describe("watchdog Git inspection", () => {
   test("status reports split indexes and diff reads hard-linked Git objects", async () => {
     const { caller, repo, worktree, git } = await makeCheckout();
     const run = (...args: string[]) => cli.run(args, { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
-    git(worktree, "update-index", "--split-index");
+    await git(worktree, "update-index", "--split-index");
     await withFixtureWatchdog(caller, deps, async () => {
       expect((await run("status", "@other/alias")).stderr).toContain("Split Git indexes");
-      git(worktree, "update-index", "--no-split-index");
-      const [prefix, suffix] = git(worktree, "rev-parse", "HEAD").trim().match(/^(.{2})(.*)$/)!.slice(1);
+      await git(worktree, "update-index", "--no-split-index");
+      const [prefix, suffix] = (await git(worktree, "rev-parse", "HEAD")).trim().match(/^(.{2})(.*)$/)!.slice(1);
       await link(join(repo, ".git", "objects", prefix!, suffix!), join(cli.root, "object-alias"));
       const diff = await run("diff", "@other/alias");
       expect(diff).toMatchObject({ exitCode: 0, stderr: "" });

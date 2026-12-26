@@ -110,6 +110,9 @@ export async function verifyReceivedUsage(path: string, fetchedAt: string): Prom
 export async function projectUsageIndex(path: string, output: Database): Promise<UsageFreshness | null> {
   try { await stat(path); } catch (err) { if (missing(err)) return null; throw err; }
   using index = new Database(path, { readonly: true, strict: true });
+  // A scan does not block readers, except for a moment when it closes the last
+  // connection: SQLite then locks the index while it cleans up the WAL.
+  index.exec("PRAGMA busy_timeout = 30000");
   index.exec("BEGIN");
   if (!index.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'scan_runs'").get()) return null;
   const scan = index.query<{ completed_at: string }, []>("SELECT completed_at FROM scan_runs ORDER BY id DESC LIMIT 1").get();

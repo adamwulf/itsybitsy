@@ -24,11 +24,14 @@ export async function localHumanInCheckout(cwd: string, caller: ResolvedCallerCo
   const pane = process.env.TMUX_PANE;
   if (!pane || !/^%\d+$/.test(pane)) return false;
   try {
-    const probe = Bun.spawnSync(["tmux", "display-message", "-p", "-t", pane, "#{session_name}\t#{pane_start_command}"], {
+    // Not Bun.spawnSync: under heavy CPU load, Bun 1.3.14 sometimes returns exit
+    // code 0 with empty stdout from it, and the human would count as the agent.
+    const probe = Bun.spawn(["tmux", "display-message", "-p", "-t", pane, "#{session_name}\t#{pane_start_command}"], {
       stdout: "pipe", stderr: "ignore", timeout: 2000,
     });
-    const [session, command] = probe.stdout.toString().replace(/\n$/, "").split("\t");
-    if (probe.exitCode !== 0 || !session || command === undefined || session === IB_COORDINATOR_SESSION) return false;
+    const [stdout, exitCode] = await Promise.all([new Response(probe.stdout).text(), probe.exited]);
+    const [session, command] = stdout.replace(/\n$/, "").split("\t");
+    if (exitCode !== 0 || !session || command === undefined || session === IB_COORDINATOR_SESSION) return false;
     // A managed session can also contain the operator's shell in another window.
     // ib launches its own pane with the absolute start.sh or resume.sh command.
     const managed = session === caller.meta.tmux_session || isAgentTmuxSession(session);

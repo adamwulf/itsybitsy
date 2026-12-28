@@ -115,7 +115,8 @@ export function formatAgentDenial(host: string, port: number): string {
   return `[${formatLogTimestamp()}] [SandboxProxy] denied network-outbound target=${formatTarget(host, port)}\n`;
 }
 
-function normalizeHostname(value: string): string | null {
+/** The one spelling of a host name the proxy compares, or null when it is none. */
+export function normalizeHostname(value: string): string | null {
   const unbracketed = value.startsWith("[") && value.endsWith("]")
     ? value.slice(1, -1)
     : value;

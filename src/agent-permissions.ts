@@ -8,10 +8,12 @@ import { join } from "node:path";
 import { metadataCliOrClaude } from "./agent-cli";
 import { agentStorageDir, agentWorktreePath, readAgentMeta, type Agent } from "./agents";
 import { loadAgentType } from "./agent-types";
+import { isCodexSafeBinaryPath } from "./codex-config";
 import { isCoordinatorType, REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { approvalLabel, type AgentPolicy, type Approval } from "./denial-groups";
+import { loadAgyEffectivePermissions } from "./hooks/agy-pre-tool-use";
+import { loadCodexEffectivePermissions } from "./hooks/codex-pre-tool-use";
 import { buildAgentAccessTable } from "./hooks/paths-table";
-import { loadMergedAgentTypePermissions } from "./hooks/shared";
 import { refreshAgentSandbox, sealAgentRecord, sendMessage, writeMetaJsonAtomic, type IbCommandResult } from "./ib-commands";
 import * as runtimeNames from "./runtime-names";
 import { isValidToolList } from "./validation";
@@ -182,26 +184,35 @@ export async function setAgentSpawnCapability(agent: Agent, next: boolean): Prom
   }
 }
 
+/** The tool lists the agent's PreToolUse hook reads on every call. */
+async function readToolLists(agent: Agent, agentDir: string): Promise<{ allow: string[]; deny: string[] }> {
+  const cli = metadataCliOrClaude(agent.meta.model);
+  const { agentType } = agent.meta;
+  const worktreePath = join(agentDir, "repo");
+  if (cli === "agy") return loadAgyEffectivePermissions(agentType, worktreePath);
+  if (cli !== "claude") return loadCodexEffectivePermissions({ agentDir, agentType, worktreePath }, false);
+  const settings = await Bun.file(agentSettingsLocalPath(agent)).json().catch(() => null) as
+    { permissions?: { allow?: unknown; deny?: unknown } } | null;
+  const list = (value: unknown): string[] => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+  return { allow: list(settings?.permissions?.allow), deny: list(settings?.permissions?.deny) };
+}
+
 /**
- * The policy a local agent runs under now, read fresh from its files: the
- * DENIALS pane tells approved rows from denied ones by it.
+ * The policy a local agent (not a coordinator) runs under now, read fresh from
+ * its files: the DENIALS pane tells approved rows from denied ones by it.
  */
 export async function readAgentPolicy(agent: Agent): Promise<AgentPolicy> {
   const agentDir = agentStorageDir(agent);
   const meta = (await readAgentMeta(agentDir)).meta ?? agent.meta;
-  const settings = await Bun.file(agentSettingsLocalPath(agent)).json().catch(() => null) as
-    { permissions?: { allow?: unknown; deny?: unknown } } | null;
-  const list = (value: unknown): string[] => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
-  // Claude's settings file holds its whole policy; the other CLIs' hooks add the type files to it.
-  const type = metadataCliOrClaude(meta.model) === "claude" ? null : await loadMergedAgentTypePermissions(meta.agentType);
   const access = await buildAgentAccessTable({
     meta: meta as unknown as Record<string, unknown>,
     agentDir, worktreePath: agentWorktreePath(agent), agentsDir: runtimeNames.agentsDir(agent.repoPath), rootRepo: agent.repoPath,
     kernelSandboxed: false,
   });
+  const { allow, deny } = await readToolLists({ ...agent, meta }, agentDir);
   return {
-    allow: [...list(settings?.permissions?.allow), ...(type?.allow ?? [])],
-    deny: [...list(settings?.permissions?.deny), ...(type?.deny ?? [])],
+    allow,
+    deny,
     // Checks a denied path without opening it.
     access: { ...access, kernelSandboxed: true },
     domains: meta.sandbox?.domains ?? [],
@@ -224,17 +235,32 @@ export async function approveDenials(agent: Agent, approvals: readonly Approval[
   const failed = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
   const refusal = approvalRefusal(agent);
   if (refusal) return failed(refusal);
-  let savedTools = false;
+  // The agent may be gone, or have new grants, since the dashboard last read it.
+  const agentDir = agentStorageDir(agent);
+  const { meta } = await readAgentMeta(agentDir);
+  if (!meta) return failed(`Agent '${agent.id}' not found`);
+  const cli = metadataCliOrClaude(meta.model);
+  // Codex's own permission profile cannot name such a path: the agent could not resume.
+  const unsafe = cli === "claude" || cli === "agy" ? undefined
+    : approvals.find(approval => approval.kind === "path" && !isCodexSafeBinaryPath(approval.path));
+  if (unsafe) return failed(`Could not approve ${approvalLabel(unsafe)}: Codex takes no path with a quote or backslash in it`);
   for (const approval of approvals) {
     if (approval.kind !== "tool") continue;
     const result = await addPermissionToSettings(agentSettingsLocalPath(agent), approval.pattern);
     if (!result.added && result.reason === "error") return failed(`Could not approve ${approvalLabel(approval)}: ${result.message}`);
-    savedTools = true;
   }
   const paths = (op: "read" | "write") => approvals.flatMap(a => a.kind === "path" && a.op === op ? [a.path] : []);
-  const result = await refreshAgentSandbox(agent, {
+  const result = await refreshAgentSandbox({ ...agent, meta }, {
     grants: { allowRead: paths("read"), allowWrite: paths("write"), domains: approvals.flatMap(a => a.kind === "domain" ? [a.domain] : []) },
     resumeNotice: `Your sandbox permissions have been updated. The user approved: ${approvals.map(approvalLabel).join(", ")}. You may retry what was denied.`,
   });
-  return result.ok || !savedTools ? result : { ...result, stderr: `The tool approvals are saved, but the refresh failed: ${result.stderr}` };
+  if (result.ok) return result;
+  // A refresh saves the grants before it resumes the agent.
+  const stored = (await readAgentMeta(agentDir)).meta?.grants;
+  const saved = approvals.filter(approval => approval.kind === "tool" ||
+    (approval.kind === "domain" ? stored?.domains : approval.op === "read" ? stored?.allowRead : stored?.allowWrite)
+      ?.includes(approval.kind === "domain" ? approval.domain : approval.path));
+  if (saved.length === 0) return result;
+  const what = saved.length === approvals.length ? "The approvals are saved" : `Saved only ${saved.map(approvalLabel).join(", ")}`;
+  return { ...result, stderr: `${what}, but the refresh failed: ${result.stderr}` };
 }

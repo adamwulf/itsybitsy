@@ -19,7 +19,7 @@ import { visibleWidth } from "@mariozechner/pi-tui";
 import { parseDenials } from "../agents";
 import { approvalLabel } from "../denial-groups";
 import { prepareAccessTable } from "../sandbox";
-import { REMOTE_DENIALS_POLICY, type DenialsPolicy } from "./denials-pane";
+import { localDenialsKey, REMOTE_DENIALS_POLICY, type DenialsPolicy } from "./denials-pane";
 import { CYAN, YELLOW, RESET } from "./colors";
 import { localAgentKey } from "./row-keys";
 import { FOREST_REPO, FOREST_ROWS, managerForest } from "./test-manager-forest";
@@ -592,18 +592,20 @@ describe("RightPaneComponent", () => {
     });
   }
 
+  const allowing = ({ allow = [], deny = [], denyPaths = [] }: { allow?: string[]; deny?: string[]; denyPaths?: string[] }): DenialsPolicy => ({
+    policy: {
+      allow, deny, domains: [],
+      access: prepareAccessTable({ allowRead: [], allowWrite: [], deny: denyPaths, runtimeRoots: [], runtimeDenyRoots: [] }),
+    },
+    refusal: null,
+  });
+  const selected = (rp: RightPaneComponent) => rp.denials.selectedFor(localDenialsKey(rp.agent!)).map(approvalLabel);
   /** DENIALS over `lines`, with an agent whose policy allows only Bash(ls:*). */
-  function denialsPane(lines: string[], policy: Partial<DenialsPolicy> = {}): RightPaneComponent {
+  function denialsPane(lines: string[], policy?: DenialsPolicy): RightPaneComponent {
     const rp = new RightPaneComponent();
     rp.agent = makeAgent({ id: "agent-denials" });
     rp.displayHeight = 20;
-    rp.denialsPolicy = {
-      policy: {
-        allow: ["Bash(ls:*)"], deny: [], domains: [],
-        access: prepareAccessTable({ allowRead: [], allowWrite: [], deny: [], runtimeRoots: [], runtimeDenyRoots: [] }),
-      },
-      refusal: null, ...policy,
-    };
+    rp.denialsPolicy = policy ?? allowing({ allow: ["Bash(ls:*)"] });
     rp.denialsContent = parseDenials(lines);
     rp.denials.focused = true;
     rp.setMode("DENIALS");
@@ -637,7 +639,7 @@ describe("RightPaneComponent", () => {
     const row = (text: string) => shown(rp).find(line => line.includes(text));
     const steps = Array.from({ length: 4 }, () => {
       expect(rp.denials.cycle()).toBeNull();
-      return rp.denials.selected.map(approvalLabel);
+      return selected(rp);
     });
     expect(steps).toEqual([["Bash(git push origin main)"], ["Bash(git push:*)"], ["Bash(git:*)"], []]);
     for (let i = 0; i < 3; i++) rp.denials.cycle();
@@ -652,18 +654,18 @@ describe("RightPaneComponent", () => {
     rp.denials.cycle();
     rp.denialsContent = parseDenials([...lines, bashDenial("make", 2)]);
     rp.updateContent();
-    expect(rp.denials.selected.map(approvalLabel)).toEqual(["Bash(git push)"]);
+    expect(selected(rp)).toEqual(["Bash(git push)"]);
     const [first, content] = [rp.agent, rp.denialsContent];
     rp.agent = makeAgent({ id: "agent-other" });
     rp.updateContent();
-    expect(rp.denials.selected).toEqual([]);
+    expect(selected(rp)).toEqual([]);
     rp.agent = first;
     rp.denialsContent = content;
     rp.updateContent();
-    expect(rp.denials.selected).toHaveLength(1);
-    rp.denialsPolicy = { ...rp.denialsPolicy, policy: { ...rp.denialsPolicy.policy!, allow: ["Bash(git push)"] } };
+    expect(selected(rp)).toHaveLength(1);
+    rp.denialsPolicy = allowing({ allow: ["Bash(git push)"] });
     rp.updateContent();
-    expect(rp.denials.selected).toEqual([]);
+    expect(selected(rp)).toEqual([]);
     expect(shown(rp).find(line => line.includes("git push"))).toContain("✓");
   });
 
@@ -671,12 +673,18 @@ describe("RightPaneComponent", () => {
     expect(denialsPane([bashDenial("ls")]).denials.cycle()).toBe("Already approved for this agent");
     expect(denialsPane(['[2026-12-28 16:00:05] [Sandbox] mach-lookup process="x" pid=1 target="y" launch=l boot=b mach=1']).denials.cycle())
       .toBe("Cannot be approved here: not a tool, path or domain");
+    // What the policy denies now decides, not what the log says denied it then.
+    const path = "[2026-12-28 16:00:05] [PreToolUse] Permission denied: Read — Access denied: read /opt/x/a matches a paths.deny entry \"/opt/x\"";
+    expect(denialsPane([path], allowing({ denyPaths: ["/opt/x"] })).denials.cycle()).toBe("Cannot be approved here: a deny rule covers it");
+    expect(denialsPane([path]).denials.cycle()).toBeNull();
+    expect(denialsPane([bashDenial("git push")], allowing({ deny: ["Bash(git:*)"] })).denials.cycle()).toBe("Cannot be approved here: a deny rule covers it");
     const remote = denialsPane([bashDenial("make")], REMOTE_DENIALS_POLICY);
     expect(remote.denials.cycle()).toBe("Approve a remote agent's denials on its own machine");
     expect(shown(remote).join("\n")).not.toContain("Confirm");
+    expect(shown(remote)[1]).toBe(" Approve a remote agent's denials on its own machine");
   });
 
-  test("DENIALS: the cursor scrolls into view under the pinned header, and ; and l scroll without it", () => {
+  test("DENIALS: the cursor scrolls into view under the pinned header, and ; and l take it along", () => {
     const rp = denialsPane(Array.from({ length: 30 }, (_, i) => proxyDenial(`host-${i}.example`, i)));
     rp.displayHeight = 8;
     const hosts = () => shown(rp).flatMap(row => /host-(\d+)/.exec(row)?.[1] ?? []).map(Number);
@@ -687,8 +695,25 @@ describe("RightPaneComponent", () => {
     rp.scrollBy(10);
     expect(hosts()).toEqual([17, 16, 15, 14, 13]);
     expect(shown(rp)[0]).toContain("30 denial(s)");
-    rp.moveDenialCursor(-1);
-    expect(hosts()[0]).toBe(24);
+    // The cursor came along, so Space acts on a row that shows.
+    const cursor = () => shown(rp).find(row => row.includes("▸"));
+    expect(cursor()).toContain("host-17.");
+    rp.moveDenialCursor(1);
+    expect(cursor()).toContain("host-16.");
+    expect(hosts()).toEqual([17, 16, 15, 14, 13]);
+  });
+
+  test("DENIALS: a focused cursor stays on its row, and on screen, as denials arrive and the pane shrinks", () => {
+    const lines = Array.from({ length: 10 }, (_, i) => proxyDenial(`host-${i}.example`, i));
+    const rp = denialsPane(lines);
+    rp.displayHeight = 8;
+    const cursor = () => shown(rp).find(row => row.includes("▸"));
+    expect(cursor()).toContain("host-9.");
+    rp.denialsContent = parseDenials([...lines, ...Array.from({ length: 10 }, (_, i) => proxyDenial(`new-${i}.example`, 20 + i))]);
+    rp.updateContent();
+    expect(cursor()).toContain("host-9.");
+    rp.displayHeight = 5;
+    expect(cursor()).toContain("host-9.");
   });
 
   test("DENIALS keeps a command's spaces across wrapped rows, and no row exceeds the pane", () => {

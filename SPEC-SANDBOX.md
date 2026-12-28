@@ -2038,12 +2038,12 @@ re-derivation: it re-runs the same layer merge `newAgent` does —
 named in `meta.agentType`, then `canonicalizePathsConfig` — adds the agent's own
 approvals (`meta.grants`: paths and domains the user approved from its DENIALS
 pane, SPEC.md §8.10; a deny entry still wins, and a grant inside another agent's
-directory is refused), rewrites
-`meta.sandbox` (`enabled`/`rawAllow`/`domains`) and `meta.paths`, appends a
+directory is refused), appends a
 `[sandbox refresh] re-derived from agent-type files: <what changed>` line to
-`agent.log`, then **pauses (when running) and resumes through the ordinary
-resume path** so the NEW frozen block is the one replayed (respawnSelf is the
-model). The proxy port/pid are left to resume, which reallocates the port and
+`agent.log`, **pauses the agent (when running)**, rewrites `meta.sandbox`
+(`enabled`/`rawAllow`/`domains`), `meta.paths` and `meta.grants`, then **resumes
+through the ordinary resume path** so the NEW frozen block is the one replayed
+(respawnSelf is the model). The proxy port/pid are left to resume, which reallocates the port and
 clears the stale pid exactly as an ordinary resume does.
 
 - **Refusals.** A **coordinator** is refused (its reset path differs —

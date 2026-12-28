@@ -4,7 +4,7 @@ import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseDenials } from "./agents";
-import { approvalLabel, commandPatterns, covers, groupDenials, isApproved, type AgentPolicy } from "./denial-groups";
+import { approvalLabel, commandPatterns, coverage, groupDenials, isApproved, type AgentPolicy, type Approval } from "./denial-groups";
 import { resetUserHome, setUserHome } from "./home";
 import { allowListDenialReason, formatDenialLog } from "./hooks/shared";
 import { prepareAccessTable } from "./sandbox";
@@ -25,9 +25,9 @@ const bash = (command: string) => formatDenialLog("Bash", { command }, allowList
 const kernel = (operation: string, target: string, pid = 1) =>
   `[Sandbox] ${operation} process="cat" pid=${pid} target=${JSON.stringify(target)} launch=l boot=b mach=${pid}`;
 const group = (...bodies: string[]) => groupDenials(parseDenials(bodies.map((body, i) => at(i, body))));
-const policy = (over: Partial<AgentPolicy> = {}): AgentPolicy => ({
-  allow: [], deny: [], domains: [], access: prepareAccessTable({ allowRead: [], allowWrite: [], deny: [], runtimeRoots: [], runtimeDenyRoots: [] }), ...over,
-});
+const table = (paths: { allowRead?: string[]; allowWrite?: string[]; deny?: string[] } = {}) =>
+  prepareAccessTable({ allowRead: [], allowWrite: [], deny: [], runtimeRoots: [], runtimeDenyRoots: [], ...paths });
+const policy = (over: Partial<AgentPolicy> = {}): AgentPolicy => ({ allow: [], deny: [], domains: [], access: table(), ...over });
 
 describe("groupDenials", () => {
   test("counts each unique call once, the most recently denied first", () => {
@@ -35,6 +35,24 @@ describe("groupDenials", () => {
     expect(groups.map(g => [g.label, g.count, g.timestamp])).toEqual([
       ["Bash(git push)", 2, "2026-12-28 16:00:02"],
       ["Bash(npm test)", 1, "2026-12-28 16:00:01"],
+    ]);
+  });
+
+  test("adds the kernel's duplicate reports, and puts the later line of one second first", () => {
+    const file = join(home, "a.txt");
+    const groups = groupDenials(parseDenials([
+      at(1, `${kernel("file-read-data", file)} duplicates=29`), at(1, bash("make")), at(1, kernel("file-read-data", file, 2)), at(1, bash("ls")),
+    ]));
+    expect(groups.map(g => [g.label, g.count])).toEqual([["Bash(ls)", 1], [`read ${file}`, 30], ["Bash(make)", 1]]);
+  });
+
+  test("only Bash gets command patterns: other tools are approved by name, one row per command", () => {
+    const monitor = (command: string) => formatDenialLog("Monitor", { command }, allowListDenialReason("Monitor", command));
+    const groups = group(monitor("tail -f a"), monitor("tail -f b"), '[PermissionRequest] Tool denied: mcp__shell__run("ls -la")');
+    expect(groups.map(g => [g.label, g.approvals])).toEqual([
+      ["mcp__shell__run(ls -la)", [{ kind: "tool", pattern: "mcp__shell__run" }]],
+      ["Monitor(tail -f b)", [{ kind: "tool", pattern: "Monitor" }]],
+      ["Monitor(tail -f a)", [{ kind: "tool", pattern: "Monitor" }]],
     ]);
   });
 
@@ -53,9 +71,9 @@ describe("groupDenials", () => {
 
   test("a proxy denial offers its domain, whatever the port of the two it allows", () => {
     const strip = (line: string) => line.trim().replace(/^\[[^\]]*\] /, "");
-    const groups = group(strip(formatAgentDenial("Example.com", 443)), strip(formatAgentDenial("example.com", 80)));
+    const groups = group(...[["Example.com", 443], ["example.com", 80], ["example.com.", 443]].map(([host, port]) => strip(formatAgentDenial(host as string, port as number))));
     expect(groups).toHaveLength(1);
-    expect(groups[0]).toMatchObject({ count: 2, approvals: [{ kind: "domain", domain: "example.com" }] });
+    expect(groups[0]).toMatchObject({ count: 3, approvals: [{ kind: "domain", domain: "example.com" }] });
     for (const [host, port] of [["example.com", 22], ["10.0.0.1", 443], ["::1", 443]] as const) {
       const [row] = group(strip(formatAgentDenial(host, port)));
       expect(row!.approvals).toEqual([]);
@@ -79,7 +97,6 @@ describe("groupDenials", () => {
 
   test("rows no approval can lift say why", () => {
     const other = (body: string) => { const [row] = group(body); expect(row!.approvals).toEqual([]); return row!.blocked; };
-    expect(other(formatDenialLog("Read", {}, "Access denied: read /etc/x matches a paths.deny entry \"/etc\""))).toContain("paths.deny");
     expect(other(formatDenialLog("Bash", { command: "cat x" }, "Access denied: bash command references main repo"))).toContain("no approval lifts");
     expect(other(kernel("mach-lookup", "com.apple.x"))).toContain("not a tool, path or domain");
     expect(other(kernel("file-read-data", join(home, "a*b")))).toContain("wildcard");
@@ -117,7 +134,7 @@ describe("approvals", () => {
     const [domain, path, tool] = group(bash("git push origin"), kernel("file-read-data", file),
       '[SandboxProxy] denied network-outbound target="api.example.com:443"');
     expect([tool!, path!, domain!].map(g => isApproved(g, policy()))).toEqual([false, false, false]);
-    const access = prepareAccessTable({ allowRead: [join(home, "Documents")], allowWrite: [], deny: [], runtimeRoots: [], runtimeDenyRoots: [] });
+    const access = table({ allowRead: [join(home, "Documents")] });
     const granted = policy({ allow: ["Bash(git push:*)"], domains: ["*.example.com"], access });
     expect([tool!, path!, domain!].map(g => isApproved(g, granted))).toEqual([true, true, true]);
     expect(isApproved(tool!, { ...granted, deny: ["Bash(git:*)"] })).toBe(false);
@@ -125,11 +142,31 @@ describe("approvals", () => {
 
   test("one approval covers every row it would allow", () => {
     const [read, write, push, pull] = group(bash("git pull"), bash("git push"), kernel("file-write-data", join(home, "d/a")), kernel("file-read-data", join(home, "d/a")));
-    expect([push!, pull!].map(g => covers({ kind: "tool", pattern: "Bash(git:*)" }, g))).toEqual([true, true]);
-    expect([push!, pull!].map(g => covers({ kind: "tool", pattern: "Bash(git push:*)" }, g))).toEqual([true, false]);
-    expect([read!, write!].map(g => covers({ kind: "path", op: "write", path: join(home, "d") }, g))).toEqual([true, true]);
-    expect([read!, write!].map(g => covers({ kind: "path", op: "read", path: join(home, "d") }, g))).toEqual([true, false]);
-    expect(covers({ kind: "path", op: "read", path: join(home, "d") }, push!)).toBe(false);
+    const covered = (approval: Approval, rows: typeof read[], current = policy()) => rows.map(row => coverage(approval, current)(row!));
+    expect(covered({ kind: "tool", pattern: "Bash(git:*)" }, [push, pull])).toEqual([true, true]);
+    expect(covered({ kind: "tool", pattern: "Bash(git push:*)" }, [push, pull])).toEqual([true, false]);
+    expect(covered({ kind: "path", op: "write", path: join(home, "d") }, [read, write])).toEqual([true, true]);
+    expect(covered({ kind: "path", op: "read", path: join(home, "d") }, [read, write])).toEqual([true, false]);
+    expect(covered({ kind: "path", op: "read", path: join(home, "d") }, [push])).toEqual([false]);
+  });
+
+  test("an approval does not cover a row that a deny rule or a more specific read-only path still blocks", () => {
+    const [read, write, push] = group(bash("git push"), kernel("file-write-data", join(home, "d/a")), kernel("file-read-data", join(home, "d/a")));
+    const parent: Approval = { kind: "path", op: "write", path: join(home, "d") };
+    const denied = coverage(parent, policy({ access: table({ deny: [join(home, "d/a")] }) }));
+    expect([read!, write!].map(denied)).toEqual([false, false]);
+    const readOnly = coverage(parent, policy({ access: table({ allowRead: [join(home, "d/a")] }) }));
+    expect([read!, write!].map(readOnly)).toEqual([true, false]);
+    expect(coverage({ kind: "tool", pattern: "Bash(git:*)" }, policy({ deny: ["Bash(git push:*)"] }))(push!)).toBe(false);
+  });
+
+  test("codex's apply_patch goes by Write and Edit, and agy's own tool names deny", () => {
+    const [patch] = group("[PermissionRequest] Tool denied: apply_patch");
+    expect(isApproved(patch!, policy({ allow: ["Edit"] }))).toBe(true);
+    expect(isApproved(patch!, policy({ allow: ["apply_patch"], deny: ["Write"] }))).toBe(false);
+    const [view] = group(formatDenialLog("view_file", { AbsolutePath: "/x" }, allowListDenialReason("view_file")));
+    expect(isApproved(view!, policy({ allow: ["Read"] }))).toBe(true);
+    expect(isApproved(view!, policy({ allow: ["Read"], deny: ["view_file"] }))).toBe(false);
   });
 
   test("approvalLabel names exactly what is granted", () => {

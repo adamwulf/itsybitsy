@@ -60,6 +60,8 @@ import * as settings from "../config";
 import * as agentActions from "./agent-actions";
 import * as agentPermissions from "../agent-permissions";
 import type { Approval } from "../denial-groups";
+import { prepareAccessTable } from "../sandbox";
+import { localDenialsKey } from "./denials-pane";
 import * as ghostty from "../ghostty";
 import * as paneManager from "./pane-manager";
 import * as runtimeNames from "../runtime-names";
@@ -7252,11 +7254,15 @@ describe("input field integration", () => {
       dashboard.onUpdate(agents, agents.map(agent => makeFlatAgent(agent)), []);
       dashboard.jumpToMode("DENIALS");
       dashboard.rightPane.denialsContent = parseDenials([denial("make", 1), denial("git push origin", 2), denial("git pull", 3)]);
-      dashboard.rightPane.denialsPolicy = { policy: null, refusal: null };
+      const access = prepareAccessTable({ allowRead: [], allowWrite: [], deny: [], runtimeRoots: [], runtimeDenyRoots: [] });
+      dashboard.rightPane.denialsPolicy = { policy: { allow: [], deny: [], domains: [], access }, refusal: null };
       dashboard.rightPane.updateContent();
       dashboard.focusManager.setFocus("right-pane");
       return dashboard;
     }
+
+    const selectedDenials = (dashboard: ReturnType<typeof denialsDashboard>) =>
+      dashboard.rightPane.denials.selectedFor(localDenialsKey(dashboard.selectedAgent!));
 
     test("j and k move in it, and select agents again once it loses focus", () => {
       const dashboard = denialsDashboard();
@@ -7275,6 +7281,40 @@ describe("input field integration", () => {
       });
     });
 
+    test("after a switch to another agent, no key acts on the first one's selection", () => {
+      const dashboard = denialsDashboard();
+      const approve = spyOn(agentPermissions, "approveDenials").mockResolvedValue({ ok: true, exitCode: 0, stdout: "", stderr: "" });
+      try {
+        dashboard.handleInput(" ");
+        dashboard.focusManager.setFocus("agent-tree");
+        dashboard.handleInput("j");
+        expect(dashboard.selectedAgent?.id).toBe("agent-b");
+        dashboard.focusManager.setFocus("right-pane");
+        for (const key of [" ", "\r"]) {
+          dashboard.handleInput(key);
+          expect(dashboard.dialog).toBeNull();
+          expect((dashboard as any).lastSentNotice).toBe("The denials are still loading");
+        }
+        expect(approve).not.toHaveBeenCalled();
+      } finally {
+        approve.mockRestore();
+      }
+    });
+
+    test("a long command takes one row of the dialog, so its buttons stay on a 24-row screen", () => {
+      const dashboard = denialsDashboard();
+      const long = Array.from({ length: 12 }, (_, i) => denial(`tool${i} ${"x".repeat(2500)}`, 1));
+      dashboard.rightPane.denialsContent = parseDenials(long);
+      dashboard.rightPane.updateContent();
+      withTerminalSize(160, 24, () => {
+        for (let i = 0; i < 12; i++) for (const key of [" ", "j"]) dashboard.handleInput(key);
+        dashboard.handleInput("\r");
+        const prompt = assertDialog(dashboard.dialog!, "confirm").prompt;
+        expect(prompt).toContain("and 2 more, marked [x] in the pane");
+        for (const line of prompt.split("\n").slice(2)) expect(visibleWidth(line)).toBeLessThanOrEqual(75);
+      });
+    });
+
     test("Space selects, and Enter lists the approvals, then approves them for the agent once confirmed", async () => {
       const dashboard = denialsDashboard();
       const approve = spyOn(agentPermissions, "approveDenials").mockResolvedValue({ ok: false, exitCode: 1, stdout: "", stderr: "resume failed" });
@@ -7290,6 +7330,9 @@ describe("input field integration", () => {
           dashboard.handleInput("\r");
           const dialog = assertDialog(dashboard.dialog!, "confirm");
           expect(dialog.confirmLabel).toBe("Confirm");
+          // A held Enter closes the dialog it opened; it does not approve.
+          expect(dialog.focusedButton).toBe("cancel");
+          dashboard.handleInput("\t");
           expect(dialog.prompt).toContain("Approve for agent-a, then refresh its sandbox? The agent restarts");
           expect(dialog.prompt).toEndWith("\n\n  Bash(git push:*)\n  Bash(make)");
           dashboard.handleInput("\r");
@@ -7303,11 +7346,11 @@ describe("input field integration", () => {
         expect(approve.mock.calls.map(([agent, list]) => [agent.id, list])).toEqual([["agent-a", approvals]]);
         // A failure keeps the selection for another try; a success drops it.
         expect((dashboard as any).lastSentNotice).toBe("resume failed");
-        expect(dashboard.rightPane.denials.selected).toHaveLength(2);
+        expect(selectedDenials(dashboard)).toHaveLength(2);
         approve.mockResolvedValue({ ok: true, exitCode: 0, stdout: "", stderr: "" });
         await confirm();
         expect((dashboard as any).lastSentNotice).toBe("Approved 2 for agent-a; sandbox refreshed");
-        expect(dashboard.rightPane.denials.selected).toEqual([]);
+        expect(selectedDenials(dashboard)).toEqual([]);
       } finally {
         approve.mockRestore();
       }

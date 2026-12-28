@@ -7,8 +7,8 @@ import type { DenialEntry } from "./agents";
 import { toolMatchesPattern } from "./hooks/agent-path";
 import { agyPolicyToolName } from "./hooks/agy-tools";
 import { userHome } from "./home";
-import { compileSandboxPath, resolvePreparedAccess, type PathOperation, type PreparedAccessTable } from "./sandbox";
-import { isSandboxDomainAllowed } from "./sandbox-proxy";
+import { compileSandboxPath, resolvePreparedAccess, withGrantedPaths, type PathOperation, type PreparedAccessTable } from "./sandbox";
+import { isSandboxDomainAllowed, normalizeHostname } from "./sandbox-proxy";
 
 /** One thing the user can approve for an agent. */
 export type Approval =
@@ -18,7 +18,8 @@ export type Approval =
 
 /** What was denied; `other` is anything no approval covers. */
 export type DenialSubject =
-  | { kind: "tool"; tool: string; command?: string }
+  /** `invoked` is the CLI's own name for the tool, `tool` the allow list's. */
+  | { kind: "tool"; tool: string; invoked: string; command?: string }
   | { kind: "path"; op: PathOperation; path: string }
   | { kind: "domain"; domain: string }
   | { kind: "other" };
@@ -46,13 +47,16 @@ export interface AgentPolicy {
   domains: string[];
 }
 
-type Parsed = Pick<DenialGroup, "key" | "label" | "subject" | "approvals" | "blocked">;
+type Parsed = Pick<DenialGroup, "key" | "label" | "subject" | "approvals" | "blocked"> & {
+  /** How many denials the line stands for, when more than one. */
+  count?: number;
+};
 
 const JSON_STRING = '"(?:[^"\\\\]|\\\\.)*"';
 const TOOL_CALL = new RegExp(`(?: — Tool not in allow list|^\\[PermissionRequest\\] Tool denied): ([^\\s("]+)(?:\\((${JSON_STRING})\\))?$`);
 /** After ` — `, or after `apply_patch target rejected (<target>): ` for codex. */
-const PATH_DENIAL = /^\[PreToolUse\] .*(?: — |\): )Access denied: (read|write) (\/.*) (is not in paths\.allowRead\/allowWrite|matches a paths\.deny entry.*)$/;
-const KERNEL_DENIAL = new RegExp(`^\\[Sandbox\\] ([a-z][a-z0-9*-]*) process=(${JSON_STRING}).*? target=(${JSON_STRING}|null)(?: |$)`);
+const PATH_DENIAL = /^\[PreToolUse\] .*(?: — |\): )Access denied: (read|write) (\/.*) (?:is not in paths\.allowRead\/allowWrite|matches a paths\.deny entry.*)$/;
+const KERNEL_DENIAL = new RegExp(`^\\[Sandbox\\] ([a-z][a-z0-9*-]*) process=(${JSON_STRING}).*? target=(${JSON_STRING}|null)(?: .*?(?:duplicates=(\\d+))?)?$`);
 const PROXY_DENIAL = new RegExp(`^\\[SandboxProxy\\] denied network-outbound target=(${JSON_STRING})$`);
 
 function parseJsonString(value: string): string | null {
@@ -90,20 +94,18 @@ export function commandPatterns(command: string): string[] {
   return patterns.filter(pattern => toolMatchesPattern("Bash", { command }, pattern));
 }
 
-function parseTool(loggedName: string, command: string | undefined): Parsed {
+function parseTool(invoked: string, command: string | undefined): Parsed {
   // The log names the tool as the CLI does; the allow list names it as the policy does.
-  const tool = agyPolicyToolName(loggedName);
-  if (command !== undefined && tool !== "Monitor") {
-    const approvals = commandPatterns(command).map((pattern): Approval => ({ kind: "tool", pattern }));
-    return {
-      key: `tool:Bash:${command}`, label: `Bash(${oneLine(command)})`, subject: { kind: "tool", tool: "Bash", command }, approvals,
-      ...(approvals.length === 0 && { blocked: "no allow-list pattern can match this command" }),
-    };
-  }
-  const subject: DenialSubject = { kind: "tool", tool };
+  const tool = agyPolicyToolName(invoked);
+  const subject: DenialSubject = { kind: "tool", tool, invoked, command };
+  const label = oneLine(command === undefined ? tool : `${tool}(${command})`);
+  const key = `tool:${tool}:${command ?? ""}`;
+  // Only Bash has patterns narrower than the tool's name.
+  if (tool !== "Bash") return { key, label, subject, approvals: [{ kind: "tool", pattern: tool }] };
   // An approval of the bare name would allow every command.
-  if (tool === "Bash") return { key: "tool:Bash", label: tool, subject, approvals: [], blocked: "the log does not say which command" };
-  return { key: `tool:${tool}`, label: oneLine(tool), subject, approvals: [{ kind: "tool", pattern: tool }] };
+  if (command === undefined) return { key, label, subject, approvals: [], blocked: "the log does not say which command" };
+  const approvals = commandPatterns(command).map((pattern): Approval => ({ kind: "tool", pattern }));
+  return { key, label, subject, approvals, ...(approvals.length === 0 && { blocked: "no allow-list pattern can match this command" }) };
 }
 
 /** Why `path` cannot be approved, or undefined. An approval covers everything below the path. */
@@ -119,8 +121,8 @@ function pathBlocked(path: string): string | undefined {
   return undefined;
 }
 
-function parsePath(op: PathOperation, path: string, blockedBy?: string): Parsed {
-  const blocked = blockedBy ?? pathBlocked(path);
+function parsePath(op: PathOperation, path: string): Parsed {
+  const blocked = pathBlocked(path);
   return {
     key: `path:${op}:${path}`, label: `${op} ${oneLine(path)}`, subject: { kind: "path", op, path },
     approvals: blocked ? [] : [{ kind: "path", op, path }], ...(blocked && { blocked }),
@@ -129,7 +131,7 @@ function parsePath(op: PathOperation, path: string, blockedBy?: string): Parsed 
 
 function parseTarget(target: string): Parsed {
   const colon = target.lastIndexOf(":");
-  const domain = target.slice(0, colon).toLowerCase();
+  const domain = normalizeHostname(target.slice(0, colon)) ?? "";
   const port = target.slice(colon + 1);
   // The proxy's own rule: only names, only on these ports.
   const blocked = port !== "80" && port !== "443" ? "the proxy allows only ports 80 and 443"
@@ -141,9 +143,7 @@ function parseTarget(target: string): Parsed {
 /** One denial line, without its stamp. */
 function parseDenial(body: string): Parsed {
   const path = PATH_DENIAL.exec(body);
-  if (path) {
-    return parsePath(path[1] as PathOperation, path[2]!, path[3]!.startsWith("matches") ? "a paths.deny entry covers it" : undefined);
-  }
+  if (path) return parsePath(path[1] as PathOperation, path[2]!);
   const tool = TOOL_CALL.exec(body);
   if (tool) {
     const command = tool[2] === undefined ? undefined : parseJsonString(tool[2]);
@@ -156,10 +156,11 @@ function parseDenial(body: string): Parsed {
   if (kernel) {
     const operation = kernel[1]!;
     const on = kernel[3] === "null" ? null : parseJsonString(kernel[3]!);
+    const count = Number(kernel[4] ?? 1);
     const op = operation.startsWith("file-read") ? "read" : operation.startsWith("file-write") ? "write" : null;
-    if (op && on?.startsWith("/")) return parsePath(op, on);
+    if (op && on?.startsWith("/")) return { ...parsePath(op, on), count };
     const label = oneLine(`${operation} ${on ?? ""} (${parseJsonString(kernel[2]!) ?? "?"})`);
-    return { key: `kernel:${label}`, label, subject: { kind: "other" }, approvals: [], blocked: "not a tool, path or domain" };
+    return { key: `kernel:${label}`, label, subject: { kind: "other" }, approvals: [], blocked: "not a tool, path or domain", count };
   }
   // A structural rule, a deny-list hit, or a collector alert.
   const alert = body.startsWith("[SandboxCollector]");
@@ -169,25 +170,28 @@ function parseDenial(body: string): Parsed {
 
 /** One group per unique tool call, path or domain, the most recently denied first. */
 export function groupDenials(entries: readonly DenialEntry[]): DenialGroup[] {
-  const groups = new Map<string, DenialGroup>();
-  for (const { line, timestamp, epoch } of entries) {
-    const parsed = parseDenial(line.replace(/^\[[^\]]*\] /, ""));
+  const groups = new Map<string, DenialGroup & { last: number }>();
+  entries.forEach(({ line, timestamp, epoch }, last) => {
+    const { count = 1, ...parsed } = parseDenial(line.replace(/^\[[^\]]*\] /, ""));
     const group = groups.get(parsed.key);
-    if (!group) groups.set(parsed.key, { ...parsed, count: 1, timestamp, epoch });
+    if (!group) groups.set(parsed.key, { ...parsed, count, timestamp, epoch, last });
     else {
-      group.count++;
-      if (epoch >= group.epoch) { group.epoch = epoch; group.timestamp = timestamp; }
+      group.count += count;
+      if (epoch >= group.epoch) Object.assign(group, { epoch, timestamp, last });
     }
-  }
-  return [...groups.values()].sort((a, b) => b.epoch - a.epoch);
+  });
+  // Stamps have whole seconds: the later line of two is the newer one.
+  return [...groups.values()].sort((a, b) => b.epoch - a.epoch || b.last - a.last).map(({ last: _, ...group }) => group);
 }
 
-/** Whether the agent's current policy already allows what the group denied. */
+/** Whether the agent's policy allows what the group denied. */
 export function isApproved({ subject }: DenialGroup, policy: AgentPolicy): boolean {
   switch (subject.kind) {
     case "tool": {
-      const matches = (pattern: string) => toolMatchesPattern(subject.tool, { command: subject.command }, pattern);
-      return policy.allow.some(matches) && !policy.deny.some(matches);
+      // Codex's one edit tool goes by Write and Edit too (checkCodexPreToolUse).
+      const names = subject.tool === "apply_patch" ? ["apply_patch", "Write", "Edit"] : [subject.tool];
+      const matches = (pattern: string) => names.some(name => toolMatchesPattern(name, { command: subject.command }, pattern));
+      return policy.allow.some(matches) && !policy.deny.some(pattern => matches(pattern) || pattern === subject.invoked);
     }
     case "path": return resolvePreparedAccess(policy.access, subject.path, subject.op) === "allow";
     case "domain": return isSandboxDomainAllowed(subject.domain, policy.domains);
@@ -195,12 +199,24 @@ export function isApproved({ subject }: DenialGroup, policy: AgentPolicy): boole
   }
 }
 
-/** Whether `approval` would allow what the group denied: one approval can cover several rows. */
-export function covers(approval: Approval, { subject }: DenialGroup): boolean {
-  if (approval.kind === "tool") {
-    return subject.kind === "tool" && toolMatchesPattern(subject.tool, { command: subject.command }, approval.pattern);
-  }
-  if (approval.kind === "domain") return subject.kind === "domain" && subject.domain === approval.domain;
+/** Whether `approval` is about the group's subject at all, deny rules aside. */
+function concerns(approval: Approval, { subject }: DenialGroup): boolean {
+  if (approval.kind !== "path") return approval.kind === subject.kind;
   return subject.kind === "path" && (approval.op === "write" || subject.op === "read")
     && (subject.path === approval.path || subject.path.startsWith(`${approval.path}/`));
+}
+
+/**
+ * Which groups the agent would be allowed with `approval` added to its policy:
+ * one approval can cover several rows, and a deny rule can still block one.
+ */
+export function coverage(approval: Approval, policy: AgentPolicy): (group: DenialGroup) => boolean {
+  const after = { ...policy };
+  if (approval.kind === "tool") after.allow = [...policy.allow, approval.pattern];
+  else if (approval.kind === "domain") after.domains = [...policy.domains, approval.domain];
+  else {
+    const [allowRead, allowWrite] = approval.op === "read" ? [[approval.path], []] : [[], [approval.path]];
+    after.access = withGrantedPaths(policy.access, { allowRead, allowWrite });
+  }
+  return group => concerns(approval, group) && isApproved(group, after);
 }

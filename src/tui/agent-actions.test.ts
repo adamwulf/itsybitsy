@@ -240,7 +240,7 @@ function makeMockCtx(overrides?: {
     rightPane: {
       mode: overrides?.mode ?? "AGENT LOG",
       agent: null,
-      denials: { cycle: () => null, refusal: null, selected: [], deselect: () => {}, applying: new Set<string>() },
+      denials: { cycle: () => null, refusal: null, selectedFor: () => [], deselect: () => {}, applying: new Set<string>() },
       repoCoordinatorAgent: null,
       filteredQuestions: overrides?.questions ?? [],
       questionsSelectedIndex: 0,

@@ -1137,6 +1137,15 @@ export function prepareAccessTable(
   };
 }
 
+/** `prepared` with the paths of `grants` allowed too. */
+export function withGrantedPaths(
+  prepared: PreparedAccessTable,
+  grants: Pick<PathsConfig, "allowRead" | "allowWrite">,
+): PreparedAccessTable {
+  const added = sortedAllowEntries({ ...grants, deny: [], runtimeRoots: [], runtimeDenyRoots: [] });
+  return { ...prepared, allow: [...prepared.allow, ...added].sort(compareOrderedPathEntries) };
+}
+
 /** orderedEntryMatches, ignoring letter case. */
 function orderedEntryMatchesIgnoringCase(entry: OrderedPathEntry, absolutePath: string): boolean {
   if (entry.compiled.kind === "glob") return entry.regexIgnoreCase!.test(absolutePath);

@@ -42,7 +42,8 @@ export async function hookPermissionDenied(
     const raw = rawStdin ?? await new Response(Bun.stdin.stream()).text();
     const json = JSON.parse(raw);
     if (json && typeof json.tool_name === "string") toolName = json.tool_name;
-    command = json?.tool_input?.command;
+    // Other tools (an MCP one, say) can have a `command` argument that is no shell command.
+    if (toolName === "Bash" || toolName === "Monitor") command = json?.tool_input?.command;
   } catch {
     // If stdin parsing fails, log with "unknown"
   }

@@ -103,14 +103,14 @@ export interface PaneWindowRequest {
 export interface PaneDenials {
   entries: DenialEntry[];
   counts: { total: number; alerts: number } | null;
-  /** The agent's policy, for a local agent. */
-  policy?: DenialsPolicy;
 }
 
 /** A local agent's policy; a failed read still lists the denials, with nothing to approve. */
 async function localDenialsPolicy(agent: Agent): Promise<DenialsPolicy> {
+  const refusal = approvalRefusal(agent);
+  if (refusal) return { policy: null, refusal };
   try {
-    return { policy: await readAgentPolicy(agent), refusal: approvalRefusal(agent) };
+    return { policy: await readAgentPolicy(agent), refusal: null };
   } catch (err) {
     return { policy: null, refusal: `Could not read the agent's policy: ${err instanceof Error ? err.message : String(err)}` };
   }
@@ -155,6 +155,8 @@ export interface PaneReader {
   denialsLogSize(): Promise<number | null>;
   /** `parseDenials` over the whole agent.log. */
   denials(): Promise<PaneDenials>;
+  /** A local agent's policy. It can change while agent.log does not, so each DENIALS load reads it. */
+  denialsPolicy?(): Promise<DenialsPolicy>;
 }
 
 /** A command's display text, as the DIFF and STATUS panes show it. */
@@ -172,7 +174,8 @@ export function localPaneReader(agent: Agent, key: string): PaneReader {
     fileSize: (mode) => statAgentFileSize(agent, TAIL_LOG_SLOTS[mode].fileName),
     readWindow: (mode, request) => readAgentFileWindow(agent, TAIL_LOG_SLOTS[mode].fileName, request),
     denialsLogSize: () => statAgentLogSize(agent),
-    denials: async () => ({ entries: parseDenials(await readAgentLog(agent)), counts: null, policy: await localDenialsPolicy(agent) }),
+    denials: async () => ({ entries: parseDenials(await readAgentLog(agent)), counts: null }),
+    denialsPolicy: () => localDenialsPolicy(agent),
   };
 }
 
@@ -304,8 +307,8 @@ export class RightPaneComponent implements Component {
   denialsPolicy: DenialsPolicy = REMOTE_DENIALS_POLICY;
   /** The list DENIALS draws from denialsContent, with its cursor and selection. */
   readonly denials = new DenialsPane();
-  /** The cursor moved: the next render scrolls it into view. */
-  private revealDenial = false;
+  /** What the next render does first: scroll to the cursor (j/k), or bring the cursor along (a scroll). */
+  private denialsNext: "reveal" | "follow" | null = null;
   /** A failed DENIALS read's reason, in red, shown only while denialsContent is null. */
   denialsError: string[] | null = null;
   denialsLoading = false;
@@ -465,6 +468,7 @@ export class RightPaneComponent implements Component {
 
   scrollBy(delta: number): void {
     if (delta === 0) return;
+    this.denialsNext = "follow";
     if (this.pendingLogJump?.oldest) {
       // Replay against the final window, whose bounds may differ from the current one's.
       this.pendingLogJump.steps.push(delta);
@@ -509,6 +513,7 @@ export class RightPaneComponent implements Component {
     this.updateContent();
     this.scrollIntent = { position: up ? "max" : "min", repoPath: this.selectedRepo?.repoPath };
     this.scrollWidth = width;
+    this.denialsNext = "follow";
     this.scrollOffset = up ? this.maxScrollOffset(width) : 0;
     ctx.tui?.requestRender();
 
@@ -610,6 +615,7 @@ export class RightPaneComponent implements Component {
         else { this.content = [`${DIM}Loading prompt.txt...${RESET}`]; }
         break;
       case "DENIALS":
+        if (!hasAgent || !this.denialsContent) this.denials.clear();
         if (!hasAgent) { this.content = [`${DIM}No agent selected${RESET}`]; }
         else if (!this.denialsContent) { this.content = this.denialsError ?? [`${DIM}Loading denials...${RESET}`]; }
         else {
@@ -842,7 +848,7 @@ export class RightPaneComponent implements Component {
     const entries = this.denialsContent;
     if (!entries || (!this.agent && !this.remoteAgent)) {
       const rows = this.content.flatMap(line => wordWrapLines(line, Math.max(1, width - 1))).map(row => ` ${row}`);
-      return { header: [], rows, cursor: null };
+      return { header: [], rows, starts: [] };
     }
     // The header counts the whole log: a remote reply's counts, else this list's.
     return this.denials.view(width, this.denialsCounts
@@ -857,7 +863,7 @@ export class RightPaneComponent implements Component {
   moveDenialCursor(delta: 1 | -1): boolean {
     if (!this.denials.move(delta)) return false;
     this.scrollIntent = null;
-    this.revealDenial = true;
+    this.denialsNext = "reveal";
     return true;
   }
 
@@ -896,13 +902,20 @@ export class RightPaneComponent implements Component {
 
     if (this.mode === "DENIALS") {
       // The list scrolls in physical rows under its pinned header.
-      const view = this.denialsView(width);
+      let view = this.denialsView(width);
       const available = this.denialsListHeight(view);
       let offset = this.resolveScrollOffset(Math.max(0, view.rows.length - available));
-      if (this.revealDenial && view.cursor) {
-        offset = Math.min(view.cursor.start, Math.max(offset, view.cursor.end - available));
+      if (this.denialsNext === "follow") {
+        this.denials.followScroll(view, offset, offset + available);
+        view = this.denialsView(width);
       }
-      this.revealDenial = false;
+      // Space acts on the cursor's row, so a focused list always shows it: new denials and resizes move it too.
+      const cursor = this.denials.cursorRows(view);
+      const hidden = cursor && (cursor.end <= offset || cursor.start >= offset + available);
+      if (cursor && (this.denialsNext === "reveal" || (hidden && this.denials.focused))) {
+        offset = Math.min(cursor.start, Math.max(offset, cursor.end - available));
+      }
+      this.denialsNext = null;
       this.scrollOffset = offset;
       const lines = [...view.header, ...view.rows.slice(offset, offset + available)]
         .map(row => closeOsc8(truncateToWidth(row, Math.max(1, width), ""))).slice(0, this.displayHeight);
@@ -1237,6 +1250,13 @@ export async function loadDenialsFrom(ctx: PaneCtx, reader: PaneReader, forceRef
   try {
     const fileSize = await reader.denialsLogSize();
     if (ctx.currentAgentKey !== startedForAgentKey) return;
+    const policy = await reader.denialsPolicy?.() ?? REMOTE_DENIALS_POLICY;
+    if (ctx.currentAgentKey !== startedForAgentKey) return;
+    // The same policy keeps its object, which spares the pane a rebuild.
+    if (JSON.stringify(policy) !== JSON.stringify(ctx.rightPane.denialsPolicy)) {
+      ctx.rightPane.denialsPolicy = policy;
+      didRead = true;
+    }
     const cached = ctx.rightPane.loadedDenialsLog;
     if (!forceRefresh && ctx.rightPane.denialsContent && fileSize !== null
       && cached?.agentKey === startedForAgentKey && cached.fileSize === fileSize) return;
@@ -1247,7 +1267,6 @@ export async function loadDenialsFrom(ctx: PaneCtx, reader: PaneReader, forceRef
     if (ctx.currentAgentKey === startedForAgentKey) {
       ctx.rightPane.denialsContent = denials.entries;
       ctx.rightPane.denialsCounts = denials.counts;
-      ctx.rightPane.denialsPolicy = denials.policy ?? REMOTE_DENIALS_POLICY;
       ctx.rightPane.denialsError = null;
       ctx.rightPane.loadedDenialsLog = fileSize === null ? null : { agentKey: startedForAgentKey, fileSize };
     }

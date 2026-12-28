@@ -4,7 +4,7 @@
  * current policy allows it) or selected for the next sandbox refresh. The right
  * pane owns loading and scrolling; this holds the cursor and the selection.
  */
-import { approvalLabel, covers, groupDenials, isApproved, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
+import { approvalLabel, coverage, groupDenials, isApproved, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
 import type { Agent, DenialEntry } from "../agents";
 import { BOLD, CYAN, DIM, GREEN, RESET, YELLOW } from "./colors";
 import { wordWrapLines, wrapLines } from "./wrap";
@@ -13,23 +13,20 @@ export interface DenialsView {
   /** Pinned above the list. */
   header: string[];
   rows: string[];
-  /** The rows of the cursor's entry, end exclusive. */
-  cursor: { start: number; end: number } | null;
+  /** Where each entry's rows start. */
+  starts: number[];
 }
 
-/** What the pane knows of the agent beyond its log. */
-export interface DenialsPolicy {
-  /** Null when it is not known: no row then shows as approved. */
-  policy: AgentPolicy | null;
-  /** Why nothing can be approved for this agent here, or null. */
-  refusal: string | null;
-}
+/** The agent's policy, or why nothing can be approved for it here: no row then shows as approved. */
+export type DenialsPolicy = { policy: AgentPolicy; refusal: null } | { policy: null; refusal: string };
 
 /** A remote agent's: its policy is on its own machine. */
 export const REMOTE_DENIALS_POLICY: DenialsPolicy = { policy: null, refusal: "Approve a remote agent's denials on its own machine" };
 
 /** The key a local agent's selection is held under. */
 export const localDenialsKey = (agent: Agent): string => `${agent.repoPath}\0${agent.id}`;
+
+const LOADING: DenialsPolicy = { policy: null, refusal: "The denials are still loading" };
 
 export class DenialsPane {
   /** j/k, Space and Enter act on this list. */
@@ -38,14 +35,23 @@ export class DenialsPane {
   readonly applying = new Set<string>();
   private agentKey: string | null = null;
   private entries: readonly DenialEntry[] | null = null;
-  private policy: DenialsPolicy = REMOTE_DENIALS_POLICY;
+  private policy: DenialsPolicy = LOADING;
   private groups: DenialGroup[] = [];
   private approved = new Set<string>();
   private cursorKey: string | null = null;
   /** Each agent's selection, by group key, so that looking at another agent keeps it. */
   private readonly selections = new Map<string, Map<string, Approval>>();
   private cache: { key: string; view: DenialsView } | null = null;
+  /** Each entry's wrapped rows, so that moving the cursor wraps nothing again. */
+  private wrapped = new Map<string, { line: string; width: number; rows: string[] }>();
   private version = 0;
+
+  /** Show nothing until the selected agent's denials are read: the keys must not act on the last agent's. */
+  clear(): void {
+    if (this.agentKey === null) return;
+    this.setDenials("", [], LOADING);
+    this.agentKey = null;
+  }
 
   setDenials(agentKey: string, entries: readonly DenialEntry[], policy: DenialsPolicy): void {
     if (agentKey === this.agentKey && entries === this.entries && policy === this.policy) return;
@@ -56,10 +62,12 @@ export class DenialsPane {
     this.entries = entries;
     this.policy = policy;
     this.groups = groupDenials(entries);
+    this.wrapped.clear();
     const current = policy.policy;
     this.approved = new Set(current ? this.groups.filter(group => isApproved(group, current)).map(group => group.key) : []);
+    if (current) this.groups = this.groups.map(group => this.approved.has(group.key) ? group : approvable(group, current));
     const selection = this.selections.get(agentKey);
-    for (const key of this.approved) selection?.delete(key);
+    for (const group of this.groups) if (this.approved.has(group.key) || group.approvals.length === 0) selection?.delete(group.key);
     this.version++;
   }
 
@@ -82,15 +90,31 @@ export class DenialsPane {
     return true;
   }
 
+  /** The rows of the cursor's entry in `view`, end exclusive, or null when there is none. */
+  cursorRows({ rows, starts }: DenialsView): { start: number; end: number } | null {
+    const i = this.cursorIndex;
+    return i < starts.length ? { start: starts[i]!, end: starts[i + 1] ?? rows.length } : null;
+  }
+
+  /** After a scroll: bring a cursor that is out of the rows `from`..`to` (exclusive) to the nearest entry in them. */
+  followScroll(view: DenialsView, from: number, to: number): void {
+    const at = this.cursorRows(view);
+    if (!at || (at.end > from && at.start < to)) return;
+    const shows = (start: number, i: number) => (view.starts[i + 1] ?? view.rows.length) > from && start < to;
+    const index = at.end <= from ? view.starts.findIndex(shows) : view.starts.findLastIndex(shows);
+    this.cursorKey = this.groups[index]?.key ?? this.cursorKey;
+    this.version++;
+  }
+
   /**
    * Space: step the cursor's row through its approvals, narrowest first, then
    * back to none. Returns why the row cannot be selected, or null.
    */
   cycle(): string | null {
+    if (this.policy.refusal) return this.policy.refusal;
     const group = this.groups[this.cursorIndex];
     if (!group) return "No denial to select";
     this.cursorKey = group.key;
-    if (this.policy.refusal) return this.policy.refusal;
     if (this.approved.has(group.key)) return "Already approved for this agent";
     if (group.approvals.length === 0) return `Cannot be approved here: ${group.blocked}`;
     // By label: a reload parses the approvals anew.
@@ -108,9 +132,10 @@ export class DenialsPane {
     return this.policy.refusal;
   }
 
-  /** What Confirm approves, without repeats. */
-  get selected(): Approval[] {
-    return [...new Map([...this.selection.values()].map(approval => [approvalLabel(approval), approval])).values()];
+  /** What Confirm approves for an agent, without repeats. */
+  selectedFor(agentKey: string): Approval[] {
+    const selection = this.selections.get(agentKey)?.values() ?? [];
+    return [...new Map([...selection].map(approval => [approvalLabel(approval), approval])).values()];
   }
 
   /** Drop approvals that were made from an agent's selection, whichever agent shows now. */
@@ -130,7 +155,7 @@ export class DenialsPane {
   private build(width: number, { total, alerts }: { total: number; alerts: number }): DenialsView {
     const wrap = (line: string, indent: string, wrapper = wordWrapLines) =>
       wrapper(line, Math.max(1, width - 1 - indent.length)).map((row, i) => (i === 0 ? " " : ` ${indent}`) + row);
-    const selected = this.selected;
+    const selected = this.selectedFor(this.agentKey ?? "");
     const summary = [
       `${total - alerts} denial(s)${alerts ? `, ${alerts} collector alert(s)` : ""}`,
       `${this.groups.length} unique`,
@@ -139,41 +164,57 @@ export class DenialsPane {
     ].join(" · ");
     const header = wrap(`${DIM}${summary}${RESET}`, "");
     if ((this.entries?.length ?? 0) < total) header.push(...wrap(`${DIM}Showing the newest ${this.entries!.length} of ${total}${RESET}`, ""));
-    if (this.groups.length === 0) return { header: [...header, ...wrap(`${DIM}No denials found${RESET}`, "")], rows: [], cursor: null };
-    if (!this.policy.refusal) {
+    if (this.groups.length === 0) return { header: [...header, ...wrap(`${DIM}No denials found${RESET}`, "")], rows: [], starts: [] };
+    if (this.policy.refusal) header.push(...wrap(`${DIM}${this.policy.refusal}${RESET}`, ""));
+    else {
       const button = `[ Confirm ${selected.length} & refresh sandbox ]`;
       const hint = this.focused ? "j/k: move · Space: select, again to widen · Enter: confirm" : "Tab here to select";
       header.push(...wrap(`${selected.length > 0 ? `${BOLD}${GREEN}${button}${RESET}` : `${DIM}${button}${RESET}`}  ${DIM}${hint}${RESET}`, ""));
     }
     header.push(" ");
 
-    const countWidth = Math.max(...this.groups.map(group => String(group.count).length));
+    const countWidth = this.groups.reduce((widest, group) => Math.max(widest, String(group.count).length), 1);
+    const { policy } = this.policy;
+    const covers = policy ? selected.map(approval => ({ approval, covers: coverage(approval, policy) })) : [];
+    const cursorIndex = this.focused ? this.cursorIndex : -1;
     const rows: string[] = [];
-    let cursor: DenialsView["cursor"] = null;
+    const starts: number[] = [];
     this.groups.forEach((group, i) => {
-      const atCursor = this.focused && i === this.cursorIndex;
-      const { mark, label } = this.describe(group, selected);
-      const pointer = atCursor ? `${BOLD}${CYAN}▸${RESET}` : " ";
+      const { mark, label } = this.describe(group, covers);
       const when = group.timestamp.slice(5, 16).replace("T", " ");
-      const line = `${pointer} ${mark} ${String(group.count).padStart(countWidth)}× ${DIM}${when}${RESET} ${label}`;
-      const start = rows.length;
-      // Spaces in a command can matter; word-wrapping drops them at a row's end.
-      rows.push(...wrap(line, "      ", group.subject.kind === "tool" ? wrapLines : wordWrapLines));
-      if (atCursor) cursor = { start, end: rows.length };
+      const line = `${mark} ${String(group.count).padStart(countWidth)}× ${DIM}${when}${RESET} ${label}`;
+      let entry = this.wrapped.get(group.key);
+      if (entry?.line !== line || entry.width !== width) {
+        // Spaces in a command can matter; word-wrapping drops them at a row's end.
+        const wrapper = group.subject.kind === "tool" ? wrapLines : wordWrapLines;
+        entry = { line, width, rows: wrapper(line, Math.max(1, width - 7)) };
+        this.wrapped.set(group.key, entry);
+      }
+      starts.push(rows.length);
+      const pointer = i === cursorIndex ? ` ${BOLD}${CYAN}▸${RESET} ` : "   ";
+      entry.rows.forEach((row, n) => rows.push((n === 0 ? pointer : "       ") + row));
     });
-    return { header, rows, cursor };
+    return { header, rows, starts };
   }
 
-  private describe(group: DenialGroup, selected: readonly Approval[]): { mark: string; label: string } {
+  private describe(
+    group: DenialGroup,
+    selected: readonly { approval: Approval; covers: (group: DenialGroup) => boolean }[],
+  ): { mark: string; label: string } {
     if (this.approved.has(group.key)) return { mark: `${GREEN} ✓ ${RESET}`, label: `${GREEN}${group.label}${RESET}` };
     if (this.policy.refusal) return { mark: " · ", label: group.label };
-    const own = this.selection.get(group.key);
-    const approval = own ?? selected.find(candidate => covers(candidate, group));
-    if (approval) {
-      const wider = approvalLabel(approval) === group.label ? "" : ` → ${BOLD}${approvalLabel(approval)}${RESET}`;
-      return { mark: `${YELLOW}[${own ? "x" : "+"}]${RESET}`, label: `${YELLOW}${group.label}${RESET}${wider}` };
-    }
     if (group.blocked) return { mark: `${DIM} – ${RESET}`, label: `${DIM}${group.label} (${group.blocked})${RESET}` };
-    return { mark: "[ ]", label: group.label };
+    const own = this.selection.get(group.key);
+    const approval = own ?? selected.find(({ covers }) => covers(group))?.approval;
+    if (!approval) return { mark: "[ ]", label: group.label };
+    const wider = approvalLabel(approval) === group.label ? "" : ` → ${BOLD}${approvalLabel(approval)}${RESET}`;
+    return { mark: `${YELLOW}[${own ? "x" : "+"}]${RESET}`, label: `${YELLOW}${group.label}${RESET}${wider}` };
   }
+}
+
+/** `group` with only the approvals that would work under `policy`: a deny rule wins over any approval. */
+function approvable(group: DenialGroup, policy: AgentPolicy): DenialGroup {
+  if (group.approvals.length === 0) return group;
+  const approvals = group.approvals.filter(approval => coverage(approval, policy)(group));
+  return approvals.length > 0 ? { ...group, approvals } : { ...group, approvals, blocked: "a deny rule covers it" };
 }

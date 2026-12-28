@@ -1053,8 +1053,8 @@ countermeasure a sandboxed non-spawner could edit its own `meta.json` to set
 
 - **The seal.** A per-agent record at `~/.itsybitsy/sealed/<repoId>-<agentId>.json`
   holds the profile inputs `{agentType, canSpawnChildren (resolved via
-  `metaCanSpawnChildren`), paths, sandbox: {enabled, rawAllow, domains}}` as
-  canonical JSON plus a sha256 over them (`src/agent-seal.ts`).
+  `metaCanSpawnChildren`), paths, sandbox: {enabled, rawAllow, domains}}`, plus
+  `grants` when the agent has any (§5.6), as canonical JSON plus a sha256 over them (`src/agent-seal.ts`).
 - **The seal dir is agent-unreachable.** `_all.md` `paths.deny` lists
   `~/.itsybitsy/sealed` (deny wins over the `~/.itsybitsy` read floor and cannot
   be re-opened by any layer), so a sandboxed non-spawner can neither read its own
@@ -2035,7 +2035,10 @@ at spawn and replayed verbatim on resume, so an edit to the agent-type `.md`
 files does NOT reach an existing agent. `ib sandbox refresh` is the deliberate
 re-derivation: it re-runs the same layer merge `newAgent` does —
 `mergeSandboxLayerConfigs` over `_all.md` ∪ `_non_coordinator.md` ∪ the type
-named in `meta.agentType`, then `canonicalizePathsConfig` — rewrites
+named in `meta.agentType`, then `canonicalizePathsConfig` — adds the agent's own
+approvals (`meta.grants`: paths and domains the user approved from its DENIALS
+pane, SPEC.md §8.10; a deny entry still wins, and a grant inside another agent's
+directory is refused), rewrites
 `meta.sandbox` (`enabled`/`rawAllow`/`domains`) and `meta.paths`, appends a
 `[sandbox refresh] re-derived from agent-type files: <what changed>` line to
 `agent.log`, then **pauses (when running) and resumes through the ordinary

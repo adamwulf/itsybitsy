@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Agent } from "./agents";
 import { agentsDir } from "./runtime-names";
 import { makeAgent } from "./test-utils";
-import { agentSettingsLocalPath, grantAgentPermission, INVALID_PERMISSION_ENTRY, setAgentSpawnCapability } from "./agent-permissions";
+import { agentSettingsLocalPath, approveDenials, grantAgentPermission, INVALID_PERMISSION_ENTRY, setAgentSpawnCapability } from "./agent-permissions";
 
 let repo: string;
 let agent: Agent;
@@ -49,4 +49,22 @@ test("setAgentSpawnCapability writes the override and the in-memory record, or f
   expect(await setAgentSpawnCapability(agent, true)).toEqual({ ok: true, notifyError: "Agent has no tmux session" });
   expect((await Bun.file(metaPath).json()).canSpawnChildren).toBe(true);
   expect(agent.meta.canSpawnChildren).toBe(true);
+});
+
+test("approveDenials refuses an archived agent and a coordinator before it changes anything", async () => {
+  const approvals = [{ kind: "tool", pattern: "Bash(git push:*)" }] as const;
+  const archived = { ...agent, archived: true } as Agent;
+  expect(await approveDenials(archived, approvals)).toMatchObject({ ok: false, stderr: "The agent is archived" });
+  const coordinator = makeAgent({ id: "coordinator", repoPath: repo, meta: { agentType: "repo-coordinator" } as Agent["meta"] });
+  const refused = await approveDenials(coordinator, approvals);
+  expect(refused).toMatchObject({ ok: false });
+  expect(refused.stderr).toContain("coordinator");
+  for (const each of [archived, coordinator]) expect(await Bun.file(agentSettingsLocalPath(each)).exists()).toBe(false);
+});
+
+test("approveDenials says when the tools are approved but the refresh failed", async () => {
+  const result = await approveDenials(agent, [{ kind: "tool", pattern: "Bash(git push:*)" }]);
+  expect(result.ok).toBe(false);
+  expect(result.stderr).toBe("The tool approvals are saved, but the refresh failed: Agent 'worker' not found");
+  expect(await allowList()).toEqual(["Bash(git push:*)"]);
 });

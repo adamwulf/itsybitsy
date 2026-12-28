@@ -58,6 +58,8 @@ import { setSandboxedProcessOverride } from "../sandbox-detect";
 import { getStateColors, resetColorScheme, setupColorSchemeDetection } from "./color-scheme";
 import * as settings from "../config";
 import * as agentActions from "./agent-actions";
+import * as agentPermissions from "../agent-permissions";
+import type { Approval } from "../denial-groups";
 import * as ghostty from "../ghostty";
 import * as paneManager from "./pane-manager";
 import * as runtimeNames from "../runtime-names";
@@ -7240,6 +7242,78 @@ describe("input field integration", () => {
     });
   }
 
+  describe("a focused DENIALS list", () => {
+    const denial = (command: string, second: number) =>
+      `[2026-12-28 16:00:0${second}] [PermissionRequest] Tool denied: Bash(${JSON.stringify(command)})`;
+    /** Two agents, the first showing three denials, with the right pane focused. */
+    function denialsDashboard() {
+      const dashboard = makeDashboard();
+      const agents = [makeAgent("agent-a", "/repos/test"), makeAgent("agent-b", "/repos/test")];
+      dashboard.onUpdate(agents, agents.map(agent => makeFlatAgent(agent)), []);
+      dashboard.jumpToMode("DENIALS");
+      dashboard.rightPane.denialsContent = parseDenials([denial("make", 1), denial("git push origin", 2), denial("git pull", 3)]);
+      dashboard.rightPane.denialsPolicy = { policy: null, refusal: null };
+      dashboard.rightPane.updateContent();
+      dashboard.focusManager.setFocus("right-pane");
+      return dashboard;
+    }
+
+    test("j and k move in it, and select agents again once it loses focus", () => {
+      const dashboard = denialsDashboard();
+      withTerminalSize(160, 30, () => {
+        const cursor = () => stripAnsi(dashboard.render(160).join("\n")).split("\n").find(row => row.includes("▸ ["));
+        expect(cursor()).toContain("Bash(git pull)");
+        dashboard.handleInput("j");
+        expect(cursor()).toContain("Bash(git push origin)");
+        dashboard.handleInput("k");
+        expect(cursor()).toContain("Bash(git pull)");
+        expect(dashboard.selectedAgent?.id).toBe("agent-a");
+        dashboard.focusManager.setFocus("agent-tree");
+        expect(cursor()).toBeUndefined();
+        dashboard.handleInput("j");
+        expect(dashboard.selectedAgent?.id).toBe("agent-b");
+      });
+    });
+
+    test("Space selects, and Enter lists the approvals, then approves them for the agent once confirmed", async () => {
+      const dashboard = denialsDashboard();
+      const approve = spyOn(agentPermissions, "approveDenials").mockResolvedValue({ ok: false, exitCode: 1, stdout: "", stderr: "resume failed" });
+      try {
+        dashboard.handleInput("\r");
+        expect(dashboard.dialog).toBeNull();
+        expect((dashboard as any).lastSentNotice).toBe("Select a denial with Space first");
+
+        dashboard.handleInput("j");
+        for (const key of [" ", " ", "j", " "]) dashboard.handleInput(key);
+        const approvals: Approval[] = [{ kind: "tool", pattern: "Bash(git push:*)" }, { kind: "tool", pattern: "Bash(make)" }];
+        const confirm = async () => {
+          dashboard.handleInput("\r");
+          const dialog = assertDialog(dashboard.dialog!, "confirm");
+          expect(dialog.confirmLabel).toBe("Confirm");
+          expect(dialog.prompt).toContain("Approve for agent-a, then refresh its sandbox? The agent restarts");
+          expect(dialog.prompt).toEndWith("\n\n  Bash(git push:*)\n  Bash(make)");
+          dashboard.handleInput("\r");
+          // A held Enter does not start a second refresh.
+          dashboard.handleInput("\r");
+          expect(dashboard.dialog).toBeNull();
+          expect((dashboard as any).lastSentNotice).toBe("Still refreshing the sandbox of agent-a");
+          await dashboard.flushPendingActions();
+        };
+        await confirm();
+        expect(approve.mock.calls.map(([agent, list]) => [agent.id, list])).toEqual([["agent-a", approvals]]);
+        // A failure keeps the selection for another try; a success drops it.
+        expect((dashboard as any).lastSentNotice).toBe("resume failed");
+        expect(dashboard.rightPane.denials.selected).toHaveLength(2);
+        approve.mockResolvedValue({ ok: true, exitCode: 0, stdout: "", stderr: "" });
+        await confirm();
+        expect((dashboard as any).lastSentNotice).toBe("Approved 2 for agent-a; sandbox refreshed");
+        expect(dashboard.rightPane.denials.selected).toEqual([]);
+      } finally {
+        approve.mockRestore();
+      }
+    });
+  });
+
   test("Shift-Tab enters active-agent at pane, not [Send], under the too-small warning", () => {
     const dashboard = makeDashboard();
     const agent = makeAgent("agent-a", "/repos/test");
@@ -13823,7 +13897,7 @@ describe("Unified peer repos in the Agents tree", () => {
       await waitFor(() => screen(dashboard).includes("4997 denial(s), 3 collector alert(s)"));
       const text = screen(dashboard);
       expect(text).toContain("Showing the newest 2 of 5000");
-      expect(text).toContain("[2026-11-27 10:00:00] [PreToolUse] Permission denied: tool 1");
+      expect(text).toMatch(/1× 11-27 10:00 tool 1/);
       expect(service.fetchAgentDenials).toHaveBeenCalledTimes(1);
       const sizeReads = () => logReads(service).filter((read) => read === "agent-log size").length;
       const before = sizeReads();
@@ -19034,6 +19108,8 @@ describe("footer and palette regressions (plan Phase 6)", () => {
       "acknowledge question (in QUESTIONS) — Esc",
       "clear errors (in ERRORS) — c",
       "kill orphaned tmux session (in ERRORS) — Enter",
+      "select denial to approve / widen it (in DENIALS) — Space",
+      "approve selected denials and refresh sandbox (in DENIALS) — Enter",
       "send message — s",
       "cross-repo send — E",
       "merge agent — m",

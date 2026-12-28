@@ -21,7 +21,7 @@ import {
 } from "./tmux-poller";
 import { InjectionContext } from "./types";
 import { logToWatchLog, logWarning } from "./watch-log";
-import { resolveSandboxEnabled, type PathsConfig, type SandboxConfig } from "./sandbox";
+import { mergeGrants, resolveSandboxEnabled, type PathsConfig, type PolicyGrants, type SandboxConfig } from "./sandbox";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import type { PeerLinkStatus } from "./peers/poller";
 import type { RemoteAgent } from "./peers/peer-link";
@@ -141,6 +141,8 @@ export interface AgentMeta {
   agentIcon?: string;
   /** Fully-resolved filesystem policy frozen at spawn time for resume parity. */
   paths?: PathsConfig;
+  /** What the user approved from the DENIALS pane, already merged into `paths` and `sandbox`. */
+  grants?: PolicyGrants;
   /**
    * MCP tools whose calls skip the PreToolUse path checks, frozen at spawn
    * from the agent-type layers (`toolsIgnoringPaths:`), for Claude agents only.
@@ -1808,6 +1810,7 @@ function copyAgentMeta(meta: AgentMeta): AgentMeta {
           domains: [...meta.sandbox.domains],
         }
       : undefined,
+    grants: meta.grants ? mergeGrants(meta.grants) : undefined,
     toolsIgnoringPaths: Array.isArray(meta.toolsIgnoringPaths)
       ? [...meta.toolsIgnoringPaths]
       : undefined,
@@ -1884,6 +1887,18 @@ export async function readAgentMeta(agentDir: string, pinned = false, budget?: B
           allowWrite: stringList(paths.allowWrite),
           deny: stringList(paths.deny),
         } satisfies PathsConfig;
+      }
+    }
+    if (data.grants !== undefined) {
+      if (typeof data.grants !== "object" || data.grants === null || Array.isArray(data.grants)) {
+        delete data.grants;
+      } else {
+        const grants = data.grants as Record<string, unknown>;
+        data.grants = {
+          allowRead: stringList(grants.allowRead),
+          allowWrite: stringList(grants.allowWrite),
+          domains: stringList(grants.domains),
+        } satisfies PolicyGrants;
       }
     }
     if (data.sandbox !== undefined) {

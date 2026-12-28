@@ -482,6 +482,8 @@ const PALETTE: readonly PaletteCase[] = [
   { label: "acknowledge question (in QUESTIONS) — Esc", local: says("No question on screen: select an agent or repo, then q"), remote: "AC" },
   { label: "clear errors (in ERRORS) — c", local: says("No error to clear on screen: select an agent or repo, then e"), remote: "AC" },
   { label: "kill orphaned tmux session (in ERRORS) — Enter", local: says("No orphaned tmux session on screen: select an agent or repo, then e"), remote: "AC" },
+  { label: "select denial to approve / widen it (in DENIALS) — Space", local: says("Focus the DENIALS pane first (Tab)"), remote: "A" },
+  { label: "approve selected denials and refresh sandbox (in DENIALS) — Enter", local: says("Focus the DENIALS pane first (Tab)"), remote: "A" },
   {
     label: "send message — s", local: ran("handleSend"), remote: "ACP",
     // The local header here has no coordinator to send to.
@@ -659,7 +661,7 @@ function expectSpied(spies: ReturnType<typeof spyHandlers>, cases: readonly Case
 
 /** A key as the palette labels write it. */
 const KEY_NAMES: Record<string, string> = {
-  "\t": "Tab", tab: "Tab", "\x1b[Z": "Shift+Tab", "shift+tab": "Shift+Tab", up: "↑", down: "↓", left: "←", right: "→",
+  " ": "Space", "\t": "Tab", tab: "Tab", "\x1b[Z": "Shift+Tab", "shift+tab": "Shift+Tab", up: "↑", down: "↓", left: "←", right: "→",
   enter: "Enter", escape: "Esc", "ctrl+c": "Ctrl-C", "ctrl+t": "Ctrl-T",
 };
 

@@ -23,7 +23,9 @@ import {
   installInterceptHook, uninstallInterceptHook,
   teamCreate, teamAdd, teamDelete, teamRemove, teamRemoveStoredMember,
 } from "../ib-commands";
-import { INVALID_PERMISSION_ENTRY, type PermissionChangeResult } from "../agent-permissions";
+import { approveDenials, INVALID_PERMISSION_ENTRY, type PermissionChangeResult } from "../agent-permissions";
+import { approvalLabel } from "../denial-groups";
+import { localDenialsKey, type DenialsPane } from "./denials-pane";
 import { repoNameFromFolder, sanitizeAgentNameInput } from "../validation";
 import type { NewAgentOptions, IbCommandResult } from "../ib-commands";
 import { killTmuxSession } from "../tmux-poller";
@@ -299,6 +301,8 @@ export interface ActionCtx {
   ) => Promise<TeamSendResult>;
   rightPane: {
     mode: PaneMode;
+    agent: Agent | null;
+    denials: Pick<DenialsPane, "cycle" | "refusal" | "selected" | "deselect" | "applying">;
     repoCoordinatorAgent: Agent | null;
     filteredQuestions: PendingQuestion[];
     questionsSelectedIndex: number;
@@ -2353,6 +2357,53 @@ export function handleFuzzyAgent(ctx: ActionCtx) {
         ctx.jumpToMode("AGENT LOG");
         ctx.tui?.requestRender();
       }
+    },
+  });
+}
+
+/** Space in DENIALS: step the row's approval, or say why it has none. */
+export function handleSelectDenial(ctx: ActionCtx) {
+  const refusal = ctx.rightPane.denials.cycle();
+  if (refusal) ctx.setNotice(refusal, "error");
+  ctx.tui?.requestRender();
+}
+
+/** The confirm dialog lists this many approvals; the pane marks every one. */
+const MAX_LISTED_APPROVALS = 15;
+
+/** Enter in DENIALS: approve the selected denials for the agent, then refresh its sandbox. */
+export function handleConfirmDenials(ctx: ActionCtx) {
+  const { agent, denials } = ctx.rightPane;
+  const approvals = denials.selected;
+  if (!agent || denials.refusal || approvals.length === 0) {
+    ctx.setNotice(denials.refusal ?? "Select a denial with Space first", "error");
+    return;
+  }
+  const key = localDenialsKey(agent);
+  if (denials.applying.has(key)) {
+    ctx.setNotice(`Still refreshing the sandbox of ${agent.id}`, "error");
+    return;
+  }
+  const listed = approvals.slice(0, MAX_LISTED_APPROVALS).map(approval => `  ${approvalLabel(approval)}`);
+  if (approvals.length > listed.length) listed.push(`  and ${approvals.length - listed.length} more, marked [x] in the pane`);
+  ctx.showDialog({
+    type: "confirm",
+    prompt: `Approve for ${agent.id}, then refresh its sandbox? The agent restarts and resumes its conversation.\n\n${listed.join("\n")}`,
+    confirmLabel: "Confirm",
+    focusedButton: "confirm",
+    onYes: () => {
+      ctx.closeDialog();
+      ctx.setNotice(`Refreshing the sandbox of ${agent.id}…`, "info");
+      denials.applying.add(key);
+      ctx.executeAndRefresh(async () => {
+        const result = await approveDenials(agent, approvals).finally(() => denials.applying.delete(key));
+        if (!result.ok) {
+          ctx.setNotice(result.stderr || result.stdout, "error");
+          return;
+        }
+        denials.deselect(key, approvals);
+        ctx.setNotice(`Approved ${approvals.length} for ${agent.id}; sandbox refreshed`, "info");
+      });
     },
   });
 }

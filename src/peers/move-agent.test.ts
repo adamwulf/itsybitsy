@@ -73,6 +73,7 @@ const agentMeta = (repoPath: string) => ({
   prompt: "work", manager: "boss", created: "2026-12-17T10:00:00Z", created_epoch: 1, worktree: true, worker: true,
   model: "claude:opus", claude_pid: "4242", agentType: "worker", sandbox: { enabled: true, rawAllow: [`${repoPath}/x`], domains: [] },
   paths: { allowRead: [repoPath], allowWrite: [], deny: [] }, sandbox_proxy_port: 9999, watchdog_pid: 77,
+  grants: { allowRead: ["/approved/there"], allowWrite: [], domains: [] },
   spawned_by: { agent_id: "boss", repo_path: repoPath }, transcript: { sessionId: NEWER, path: "/elsewhere" },
 });
 
@@ -268,7 +269,7 @@ describe("moving an agent", () => {
         sandbox: { enabled: true, rawAllow: [`${target}/x`], domains: [] }, paths: { allowRead: [target], allowWrite: [], deny: [] },
         transcript: { sessionId: SESSION, path: transcript },
       });
-      for (const gone of ["sandbox_proxy_port", "watchdog_pid", "spawned_by"]) expect(meta).not.toHaveProperty(gone);
+      for (const gone of ["sandbox_proxy_port", "watchdog_pid", "spawned_by", "grants"]) expect(meta).not.toHaveProperty(gone);
       expect(JSON.parse(await readFile(join(archive, "retirement.json"), "utf8")))
         .toMatchObject({ archiveKey: key, repoPath: target, headRef: runtimeNames.retiredHeadRef(key), prunedTeams: [] });
       expect(await git(target, "rev-parse", runtimeNames.retiredHeadRef(key))).toBe(head);

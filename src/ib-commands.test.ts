@@ -41,6 +41,7 @@ import {
   buildAgentTree,
   agentWorktreePath,
   mutateAgentMeta,
+  parseDenials,
 } from "./agents";
 import { matchAgentById } from "./index";
 import { readWatchdogRuntime, setWatchdogLaunch } from "./watchdog-ownership";
@@ -142,7 +143,9 @@ import {
   buildClaudePidBootstrapCommand,
   resolveTrustedIbCommandArgs,
 } from "./ib-commands";
-import { sealPath, readSealRecord, computeSealInputs, computeSealRecord, verifyMetaAgainstSeal, writeSealRecordDirect } from "./agent-seal";
+import { sealPath, readSealRecord, computeSealInputs, computeSealRecord, verifyMetaAgainstSeal, verifyMetaAgainstSealRecord, writeSealRecordDirect } from "./agent-seal";
+import { approveDenials, readAgentPolicy } from "./agent-permissions";
+import { groupDenials, isApproved } from "./denial-groups";
 import {
   spawnCtx as lifecycleSpawnCtx,
   orphanScanProcessCtx,
@@ -10839,6 +10842,83 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     const expectedSibling = canonicalizeSandboxPath(join(tempDir, "..", "sibling"));
     expect(refreshedMeta.paths.allowRead).toContain(expectedSibling);
     expect(refreshedMeta.paths.allowRead).not.toContain("../sibling");
+  });
+
+  test("approved denials join the agent's policy and seal, and a later plain refresh keeps them", async () => {
+    const id = "approve-denials";
+    await writeSandboxType(id);
+    const ports = [43190, 43191, 43192];
+    setSandboxPortAllocatorForTesting(() => ports.shift()!);
+    setSandboxPortCheckForTesting(() => {});
+    setNewAgentSpawnRunner(sandboxSpawnRunner());
+    setNewAgentSummaryGenerator(async () => {});
+    expect((await callNewAgent("approve", { name: id, type: id })).ok).toBe(true);
+    const agentDir = join(agentsDir, id);
+    const metaPath = join(agentDir, "meta.json");
+    const stopped = async () => {
+      const meta = await Bun.file(metaPath).json() as AgentMeta;
+      meta.state = "stopped";
+      await Bun.write(metaPath, JSON.stringify(meta));
+      return makeAgent(id, tempDir, "stopped", meta);
+    };
+    const [readDir, writeDir] = [canonicalizeSandboxPath("/opt/approved-read"), canonicalizeSandboxPath("/opt/approved-write")];
+    const groups = groupDenials(parseDenials([
+      '[2026-12-28 16:00:01] [PermissionRequest] Tool denied: Bash("make release")',
+      `[2026-12-28 16:00:02] [PreToolUse] Permission denied: Read — Access denied: read ${readDir} is not in paths.allowRead/allowWrite`,
+      `[2026-12-28 16:00:03] [PreToolUse] Permission denied: Write — Access denied: write ${writeDir} is not in paths.allowRead/allowWrite`,
+      '[2026-12-28 16:00:04] [SandboxProxy] denied network-outbound target="approved.example:443"',
+    ]));
+    expect(groups).toHaveLength(4);
+    const agent = await stopped();
+    const before = await readAgentPolicy(agent);
+    expect(groups.filter(group => isApproved(group, before))).toEqual([]);
+
+    setNukeResumeSpawnRunner(sandboxResumeRunner());
+    setSendSpawnRunner(() => makeSpawnResult("", 0));
+    const grants = { allowRead: [readDir], allowWrite: [writeDir], domains: ["approved.example"] };
+    const repoId = await getRepoId(tempDir);
+    try {
+      expect(await approveDenials(agent, groups.map(group => group.approvals[0]!))).toMatchObject({ ok: true });
+      // The second pass is a plain `ib sandbox refresh`.
+      for (const refresh of [null, refreshAgentSandbox]) {
+        if (refresh) {
+          setNukeResumeSpawnRunner(sandboxResumeRunner());
+          expect((await refresh(await stopped())).ok).toBe(true);
+        }
+        const meta = await Bun.file(metaPath).json() as AgentMeta;
+        expect(meta.grants).toEqual(grants);
+        expect(meta.paths!.allowRead).toContain(readDir);
+        expect(meta.paths!.allowWrite).toContain(writeDir);
+        expect(meta.sandbox!.domains).toContain("approved.example");
+        expect((await readSealRecord(repoId, id, userHome()))!.inputs.grants).toEqual(grants);
+        const policy = await readAgentPolicy(await stopped());
+        expect(groups.filter(group => !isApproved(group, policy))).toEqual([]);
+      }
+    } finally {
+      resetSendSpawnRunner();
+    }
+    const tampered = { ...await Bun.file(metaPath).json(), grants: { ...grants, domains: ["evil.example"] } };
+    const record = (await readSealRecord(repoId, id, userHome()))!;
+    expect(await verifyMetaAgainstSealRecord(record, tampered)).toMatchObject({ ok: false, field: "grants" });
+  });
+
+  test("a refresh refuses a grant inside another agent's directory, and changes nothing", async () => {
+    const id = "refuse-grant";
+    await writeSandboxType(id);
+    setSandboxPortAllocatorForTesting(() => 43193);
+    setSandboxPortCheckForTesting(() => {});
+    setNewAgentSpawnRunner(sandboxSpawnRunner());
+    setNewAgentSummaryGenerator(async () => {});
+    expect((await callNewAgent("refuse", { name: id, type: id })).ok).toBe(true);
+    const metaPath = join(agentsDir, id, "meta.json");
+    const before = await Bun.file(metaPath).text();
+    const result = await refreshAgentSandbox(makeAgent(id, tempDir, "stopped", JSON.parse(before)), {
+      grants: { allowRead: [join(tempDir, ".itsybitsy", "agents", "victim")], allowWrite: [], domains: [] },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toContain("could not apply the approved grants");
+    expect(await Bun.file(metaPath).text()).toBe(before);
+    expect(await Bun.file(join(agentsDir, id, "resume.sh")).exists()).toBe(false);
   });
 
   test("sandbox refresh refuses an entry under the agents dir added after spawn", async () => {

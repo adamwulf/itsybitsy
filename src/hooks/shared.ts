@@ -39,9 +39,13 @@ export const AGENT_CWD_PATTERN = runtimeNames.AGENT_CWD_PATTERN;
  */
 export const SYSTEM_AGENT_ID = "@system";
 
+/** A denied call as the log names it: the tool, with its full command if it has one. The DENIALS pane parses it (src/denial-groups.ts). */
+export function deniedCall(toolName: string, command?: unknown): string {
+  return typeof command === "string" ? `${toolName}(${JSON.stringify(command)})` : toolName;
+}
+
 export function allowListDenialReason(toolName: string, command?: unknown): string {
-  const call = typeof command === "string" ? `${toolName}(${JSON.stringify(command)})` : toolName;
-  return `Tool not in allow list: ${call}`;
+  return `Tool not in allow list: ${deniedCall(toolName, command)}`;
 }
 
 /** Keep each denial on one log line so the Denials tab can display it in full. */

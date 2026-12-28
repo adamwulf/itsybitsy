@@ -69,6 +69,12 @@ const AGY_NO_PATH_TOOLS: Record<string, string> = {
   manage_task: "TodoWrite",
 };
 
+/** The name an allow-list entry uses for the agy tool `name`: its Claude name, or its own. */
+export function agyPolicyToolName(name: string): string {
+  if (name === "run_command") return "Bash";
+  return AGY_FILE_TOOLS[name]?.toolName ?? AGY_NO_PATH_TOOLS[name] ?? name;
+}
+
 /** Read a non-empty string arg by trying each key in order. */
 function firstStringArg(args: Record<string, unknown>, keys: string[]): string | undefined {
   for (const k of keys) {

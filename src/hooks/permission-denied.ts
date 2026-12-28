@@ -9,7 +9,7 @@
  */
 
 import { logAgent } from "../agent-lifecycle";
-import { resolveAgentFromCwd } from "./shared";
+import { deniedCall, resolveAgentFromCwd } from "./shared";
 import { isValidAgentId } from "../validation";
 import { resolveBoundHookAgent } from "./agent-context";
 
@@ -37,10 +37,12 @@ export async function hookPermissionDenied(
 ): Promise<void> {
   // Read JSON from stdin (use pre-read value if provided)
   let toolName = "unknown";
+  let command: unknown;
   try {
     const raw = rawStdin ?? await new Response(Bun.stdin.stream()).text();
     const json = JSON.parse(raw);
     if (json && typeof json.tool_name === "string") toolName = json.tool_name;
+    command = json?.tool_input?.command;
   } catch {
     // If stdin parsing fails, log with "unknown"
   }
@@ -58,7 +60,7 @@ export async function hookPermissionDenied(
       agentDir = resolved.agentDir;
     }
 
-    await (deps.log ?? logAgent)(agentDir, `[PermissionRequest] Tool denied: ${toolName}`);
+    await (deps.log ?? logAgent)(agentDir, `[PermissionRequest] Tool denied: ${deniedCall(toolName, command)}`);
   } catch { /* denial remains authoritative even if its diagnostic cannot be written */ }
 
   const write = deps.write ?? ((output: string) => console.log(output));

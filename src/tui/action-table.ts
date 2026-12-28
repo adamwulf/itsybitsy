@@ -215,6 +215,13 @@ export const ACTIONS = [
       if (d.rightPane.filteredQuestions.length > 0) agentActions.handleAcknowledgeQuestion(d);
     } },
 
+  // The list in DENIALS, once Tab has focused the pane.
+  { id: "select-denial", keys: [" "], capability: "permissions", ...onlyWhen(d => d.denialsFocused, "Focus the DENIALS pane first (Tab)"),
+    run: d => agentActions.handleSelectDenial(d), palette: "select denial to approve / widen it (in DENIALS) — Space",
+    help: { section: "Panes", key: "Space / Enter", text: "in DENIALS: select a denial / approve and refresh" } },
+  { id: "confirm-denials", keys: [named(Key.enter)], capability: "permissions", ...onlyWhen(d => d.denialsFocused, "Focus the DENIALS pane first (Tab)"),
+    run: d => agentActions.handleConfirmDenials(d), palette: "approve selected denials and refresh sandbox (in DENIALS) — Enter" },
+
   // Scroll
   { id: "scroll-up", keys: [";"], capability: "scroll", run: d => d.scrollOutput(true), palette: "scroll up — ;", footer: ";/l: scroll",
     help: { section: "Scroll", key: ";", text: "scroll up" } },
@@ -372,7 +379,7 @@ export function rowAllowsKey(d: DashboardComponent, key: string, access: RowAcce
 export const PALETTE_ORDER: readonly ActionId[] = [
   "mode-agent-log", "mode-watchdog-log", "mode-proxy-log", "mode-initial-prompt", "mode-denials", "mode-tree",
   "mode-errors", "mode-diff", "mode-status", "questions",
-  "go-to-question", "answer", "acknowledge", "clear-errors", "kill-orphans",
+  "go-to-question", "answer", "acknowledge", "clear-errors", "kill-orphans", "select-denial", "confirm-denials",
   "send", "cross-repo-send", "merge", "retire", "nuke", "resume", "pause", "move", "reassign", "nickname", "permissions", "favorite",
   "new-agent", "clone-here",
   "create-team", "add-to-team", "manage-roster", "manage-team", "manage-member", "kill-coordinator",

@@ -11,6 +11,7 @@ import type { RepoHealthReport } from "../health-check";
 import { getResolvableWarnings } from "../health-check";
 import { readAgentLog, readAgentFileWindow, statAgentFileSize, statAgentLogSize, readAgentPrompt, parseDenials, resolveAgentIcon } from "../agents";
 import { diffAgent, statusAgent } from "../ib-commands";
+import { approvalRefusal, readAgentPolicy } from "../agent-permissions";
 import { isCollectorAlert } from "../peers/agent-reads";
 import { wrapLines, wordWrapLines } from "./wrap";
 import { CaptureView } from "./capture-view";
@@ -21,6 +22,7 @@ import { displayState, computeStateColWidth, AGE_COL_WIDTH, favoriteStar } from 
 import { buildFocusSeparator } from "./focus";
 import { RESET, BOLD, DIM, RED, GREEN, CYAN, REVERSE, DIM_GRAY, YELLOW } from "./colors";
 import { formatSandboxDisplay } from "./sandbox-format";
+import { DenialsPane, localDenialsKey, REMOTE_DENIALS_POLICY, type DenialsPolicy, type DenialsView } from "./denials-pane";
 import { localAgentKey } from "./row-keys";
 import { ScheduledMessages } from "./scheduled-messages";
 import { FALLBACK_MACHINE_NAME } from "../machine-name";
@@ -36,7 +38,7 @@ export type PaneMode = (typeof PANE_MODES)[number];
 export const DEFAULT_MODE_INDEX: number = PANE_MODES.indexOf("AGENT LOG");
 
 export const FULL_WIDTH_MODES: Set<PaneMode> = new Set(["DENIALS", "ERRORS", "DIFF", "QUESTIONS", "REPO"]);
-export const TOP_ANCHORED_MODES: Set<PaneMode> = new Set(["DIFF", "ERRORS", "STATUS", "QUESTIONS", "REPO"]);
+export const TOP_ANCHORED_MODES: Set<PaneMode> = new Set(["DIFF", "ERRORS", "STATUS", "QUESTIONS", "REPO", "DENIALS"]);
 const AGENT_SPECIFIC_MODES: Set<PaneMode> = new Set(["AGENT LOG", "WATCHDOG LOG", "PROXY LOG", "INITIAL PROMPT", "DENIALS", "DIFF", "STATUS"]);
 
 /**
@@ -101,6 +103,17 @@ export interface PaneWindowRequest {
 export interface PaneDenials {
   entries: DenialEntry[];
   counts: { total: number; alerts: number } | null;
+  /** The agent's policy, for a local agent. */
+  policy?: DenialsPolicy;
+}
+
+/** A local agent's policy; a failed read still lists the denials, with nothing to approve. */
+async function localDenialsPolicy(agent: Agent): Promise<DenialsPolicy> {
+  try {
+    return { policy: await readAgentPolicy(agent), refusal: approvalRefusal(agent) };
+  } catch (err) {
+    return { policy: null, refusal: `Could not read the agent's policy: ${err instanceof Error ? err.message : String(err)}` };
+  }
 }
 
 /**
@@ -159,7 +172,7 @@ export function localPaneReader(agent: Agent, key: string): PaneReader {
     fileSize: (mode) => statAgentFileSize(agent, TAIL_LOG_SLOTS[mode].fileName),
     readWindow: (mode, request) => readAgentFileWindow(agent, TAIL_LOG_SLOTS[mode].fileName, request),
     denialsLogSize: () => statAgentLogSize(agent),
-    denials: async () => ({ entries: parseDenials(await readAgentLog(agent)), counts: null }),
+    denials: async () => ({ entries: parseDenials(await readAgentLog(agent)), counts: null, policy: await localDenialsPolicy(agent) }),
   };
 }
 
@@ -288,11 +301,15 @@ export class RightPaneComponent implements Component {
   denialsContent: DenialEntry[] | null = null;
   /** The whole log's counts when denialsContent may be only its newest entries (PaneDenials); null: count denialsContent. */
   denialsCounts: PaneDenials["counts"] = null;
+  denialsPolicy: DenialsPolicy = REMOTE_DENIALS_POLICY;
+  /** The list DENIALS draws from denialsContent, with its cursor and selection. */
+  readonly denials = new DenialsPane();
+  /** The cursor moved: the next render scrolls it into view. */
+  private revealDenial = false;
   /** A failed DENIALS read's reason, in red, shown only while denialsContent is null. */
   denialsError: string[] | null = null;
   denialsLoading = false;
   loadedDenialsLog: { agentKey: string; fileSize: number } | null = null;
-  private denialsRowsCache: { content: string; width: number; rows: string[] } | null = null;
   errors: string[] = [];
   orphanedTmuxSessions: string[] = [];
   healthReport: RepoHealthReport | undefined = undefined;
@@ -527,9 +544,12 @@ export class RightPaneComponent implements Component {
   }
 
   private maxScrollOffset(width: number): number {
+    if (this.mode === "DENIALS") {
+      const view = this.denialsView(width);
+      return Math.max(0, view.rows.length - this.denialsListHeight(view));
+    }
     const height = this.mode === "REPO" ? this.computeRepoCoordinatorSplit().repoHeight : Math.max(1, this.displayHeight);
-    const rowCount = this.mode === "DENIALS" ? this.denialRows(width).length : this.content.length;
-    return Math.max(0, rowCount - height);
+    return Math.max(0, this.content.length - height);
   }
 
   private buildRepoSummary(): string[] {
@@ -593,17 +613,10 @@ export class RightPaneComponent implements Component {
         if (!hasAgent) { this.content = [`${DIM}No agent selected${RESET}`]; }
         else if (!this.denialsContent) { this.content = this.denialsError ?? [`${DIM}Loading denials...${RESET}`]; }
         else {
-          const denials = this.denialsContent;
-          // The header counts the whole log: a remote reply's counts, else this list's.
-          const total = this.denialsCounts?.total ?? denials.length;
-          const alerts = this.denialsCounts?.alerts ?? denials.filter(d => isCollectorAlert(d.line)).length;
-          this.content = [`${DIM}${total - alerts} denial(s)${alerts ? `, ${alerts} collector alert(s)` : ""}${RESET}`];
-          if (denials.length < total) this.content.push(`${DIM}Showing the newest ${denials.length} of ${total}${RESET}`);
-          if (total === 0) { this.content.push(`${DIM}No denials found${RESET}`); }
-          else { for (const d of denials) {
-            const stripped = formatSandboxDisplay(d.line.replace(/^\[.*?\] /, ""));
-            this.content.push(`${DIM}[${d.timestamp}]${RESET} ${stripped}`);
-          } }
+          // denialsView draws the list itself.
+          this.content = [];
+          const key = this.agent ? localDenialsKey(this.agent) : `\0${this.remoteAgent!.peerId}\0${this.remoteAgent!.remote.id}`;
+          this.denials.setDenials(key, this.denialsContent, this.denialsPolicy);
         }
         break;
       case "TREE": {
@@ -825,19 +838,27 @@ export class RightPaneComponent implements Component {
     return { repoHeight, coordinatorHeight };
   }
 
-  private denialRows(width: number): string[] {
-    const content = this.content.join("\n");
-    if (this.denialsRowsCache?.content !== content || this.denialsRowsCache.width !== width) {
-      const rows = this.content.flatMap(line => {
-        // Shell arguments can contain significant spaces at the wrap boundary.
-        const wrap = / — Tool not in allow list: (?:Bash|Monitor|run_command)\("/.test(line)
-          ? wrapLines : wordWrapLines;
-        return wrap(line, Math.max(1, width - 3))
-          .map((row, index) => closeOsc8(truncateToWidth((index === 0 ? " " : "   ") + row, Math.max(1, width), "")));
-      });
-      this.denialsRowsCache = { content, width, rows };
+  private denialsView(width: number): DenialsView {
+    const entries = this.denialsContent;
+    if (!entries || (!this.agent && !this.remoteAgent)) {
+      const rows = this.content.flatMap(line => wordWrapLines(line, Math.max(1, width - 1))).map(row => ` ${row}`);
+      return { header: [], rows, cursor: null };
     }
-    return this.denialsRowsCache.rows;
+    // The header counts the whole log: a remote reply's counts, else this list's.
+    return this.denials.view(width, this.denialsCounts
+      ?? { total: entries.length, alerts: entries.filter(d => isCollectorAlert(d.line)).length });
+  }
+
+  private denialsListHeight(view: DenialsView): number {
+    return Math.max(1, this.displayHeight - view.header.length);
+  }
+
+  /** j/k in a focused DENIALS: false when the list has no row to move to. */
+  moveDenialCursor(delta: 1 | -1): boolean {
+    if (!this.denials.move(delta)) return false;
+    this.scrollIntent = null;
+    this.revealDenial = true;
+    return true;
   }
 
   private wrappedRows(page: string[], innerWidth: number, fromEnd: boolean): string[] {
@@ -874,15 +895,19 @@ export class RightPaneComponent implements Component {
     }
 
     if (this.mode === "DENIALS") {
-      // Scroll in physical rows: slicing entries before wrapping can fill the
-      // screen with older entries and permanently hide the newest denials.
-      const rows = this.denialRows(width);
-      const available = Math.max(1, this.displayHeight);
-      this.scrollOffset = Math.max(0, this.resolveScrollOffset(Math.max(0, rows.length - available)));
-      const start = Math.max(0, rows.length - available - this.scrollOffset);
-      const visible = rows.slice(start, start + available);
-      while (visible.length < this.displayHeight) visible.push(" ");
-      return visible;
+      // The list scrolls in physical rows under its pinned header.
+      const view = this.denialsView(width);
+      const available = this.denialsListHeight(view);
+      let offset = this.resolveScrollOffset(Math.max(0, view.rows.length - available));
+      if (this.revealDenial && view.cursor) {
+        offset = Math.min(view.cursor.start, Math.max(offset, view.cursor.end - available));
+      }
+      this.revealDenial = false;
+      this.scrollOffset = offset;
+      const lines = [...view.header, ...view.rows.slice(offset, offset + available)]
+        .map(row => closeOsc8(truncateToWidth(row, Math.max(1, width), ""))).slice(0, this.displayHeight);
+      while (lines.length < this.displayHeight) lines.push(" ");
+      return lines;
     }
 
     const mode = this.mode;
@@ -1222,6 +1247,7 @@ export async function loadDenialsFrom(ctx: PaneCtx, reader: PaneReader, forceRef
     if (ctx.currentAgentKey === startedForAgentKey) {
       ctx.rightPane.denialsContent = denials.entries;
       ctx.rightPane.denialsCounts = denials.counts;
+      ctx.rightPane.denialsPolicy = denials.policy ?? REMOTE_DENIALS_POLICY;
       ctx.rightPane.denialsError = null;
       ctx.rightPane.loadedDenialsLog = fileSize === null ? null : { agentKey: startedForAgentKey, fileSize };
     }

@@ -4431,7 +4431,7 @@ export interface DenialEntry {
   line: string;
 }
 
-const HOOK_DENIAL_PATTERN = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[PreToolUse\] Permission denied:/;
+const HOOK_DENIAL_PATTERN = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] (?:\[PreToolUse\] Permission denied:|\[PermissionRequest\] Tool denied:)/;
 const SANDBOX_DENIAL_PATTERN = /^\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?)\] (?:\[Sandbox\] [a-z][a-z0-9*-]* process=|\[SandboxProxy\] denied |\[SandboxCollector\] (?:ERROR|WARNING):)/;
 
 /**
@@ -4449,7 +4449,8 @@ export function matchDenial(line: string): DenialEntry | null {
 
 /**
  * Parse agent.log for tool denial lines.
- * Format: [YYYY-MM-DD HH:MM:SS] [PreToolUse] Permission denied: ...
+ * Hook formats: [YYYY-MM-DD HH:MM:SS] [PreToolUse] Permission denied: ...
+ * or [YYYY-MM-DD HH:MM:SS] [PermissionRequest] Tool denied: ...
  * The [Sandbox], [SandboxProxy] and [SandboxCollector] lines use the same local
  * stamp; lines written before that carry a zoned or UTC ISO stamp, still accepted.
  */

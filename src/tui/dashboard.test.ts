@@ -3423,6 +3423,16 @@ describe("parseDenials", () => {
     expect(denials[1]!.timestamp).toBe("2026-03-05 15:38:00");
   });
 
+  test("parses PermissionRequest denial lines", () => {
+    const lines = [
+      "[2026-03-05 15:37:26] [PermissionRequest] Tool denied: WebFetch",
+      "[2026-03-05 15:37:30] [send] quoted: [PermissionRequest] Tool denied: WebFetch",
+    ];
+    const denials = parseDenials(lines);
+    expect(denials.map(d => d.line)).toEqual([lines[0]!]);
+    expect(denials[0]!.timestamp).toBe("2026-03-05 15:37:26");
+  });
+
   test("returns empty array when no denials", () => {
     const lines = [
       "[2026-03-05 15:37:26] Agent created (prompt: test)",

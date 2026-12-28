@@ -1157,7 +1157,7 @@ This hook is installed for spawning agents (managers, when the main repo's setti
 **Matcher**: `*`
 **Hook type**: PermissionRequest
 
-This is the defense-in-depth fallback if a request reaches Claude's native permission layer despite the explicit PreToolUse decision. It logs `[PermissionRequest] Tool denied: <tool-name>` to `agent.log` and returns a deny decision, so the request is rejected without surfacing a user prompt. In the normal path PreToolUse has already allowed or denied the tool, with `permissions.deny` evaluated before `permissions.allow`.
+This is the defense-in-depth fallback if a request reaches Claude's native permission layer despite the explicit PreToolUse decision. It logs `[PermissionRequest] Tool denied: <tool-name>` to `agent.log`, which the DENIALS pane lists beside the PreToolUse denials, and returns a deny decision, so the request is rejected without surfacing a user prompt. In the normal path PreToolUse has already allowed or denied the tool, with `permissions.deny` evaluated before `permissions.allow`.
 
 [^callout-permission-denied]: **Historical Bash/TS divergence (superseded for the TypeScript implementation).** The bash `ib` has no handler for `hook-permission-denied`; the command reaches its unknown-command case. The current TypeScript hook both logs and denies. This historical difference does not weaken the current no-prompt contract.
 

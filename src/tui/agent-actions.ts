@@ -304,6 +304,7 @@ export interface ActionCtx {
     mode: PaneMode;
     agent: Agent | null;
     denials: Pick<DenialsPane, "cycle" | "refusal" | "selectedFor" | "deselect" | "applying">;
+    moveDenialCursor(delta: number): void;
     repoCoordinatorAgent: Agent | null;
     filteredQuestions: PendingQuestion[];
     questionsSelectedIndex: number;
@@ -2366,6 +2367,8 @@ export function handleFuzzyAgent(ctx: ActionCtx) {
 export function handleSelectDenial(ctx: ActionCtx) {
   const refusal = ctx.rightPane.denials.cycle();
   if (refusal) ctx.setNotice(refusal, "error");
+  // The row can now be longer: scroll to what it says would be approved.
+  else ctx.rightPane.moveDenialCursor(0);
   ctx.tui?.requestRender();
 }
 

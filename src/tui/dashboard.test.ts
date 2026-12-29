@@ -7299,6 +7299,24 @@ describe("input field integration", () => {
       });
     });
 
+    test("Space on the last row scrolls down to the wider path it now shows", () => {
+      const dashboard = denialsDashboard();
+      const path = `/opt/${"long-folder-name/".repeat(4)}file`;
+      dashboard.rightPane.denialsContent = parseDenials([
+        ...Array.from({ length: 40 }, (_, i) => denial(`tool${i}`, 2)),
+        `[2026-12-28 16:00:01] [Sandbox] file-read-data process="x" pid=1 target="${path}" launch=l boot=b mach=1`,
+      ]);
+      dashboard.rightPane.updateContent();
+      withTerminalSize(160, 30, () => {
+        const paths = () => stripAnsi(dashboard.render(160).join("\n")).split("/opt/long-folder-name").length - 1;
+        dashboard.handleInput("J");
+        expect(paths()).toBe(1);
+        dashboard.handleInput(" ");
+        dashboard.handleInput(" ");
+        expect(paths()).toBe(2);
+      });
+    });
+
     test("is one Tab stop with the agent's name, and the agent's own pane has its stop back in a split mode", () => {
       const dashboard = denialsDashboard();
       withTerminalSize(160, 30, () => {

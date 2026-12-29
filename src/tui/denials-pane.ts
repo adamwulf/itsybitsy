@@ -225,8 +225,12 @@ export class DenialsPane {
     // All of them together: a more specific read-only path beats a wider one for writing.
     const refreshed = policy && withApprovals(selected, policy);
     const alone = policy ? selected.map(approval => ({ approval, policy: withApprovals([approval], policy) })) : [];
-    const coveredBy = (group: DenialGroup) => refreshed && isApproved(group, refreshed)
-      ? alone.find(({ policy }) => isApproved(group, policy))?.approval : undefined;
+    /** What Confirm approves for a row: its own selection, or another one that covers it. */
+    const approvalFor = (group: DenialGroup) => {
+      const own = this.selection.get(group.key);
+      if (own) return selected.find(approval => covers(approval, own));
+      return refreshed && isApproved(group, refreshed) ? alone.find(({ policy }) => isApproved(group, policy))?.approval : undefined;
+    };
     const rows: string[] = [];
     const entries: DenialsViewEntry[] = [];
     let section = -1;
@@ -236,7 +240,7 @@ export class DenialsPane {
         section = this.section(group);
         rows.push(` ${BOLD}${SECTIONS[section]}${RESET}`);
       }
-      const { mark, label } = this.describe(group, coveredBy);
+      const { mark, label } = this.describe(group, approvalFor);
       const when = group.timestamp.slice(5, 16).replace("T", " ");
       const line = `${mark} ${String(group.count).padStart(countWidth)}× ${DIM}${when}${RESET} ${label}`;
       // Spaces in a command can matter; word-wrapping drops them at a row's end.
@@ -248,17 +252,15 @@ export class DenialsPane {
     return { header, rows, entries };
   }
 
-  /** `coveredBy` finds the selected approval that lets a row not yet approved through. */
-  private describe(group: DenialGroup, coveredBy: (group: DenialGroup) => Approval | undefined): { mark: string; label: string } {
+  /** `approvalFor` finds the selected approval that lets a row not yet approved through. */
+  private describe(group: DenialGroup, approvalFor: (group: DenialGroup) => Approval | undefined): { mark: string; label: string } {
     if (this.approved.has(group.key)) return { mark: `${GREEN} ✓ ${RESET}`, label: `${GREEN}${group.label}${RESET}` };
     if (this.policy.refusal) return { mark: " · ", label: group.label };
-    const own = this.selection.get(group.key);
-    // Another row's approval can cover one that has none of its own.
-    const approval = own ?? coveredBy(group);
+    const approval = approvalFor(group);
     if (!approval && group.blocked) return { mark: `${DIM} – ${RESET}`, label: `${DIM}${group.label} (${group.blocked})${RESET}` };
     if (!approval) return { mark: "[ ]", label: group.label };
     const wider = approvalLabel(approval) === group.label ? "" : ` → ${BOLD}${approvalLabel(approval)}${RESET}`;
-    return { mark: `${YELLOW}[${own ? "x" : "+"}]${RESET}`, label: `${YELLOW}${group.label}${RESET}${wider}` };
+    return { mark: `${YELLOW}[${this.selection.has(group.key) ? "x" : "+"}]${RESET}`, label: `${YELLOW}${group.label}${RESET}${wider}` };
   }
 }
 

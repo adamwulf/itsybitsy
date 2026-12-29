@@ -697,6 +697,8 @@ describe("RightPaneComponent", () => {
     rp.denials.cycle();
     expect(selected(rp)).toEqual(["write /opt/a"]);
     expect(shown(rp).join("\n")).toContain("2 selected for the next refresh");
+    // The read's row names what is approved for it.
+    expect(shown(rp).join("\n")).toContain("read /opt/a/b → write /opt/a");
     rp.denials.deselect(localDenialsKey(rp.agent!), [{ kind: "path", op: "write", path: "/opt/a" }]);
     expect(shown(rp).join("\n")).toContain("0 selected for the next refresh");
   });

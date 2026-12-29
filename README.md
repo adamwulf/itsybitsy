@@ -302,7 +302,7 @@ Press `?` in the dashboard for this list.
 | | `/` | Command palette: fuzzy search every dashboard command and its key, and run it; also the pane modes that have no key |
 | Panes | `p` / `n` / `←→` | Cycle right pane mode |
 | | `d` / `g` / `e` / `q` | Diff / status / errors / questions |
-| | `j` / `k` / `Space` / `Enter` | In the DENIALS pane (`p` / `n` to it, then `Tab` until its title is highlighted): move (`J` / `K`: to the last / first row) / select a denial (again to widen a command, or go up a folder) / approve the selection and refresh the agent's sandbox |
+| | `j` / `k` / `Space` / `Enter` | In the DENIALS pane (`p` / `n` to it, then `Tab` until its title is highlighted): move (`J` / `K`: to the last / first row) / select a denial (again to widen a command, or go up a folder) / approve the selection and refresh the agent's sandbox, after a confirmation |
 | | `[` / `]` | Resize split |
 | | `;` / `l` | Scroll up / down |
 | Actions | `s` / `E` | Send message (its **To:** field, Ctrl-A, picks this agent, all, local or remote agents) / cross-repo send |

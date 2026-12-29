@@ -34,7 +34,12 @@ export async function sharedCheckoutHead(repoPath: string, run: GitStatusRunner)
 /** The reference to use for reviews of the agent's branch or worktree. */
 export async function agentReviewBase(agent: Agent, run: GitStatusRunner, fullBranchRef = false): Promise<ReviewBase> {
   if (await hasSharedCheckoutManager(agent)) return sharedCheckoutHead(agent.repoPath, run);
-  const branch = agent.meta.manager ? `agent/${agent.meta.manager}` : await repoMergeBase(agent.repoPath);
+  if (!agent.meta.manager) {
+    const mergeBase = await repoMergeBase(agent.repoPath);
+    // The full name, so a tag named like the branch is not taken for it.
+    return { ref: `refs/heads/${mergeBase}`, label: mergeBase };
+  }
+  const branch = `agent/${agent.meta.manager}`;
   const ref = fullBranchRef ? `refs/heads/${branch}` : branch;
   return { ref, label: ref };
 }

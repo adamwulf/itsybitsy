@@ -93,12 +93,12 @@ import type { SidebarMode, SelectionSource } from "./sidebar";
 import { InfoPanelComponent } from "./info-panel";
 import { listTeams, getTeam } from "../teams";
 import type { Team } from "../teams";
-import type { DialogState, DialogViewport } from "./dialog-handler";
+import type { DialogState, DialogViewport, FuzzyDialog } from "./dialog-handler";
 import {
   DIALOG_WIDTH, MULTI_SELECT_WIDTH, dialogTitleMaxWidth,
   handleDialogInput, syncNewAgentMachine, renderTextareaBlock, buildFolderBrowserContent, buildMoveAgentContent, buildNewAgentFormContent,
   canSchedule, SEND_DELAYS_MINUTES,
-  buildSetupContent, buildPermissionsEditorContent, buildMultiSelectContent,
+  buildSetupContent, buildPermissionsEditorContent, buildMultiSelectContent, refilterFuzzyDialog,
 } from "./dialog-handler";
 import { renderSendTargetLines } from "./send-target";
 import type { PendingFanOut } from "./send-fanout";
@@ -3938,13 +3938,23 @@ export class DashboardComponent implements Component {
     if (agent?.meta.tmux_session) this.checkClientAttached(agent, true);
   }
 
+  /** The info panel's latest registry write, settled or not. */
+  private registryWrite: Promise<unknown> = Promise.resolve();
+
+  /** Run an info panel field's registry write after the one before it: each rewrites the whole file, so two at once would lose one. */
+  private saveRepoField(write: () => Promise<{ ok: boolean; message: string }>): Promise<{ ok: boolean; message: string }> {
+    const result = this.registryWrite.then(write).catch((err: Error) => ({ ok: false, message: err.message }));
+    this.registryWrite = result;
+    return result;
+  }
+
   /** Persist a new default-agent-type for the currently selected repo header. */
   private async persistDefaultAgentType(newType: string | null): Promise<void> {
     const repoPath = this.agentTree.selectedRepoPath;
     if (!repoPath) return;
     const repo = this.repos.find((r) => r.path === repoPath);
     if (!repo) return;
-    const result = await setRepoDefaultAgentType(repoPath, newType).catch((err: Error) => ({ ok: false, message: err.message }));
+    const result = await this.saveRepoField(() => setRepoDefaultAgentType(repoPath, newType));
     if (!result.ok) {
       this.setNotice(result.message, "error");
       return;
@@ -3963,7 +3973,7 @@ export class DashboardComponent implements Component {
     const repo = this.repos.find((r) => r.path === repoPath);
     if (!repo) return;
     const saved = branch === DEFAULT_MERGE_BASE ? null : branch;
-    const result = await setRepoMergeBase(repoPath, saved).catch((err: Error) => ({ ok: false, message: err.message }));
+    const result = await this.saveRepoField(() => setRepoMergeBase(repoPath, saved));
     if (!result.ok) {
       this.setNotice(result.message, "error");
       return;
@@ -3982,39 +3992,48 @@ export class DashboardComponent implements Component {
   private async openMergeBasePicker(): Promise<void> {
     const repoPath = this.agentTree.selectedRepoPath;
     if (!repoPath) return;
-    let branches: string[];
+    const current = this.infoPanel.repoMergeBase;
+    // Open before git answers, so the next keys go to the picker and not to the dashboard.
+    const dialog: FuzzyDialog = {
+      type: "fuzzy",
+      prompt: "Merge base branch (loading…):",
+      query: "",
+      allItems: [],
+      filteredIndices: [],
+      filteredItems: [],
+      selectedIndex: 0,
+      onSelect: (index) => {
+        this.closeDialog();
+        void this.persistMergeBase(repoPath, dialog.allItems[index]!);
+      },
+    };
+    this.showDialog(dialog);
+    let branches: string[] = [];
+    let problem = "No branches to choose from";
     try {
       branches = await listMergeBaseChoices(repoPath, cmd => gitStatusSpawnCtx.run(cmd));
     } catch (err) {
-      this.setNotice(`Could not list branches: ${err instanceof Error ? err.message : String(err)}`, "error");
-      return;
+      problem = `Could not list branches: ${err instanceof Error ? err.message : String(err)}`;
     }
-    // The list took a moment: another dialog or row may be up by now.
-    if (this.dialog || this.agentTree.selectedRepoPath !== repoPath) return;
+    // The user closed the picker meanwhile.
+    if (this.dialog !== dialog) return;
     if (branches.length === 0) {
-      this.setNotice("No branches to choose from", "error");
+      this.closeDialog();
+      this.setNotice(problem, "error");
       return;
     }
-    this.showDialog({
-      type: "fuzzy",
-      prompt: "Merge base branch:",
-      query: "",
-      allItems: branches,
-      filteredIndices: branches.map((_, i) => i),
-      filteredItems: [...branches],
-      selectedIndex: Math.max(0, branches.indexOf(this.infoPanel.repoMergeBase)),
-      onSelect: (index) => {
-        this.closeDialog();
-        void this.persistMergeBase(repoPath, branches[index]!);
-      },
-    });
+    dialog.prompt = "Merge base branch:";
+    dialog.allItems = branches;
+    refilterFuzzyDialog(dialog);
+    if (dialog.query === "") dialog.selectedIndex = Math.max(0, branches.indexOf(current));
+    this.tui?.requestRender();
   }
 
   /** Save notes for a repo to the registry and update the in-memory copy. */
   private async persistNotes(repoPath: string, notes: string): Promise<void> {
     const repo = this.repos.find((r) => r.path === repoPath);
     if (!repo) return;
-    const result = await setRepoNotes(repoPath, notes).catch((err: Error) => ({ ok: false, message: err.message }));
+    const result = await this.saveRepoField(() => setRepoNotes(repoPath, notes));
     if (!result.ok) {
       this.setNotice(result.message, "error");
       return;

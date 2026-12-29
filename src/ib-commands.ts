@@ -753,7 +753,7 @@ fi
 
 echo ""
 echo "Agent session complete. Branch: $(git branch --show-current)"
-echo "To merge this work: git checkout main && git merge $(git branch --show-current)"
+echo "To merge this work, run in the repo: ib merge $(basename "$(dirname "$0")")"
 echo ""
 `;
   await Bun.write(exitScript, exitCheckContent);
@@ -3914,10 +3914,10 @@ export async function mergeCheckAgent(agent: Agent, options?: {
         target = sharedHead;
       } else {
         const mergeBase = await repoMergeBase(agent.repoPath);
-        if (await firstLocalBranch([mergeBase], ["-C", agent.repoPath], run) === null) {
+        if (await firstLocalBranch([mergeBase], agent.repoPath, run) === null) {
           return { ok: false as const, stderr: `Merge base branch '${mergeBase}' not found` };
         }
-        target = { ref: mergeBase, label: mergeBase };
+        target = { ref: `refs/heads/${mergeBase}`, label: mergeBase };
       }
       const branchRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", `refs/heads/${branchName}`]);
       if (branchRef.exitCode !== 0) {
@@ -4351,10 +4351,8 @@ export async function mergeAgent(
       }
       const targetCheckedOut = targetBranch !== "";
       if (!targetBranch) {
-        // This runs in the caller's cwd; a brokered merge names it.
-        const inCallerCwd = brokered ? ["-C", brokered.cwd] : [];
         const candidates = mergeBaseCandidates(await configuredMergeBase(agent.repoPath));
-        const found = await firstLocalBranch(candidates, inCallerCwd, cmd => mergeSpawnCtx.run(cmd));
+        const found = await firstLocalBranch(candidates, targetDir, cmd => mergeSpawnCtx.run(cmd));
         if (found === null) {
           return { ok: false as const, stderr: `Could not determine target branch (detached HEAD with no ${candidates.join("/")})` };
         }
@@ -9737,9 +9735,10 @@ export async function diffAgent(agent: Agent, opts?: DiffStatusOptions & { stat?
 export async function diffCwd(opts?: { stat?: boolean }): Promise<IbCommandResult> {
   const cwd = process.cwd();
 
-  // The registered checkout's setting wins over origin's default branch.
-  const topLevel = await diffStatusSpawnCtx.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"]);
-  let baseBranch = topLevel.exitCode === 0 && topLevel.stdout ? await configuredMergeBase(topLevel.stdout) : null;
+  // The setting wins over origin's default branch. The repo is registered by
+  // its main checkout, which a linked worktree is not in.
+  const repoRoot = await resolveGitRoot(cwd);
+  let baseBranch = repoRoot === null ? null : await configuredMergeBase(repoRoot);
   if (baseBranch === null) {
     const symbolicRef = await diffStatusSpawnCtx.run(["git", "-C", cwd, "symbolic-ref", "refs/remotes/origin/HEAD"]);
     baseBranch = (symbolicRef.exitCode === 0 && symbolicRef.stdout.replace("refs/remotes/origin/", "")) || DEFAULT_MERGE_BASE;
@@ -9753,7 +9752,7 @@ export async function diffCwd(opts?: { stat?: boolean }): Promise<IbCommandResul
   const currentBranch = headRef.stdout;
 
   // Find merge-base
-  const mergeBase = await diffStatusSpawnCtx.run(["git", "-C", cwd, "merge-base", baseBranch, currentBranch]);
+  const mergeBase = await diffStatusSpawnCtx.run(["git", "-C", cwd, "merge-base", `refs/heads/${baseBranch}`, currentBranch]);
   if (mergeBase.exitCode !== 0) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Failed to find merge-base between ${baseBranch} and ${currentBranch}: ${mergeBase.stderr}` };
   }
@@ -9788,6 +9787,10 @@ export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promi
 
   // Get merge-base
   const mb = "ref" in base ? await run(["git", "-C", worktreePath, "merge-base", base.ref, agentBranch]) : null;
+  // A merge base branch the user set is never passed over in silence (SPEC §3.8).
+  if (mb?.exitCode && "label" in base && !agent.meta.manager && await configuredMergeBase(agent.repoPath) !== null) {
+    return { ok: false, exitCode: 1, stdout: "", stderr: `Failed to find merge-base between ${base.label} and ${agentBranch}: ${mb.stderr}` };
+  }
   if (mb?.exitCode === 0 && mb.stdout && "label" in base) {
     // Commits
     const log = await run(["git", "-C", worktreePath, "log", "--oneline", `${mb.stdout}..${agentBranch}`]);
@@ -10744,7 +10747,7 @@ async function mainBranchAndRemotes(
   repoPath: string,
 ): Promise<{ ok: true; branch: string; remotes: string[] } | { ok: false; result: IbCommandResult }> {
   const candidates = mergeBaseCandidates(await configuredMergeBase(repoPath));
-  const branch = await firstLocalBranch(candidates, ["-C", repoPath], cmd => ctx.run(cmd));
+  const branch = await firstLocalBranch(candidates, repoPath, cmd => ctx.run(cmd));
   if (branch === null) {
     return { ok: false, result: { ok: false, exitCode: 1, stdout: "", stderr: `No ${candidates.map(name => `'${name}'`).join(" or ")} branch in ${repoPath}` } };
   }

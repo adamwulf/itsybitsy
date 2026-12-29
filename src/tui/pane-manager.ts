@@ -560,6 +560,14 @@ export class RightPaneComponent implements Component {
     return Math.max(0, this.content.length - height);
   }
 
+  /** The selected repo's merge base hash. A name longer than `Main` gets its own row, so the hash is not cut. */
+  private repoHashRows(): string[] {
+    if (!this.repoMainHead) return [];
+    const name = mergeBaseHashLabel(this.repoMergeBase);
+    const label = `${DIM}${name}:${RESET}`;
+    return name.length > "Main".length ? [label, this.repoMainHead] : [`${label} ${this.repoMainHead}`];
+  }
+
   private buildRepoSummary(): string[] {
     const { repoName, repoPath } = this.selectedRepo!;
     const repoAgents = this.allAgents.filter(
@@ -577,7 +585,7 @@ export class RightPaneComponent implements Component {
       const encodedPath = repoPath.replace(/%/g, "%25").replace(/ /g, "%20").replace(/#/g, "%23").replace(/\?/g, "%3F");
       const hyperlink = `\x1b]8;;file://${encodedPath}\x07${repoPath}\x1b]8;;\x07`;
       lines.push(`${DIM}Path:${RESET} ${hyperlink}`);
-      if (this.repoMainHead) lines.push(`${DIM}${mergeBaseHashLabel(this.repoMergeBase)}:${RESET} ${this.repoMainHead}`);
+      lines.push(...this.repoHashRows());
       lines.push("");
     }
     lines.push(`${BOLD}Agents: ${repoAgents.length}${RESET}`);
@@ -678,7 +686,7 @@ export class RightPaneComponent implements Component {
           const encodedPath = repoPath.replace(/%/g, "%25").replace(/ /g, "%20").replace(/#/g, "%23").replace(/\?/g, "%3F");
           const hyperlink = `\x1b]8;;file://${encodedPath}\x07${repoPath}\x1b]8;;\x07`;
           this.content.push(`${DIM}Path:${RESET} ${hyperlink}`);
-          if (this.repoMainHead) this.content.push(`${DIM}${mergeBaseHashLabel(this.repoMergeBase)}:${RESET} ${this.repoMainHead}`);
+          this.content.push(...this.repoHashRows());
           this.content.push("");
         }
         const repoAgents = this.allAgents.filter(

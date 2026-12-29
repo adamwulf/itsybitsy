@@ -176,10 +176,10 @@ async function capture(git: BoundedGit, agent: Agent, base: AgentDiffBase, patch
     if (same.exitCode === 0) throw new Error(EMPTY_DIFF);
   }
   const sharedHead = manager?.ref === SHARED_CHECKOUT_DIFF_REF ? manager.tip : null;
-  const target = sharedHead ?? await repoMergeBase(agent.repoPath);
-  const mergeBase = await run(["merge-base", "HEAD", target]);
+  const branch = await repoMergeBase(agent.repoPath);
+  const mergeBase = await run(["merge-base", "HEAD", sharedHead ?? `refs/heads/${branch}`]);
   if (mergeBase.exitCode !== 0 || !COMMIT_ID.test(mergeBase.stdout)) {
-    throw new Error(`Could not determine merge-base with ${sharedHead ? SHARED_CHECKOUT_HEAD_LABEL : target}`);
+    throw new Error(`Could not determine merge-base with ${sharedHead ? SHARED_CHECKOUT_HEAD_LABEL : branch}`);
   }
   const worktree = await patch([mergeBase.stdout], "Agent diff exceeds 64 MiB");
   if (!manager) {

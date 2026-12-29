@@ -997,17 +997,22 @@ function handleSetupConfigTab(
 
 // --- Fuzzy dialog ---
 
+export type FuzzyDialog = Extract<NonNullable<DialogState>, { type: "fuzzy" }>;
+
+/** Match the items against the query again, after either changed, and select the first match. */
+export function refilterFuzzyDialog(d: FuzzyDialog): void {
+  const indices = fuzzyFilterIndices(d.searchItems ?? d.allItems, d.query);
+  d.filteredIndices = indices;
+  d.filteredItems = indices.map((i) => d.allItems[i]!);
+  d.selectedIndex = 0;
+}
+
 function handleFuzzyDialog(
   ctx: DialogCtx,
-  d: Extract<NonNullable<DialogState>, { type: "fuzzy" }>,
+  d: FuzzyDialog,
   data: string
 ): boolean {
-  const refilter = () => {
-    const indices = fuzzyFilterIndices(d.searchItems ?? d.allItems, d.query);
-    d.filteredIndices = indices;
-    d.filteredItems = indices.map((i) => d.allItems[i]!);
-    d.selectedIndex = 0;
-  };
+  const refilter = () => refilterFuzzyDialog(d);
   if (matchesKey(data, Key.enter)) {
     if (d.filteredItems.length > 0) {
       const originalIndex = d.filteredIndices[d.selectedIndex] ?? 0;

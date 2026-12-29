@@ -92,10 +92,14 @@ describe("the setting", () => {
   });
 
   test("the choices are the repo's branches, newest first, without the agents' own", async () => {
-    await setUpRepo();
-    await git(repo, "branch", "feature/login", "main");
+    await git(repo, "init", "-q", "--template=");
+    await appendFile(join(repo, ".git", "config"), IDENTITY);
+    for (const [index, branch] of ["main", "feature/login", "muse", "agent/worker"].entries()) {
+      await git(repo, "checkout", "-q", "--orphan", branch);
+      await Bun.$`git commit -q --allow-empty -m ${branch}`.cwd(repo).env({ ...process.env, GIT_COMMITTER_DATE: `${2001 + index}-01-01T00:00:00Z` }).quiet();
+    }
     const run = async (cmd: string[]) => ({ stdout: await git(repo, ...cmd.slice(1)), stderr: "", exitCode: 0 });
-    expect((await listMergeBaseChoices(repo, run)).toSorted()).toEqual(["feature/login", "main", "muse"]);
+    expect(await listMergeBaseChoices(repo, run)).toEqual(["muse", "feature/login", "main"]);
     await expect(listMergeBaseChoices(repo, async () => ({ stdout: "", stderr: "fatal: no repo", exitCode: 128 }))).rejects.toThrow("fatal: no repo");
   });
 });
@@ -112,10 +116,23 @@ test("merge-check, status and diff compare the agent with the branch set, and wi
   expect((await diffAgent(agent(), { stat: true })).stdout).toContain("2 files changed");
 });
 
+test("a tag named like the branch set is not taken for it", async () => {
+  await setUpRepo();
+  await git(repo, "tag", "muse", "main");
+  expect((await mergeCheckAgent(agent())).stdout).toContain("Merge check passed: 1 commit(s)");
+  expect((await statusAgent(agent())).stdout).toContain("Commits (1) vs muse");
+  const fork = await git(repo, "rev-parse", "refs/heads/muse");
+  expect((await worktreeDiff(agent())).ref).toBe(fork);
+  expect((await captureAgentDiff([agent()], "app", "worker", "main")).base).toBe(fork);
+});
+
 test("a branch set that is gone fails by name instead of falling back to main", async () => {
   await setUpRepo();
   await setRepoMergeBase(repo, "gone");
   expect(await mergeCheckAgent(agent())).toMatchObject({ ok: false, stderr: "Merge base branch 'gone' not found" });
+  const status = await statusAgent(agent());
+  expect(status.ok).toBe(false);
+  expect(status.stderr).toStartWith("Failed to find merge-base between gone and agent/worker: ");
   expect(await pushRepo(repo)).toMatchObject({ ok: false, stderr: `No 'gone' branch in ${repo}` });
   expect(await pullRepo(repo)).toMatchObject({ ok: false, stderr: `No 'gone' branch in ${repo}` });
   await git(repo, "switch", "-q", "--detach");
@@ -167,8 +184,9 @@ test("with muse set, a checkout on main still merges into main, without pulling 
 test("a merge from a detached HEAD targets the branch set", async () => {
   await setUpRepo();
   await git(repo, "switch", "-q", "--detach");
-  // The target is looked up in the caller's directory, which a brokered merge names.
-  const result = await mergeAgent(agent(), repo, { keep: true, _brokeredCaller: { cwd: repo } });
+  // ib watch merges from its own directory, another repo's.
+  expect(process.cwd()).not.toStartWith(root);
+  const result = await mergeAgent(agent(), repo, { keep: true });
   expect(result.stdout).toMatch(/^Merged agent worker into muse at /);
 });
 
@@ -191,11 +209,15 @@ test("ib diff outside an agent, the o key and a paired machine's o diff from the
 
   await git(repo, "switch", "-qc", "topic");
   await commit(repo, "topic.txt");
-  const cwd = spyOn(process, "cwd").mockReturnValue(repo);
-  try {
-    expect((await diffCwd({ stat: true })).stdout).toContain("1 file changed");
-  } finally {
-    cwd.mockRestore();
+  const linked = join(root, "linked");
+  await git(repo, "worktree", "add", "-q", "--detach", linked, "topic");
+  for (const dir of [repo, linked]) {
+    const cwd = spyOn(process, "cwd").mockReturnValue(dir);
+    try {
+      expect((await diffCwd({ stat: true })).stdout).toContain("1 file changed");
+    } finally {
+      cwd.mockRestore();
+    }
   }
 });
 

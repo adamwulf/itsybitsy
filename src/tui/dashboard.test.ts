@@ -10221,7 +10221,7 @@ describe("Git Status commit count (§11.4)", () => {
       if (cmd.includes("rev-list")) {
         const range = cmd[cmd.length - 1]!;
         if (cmd[2]!.startsWith("/tmp/repo-git-count/")) ranges.push(range);
-        return makeSpawnResult(0, range.startsWith("main..") ? "5\n" : "3\n");
+        return makeSpawnResult(0, range.startsWith("refs/heads/main..") ? "5\n" : "3\n");
       }
       if (cmd.includes("rev-parse")) return makeSpawnResult(0, "abc1234\n");
       return makeSpawnResult(0, "");
@@ -10306,7 +10306,7 @@ describe("Git Status commit count (§11.4)", () => {
       timeoutMs: WAIT_TIMEOUT_MS,
       message: "the commit count against main",
     });
-    expect(ranges).toEqual(["main..HEAD"]);
+    expect(ranges).toEqual(["refs/heads/main..HEAD"]);
   });
 
   test("a selection change clears the count, then probes the new agent", async () => {
@@ -10333,7 +10333,7 @@ describe("Git Status commit count (§11.4)", () => {
       timeoutMs: WAIT_TIMEOUT_MS,
       message: "the second agent's commit count",
     });
-    expect(ranges).toEqual(["main..HEAD", "agent/agent-mgr..HEAD"]);
+    expect(ranges).toEqual(["refs/heads/main..HEAD", "agent/agent-mgr..HEAD"]);
   });
 });
 
@@ -19536,13 +19536,20 @@ describe("Merge Base field (§3.8)", () => {
     await rm(home, { recursive: true, force: true });
   });
 
-  const saved = async () => (await Bun.file(join(home, ".itsybitsy", "repos.json")).json()).repos[0].mergeBase;
+  const registry = () => join(home, ".itsybitsy", "repos.json");
+  const entry = async () => (await Bun.file(registry()).json()).repos[0];
+  const saved = async () => (await entry()).mergeBase;
+  const listed = (dashboard: DashboardComponent) =>
+    waitFor(() => assertDialog(dashboard.dialog, "fuzzy").allItems.length > 0, { message: "the branches" });
   const panel = (dashboard: DashboardComponent) => stripAnsi(dashboard.infoPanel.render(120).join("\n"));
 
-  /** The repo header selected, its Merge Base field focused. `branches` is what git lists, or its failure. */
-  function focusField(branches: string[] | null): DashboardComponent {
+  /** The repo header selected, its Merge Base field focused. `branches` is what git lists once `answer` settles, or its failure. */
+  function focusField(branches: string[] | null, answer: Promise<void> = Promise.resolve()): DashboardComponent {
     gitStatusSpawnCtx.set((cmd: string[]) => {
-      if (cmd.includes("for-each-ref")) return branches === null ? makeSpawnResult(128, "", "fatal: not a git repository") : makeSpawnResult(0, branches.join("\n"));
+      if (cmd.includes("for-each-ref")) {
+        const result = branches === null ? makeSpawnResult(128, "", "fatal: not a git repository") : makeSpawnResult(0, branches.join("\n"));
+        return { ...result, exited: answer.then(() => result.exited) };
+      }
       if (cmd.includes("refs/heads/main^{commit}")) return makeSpawnResult(0, MAIN);
       return cmd.includes("refs/heads/muse^{commit}") ? makeSpawnResult(0, MUSE) : makeSpawnResult(1);
     });
@@ -19564,8 +19571,9 @@ describe("Merge Base field (§3.8)", () => {
     await waitFor(() => dashboard.infoPanel.repoMainHead === MAIN, { message: "main's hash" });
 
     dashboard.handleInput(" ");
-    await waitFor(() => dashboard.dialog !== null, { message: "the branch picker" });
+    await listed(dashboard);
     const picker = assertDialog(dashboard.dialog, "fuzzy");
+    expect(picker.prompt).toBe("Merge base branch:");
     expect(picker.allItems).toEqual(["feature", "muse", "main"]);
     expect(picker.selectedIndex).toBe(2); // the branch in use
     for (const key of "muse") dashboard.handleInput(key);
@@ -19589,7 +19597,7 @@ describe("Merge Base field (§3.8)", () => {
   test("Enter opens it too; Escape changes nothing; a git failure is a notice", async () => {
     const dashboard = focusField(["muse", "main"]);
     dashboard.handleInput("\r");
-    await waitFor(() => dashboard.dialog !== null, { message: "the branch picker" });
+    await listed(dashboard);
     dashboard.handleInput("\x1b");
     expect(dashboard.dialog).toBeNull();
     expect(dashboard.infoPanel.repoMergeBase).toBe("main");
@@ -19599,6 +19607,74 @@ describe("Merge Base field (§3.8)", () => {
     failing.handleInput(" ");
     await waitFor(() => failing.notice === "Could not list branches: fatal: not a git repository", { message: "the notice" });
     expect(failing.dialog).toBeNull();
+  });
+
+  test("the picker takes the keys typed before git answers, and an answer after Escape opens and says nothing", async () => {
+    const answer = Promise.withResolvers<void>();
+    const dashboard = focusField(["feature", "muse", "main"], answer.promise);
+    dashboard.handleInput(" ");
+    const picker = assertDialog(dashboard.dialog, "fuzzy");
+    expect(picker.prompt).toContain("loading");
+    dashboard.handleInput("\r"); // nothing to choose yet
+    for (const key of "mus") dashboard.handleInput(key);
+    expect(dashboard.dialog).toBe(picker);
+    answer.resolve();
+    await listed(dashboard);
+    expect(picker.filteredItems).toEqual(["muse"]);
+    dashboard.handleInput("\r");
+    await waitFor(async () => await saved() === "muse", { message: "muse to be saved" });
+
+    for (const branches of [["muse", "main"], null]) {
+      const late = Promise.withResolvers<void>();
+      const closed = focusField(branches, late.promise);
+      closed.handleInput(" ");
+      closed.handleInput("\x1b");
+      closed.handleInput("\t");
+      late.resolve();
+      await Bun.sleep(20);
+      expect(closed.dialog).toBeNull();
+      expect(closed.notice ?? "").not.toContain("Could not list branches");
+      expect(closed.infoPanel.subField).toBe("notes");
+    }
+  });
+
+  test("choosing main stores no setting, and a failed save is a notice that changes nothing", async () => {
+    await Bun.write(registry(), JSON.stringify({ repos: [{ path: PATH, name: "test", mergeBase: "muse" }] }));
+    const dashboard = focusField(["muse", "main"]);
+    const choose = async (branch: string) => {
+      dashboard.handleInput(" ");
+      await listed(dashboard);
+      for (const key of branch) dashboard.handleInput(key);
+      dashboard.handleInput("\r");
+    };
+    await choose("main");
+    await waitFor(async () => await saved() === undefined, { message: "the setting to be cleared" });
+
+    await Bun.write(registry(), "{");
+    await choose("muse");
+    await waitFor(() => (dashboard.notice ?? "").includes("Cannot read repo registry"), { message: "the notice" });
+    expect(dashboard.infoPanel.repoMergeBase).toBe("main");
+    expect(await Bun.file(registry()).text()).toBe("{");
+  });
+
+  test("notes saved on the way out and a reset right after are both kept", async () => {
+    await Bun.write(registry(), JSON.stringify({ repos: [{ path: PATH, name: "test", mergeBase: "muse" }] }));
+    const dashboard = focusField(["muse", "main"]);
+    dashboard.handleInput("\t"); // → notes
+    for (const key of "hello") dashboard.handleInput(key);
+    dashboard.handleInput("\x1b[Z"); // saves them, → merge base
+    dashboard.handleInput("\x7f");
+    await waitFor(async () => await saved() === undefined, { message: "the setting to be cleared" });
+    expect(await entry()).toEqual({ path: PATH, name: "test", notes: "hello" });
+  });
+
+  test("the repo pane never cuts the hash of a branch with a long name", () => {
+    const pane = new RightPaneComponent();
+    Object.assign(pane, { mode: "REPO", selectedRepo: { repoName: "test", repoPath: PATH }, repoMainHead: MUSE, repoMergeBase: "release/2026.12", displayHeight: 20 });
+    pane.updateContent();
+    const rows = pane.render(46).map(row => stripAnsi(row).trim());
+    expect(rows).toContain("release/2026.12:");
+    expect(rows).toContain(MUSE);
   });
 
   test("Tab goes default type → merge base → notes, and Shift-Tab back", () => {

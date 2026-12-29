@@ -40,10 +40,10 @@ export function mergeBaseHashLabel(branch: string): string {
   return branch === DEFAULT_MERGE_BASE ? "Main" : branch;
 }
 
-/** The first of `candidates` that is a local branch, or null. `gitDir` is git's `-C <dir>`, or empty for the current directory. */
-export async function firstLocalBranch(candidates: string[], gitDir: string[], run: GitRunner): Promise<string | null> {
+/** The first of `candidates` that is a local branch of the repo at `dir`, or null. */
+export async function firstLocalBranch(candidates: string[], dir: string, run: GitRunner): Promise<string | null> {
   for (const branch of candidates) {
-    if ((await run(["git", ...gitDir, "show-ref", "--verify", `refs/heads/${branch}`])).exitCode === 0) return branch;
+    if ((await run(["git", "-C", dir, "show-ref", "--verify", `refs/heads/${branch}`])).exitCode === 0) return branch;
   }
   return null;
 }

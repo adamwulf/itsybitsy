@@ -347,7 +347,7 @@ export function worktreeDiff(
     } else {
       const branch = await repoMergeBase(agent.repoPath);
       label = `merge-base with ${branch}`;
-      const base = await Bun.$`git merge-base HEAD ${branch}`.cwd(cwd).quiet().nothrow();
+      const base = await Bun.$`git merge-base HEAD ${`refs/heads/${branch}`}`.cwd(cwd).quiet().nothrow();
       if (base.exitCode) throw new Error(`Could not determine ${label}`);
       ref = base.text().trim();
     }

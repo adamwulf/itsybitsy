@@ -7285,11 +7285,14 @@ describe("input field integration", () => {
       const dashboard = denialsDashboard();
       withTerminalSize(160, 30, () => {
         const cursor = () => stripAnsi(dashboard.render(160).join("\n")).split("\n").find(row => row.includes("▸ ["));
+        const footer = () => stripAnsi(dashboard.render(160).join("\n"));
         dashboard.handleInput("J");
         expect(cursor()).toContain("Bash(make)");
         dashboard.handleInput("K");
         expect(cursor()).toContain("Bash(git pull)");
+        expect(footer()).toContain("J/K: last/first");
         dashboard.focusManager.setFocus("agent-tree");
+        expect(footer()).toContain("J/K: repo");
         const moveToRepo = spyOn(dashboard.agentTree, "moveToRepo");
         dashboard.handleInput("J");
         expect(moveToRepo).toHaveBeenCalledWith(1);
@@ -7314,6 +7317,18 @@ describe("input field integration", () => {
       });
     });
 
+    test("with no agent in a split mode, the mode's title highlights only for its own stop", () => {
+      const dashboard = makeDashboard();
+      withTerminalSize(160, 30, () => {
+        const highlighted = (focus: "active-agent" | "right-pane") => {
+          dashboard.focusManager.setFocus(focus);
+          return dashboard.render(160).join("\n").includes(`${REVERSE}${BOLD} AGENT LOG ${RESET}`);
+        };
+        expect(highlighted("right-pane")).toBe(true);
+        expect(highlighted("active-agent")).toBe(false);
+      });
+    });
+
     test("the dialog lists first, and labels, a path that opens the whole home folder", () => {
       setUserHome("/opt/me");
       try {
@@ -7326,7 +7341,7 @@ describe("input field integration", () => {
         for (let i = 0; i < 11; i++) for (const key of [" ", "j"]) dashboard.handleInput(key);
         for (const key of [" ", " ", "\r"]) dashboard.handleInput(key);
         const lines = assertDialog(dashboard.dialog!, "confirm").prompt.split("\n");
-        expect(lines[2]).toBe("  read /opt/me (your whole home folder)");
+        expect(lines[2]).toBe("  your whole home folder: read /opt/me");
         expect(lines.at(-1)).toContain("and 2 more");
       } finally {
         resetUserHome();
@@ -14509,6 +14524,17 @@ describe("Unified peer repos in the Agents tree", () => {
     expect(dashboard.infoPanel.render(60).map(stripAnsi).join("\n")).toContain("Machine: Laptop C · offline");
   });
 
+  test("TREE is one Tab stop on a remote-only header too", () => {
+    const { dashboard } = setup();
+    selectByKey(dashboard, repoKey("itsybitsy"));
+    dashboard.jumpToMode("TREE");
+    dashboard.focusManager.setFocus("info");
+    dashboard.handleInput("\t");
+    expect(dashboard.focus).toBe("right-pane");
+    dashboard.handleInput("\t");
+    expect(dashboard.focus).toBe("agent-tree");
+  });
+
   test("on a remote row no local path runs: no tmux setAgent, no git probe, no right-pane loader", async () => {
     const { dashboard } = setup();
     // Let the local agent's first git probe finish before recording.
@@ -17611,7 +17637,7 @@ describe("Unified peer repos in the Agents tree", () => {
     const worker = dashboard.agentTree.selectedRemote!;
     if (worker.kind !== "remote-agent") throw new Error("expected a remote agent");
     const repoCoordinator = remoteAgentHandle(dashboard, { ...worker, remote: { ...worker.remote, agentType: "repo-coordinator" } });
-    expect(footerHints("agent", (action) => footerShows(dashboard, repoCoordinator, action), { pendingQuestions: 0, hasResolvableWarnings: true })).toEqual([
+    expect(footerHints("agent", (action) => footerShows(dashboard, repoCoordinator, action), { pendingQuestions: 0, hasResolvableWarnings: true, denialsFocused: false })).toEqual([
       ["j/k: select", "J/K: repo", ";/l: scroll", "p/n: pane", "q: questions", "s: send"],
       ["@: jump", "/: commands", "a: new agent", "?: help", "h: setup"],
     ]);
@@ -19216,6 +19242,8 @@ describe("footer and palette regressions (plan Phase 6)", () => {
       "kill orphaned tmux session (in ERRORS) — Enter",
       "select denial to approve / widen it (in DENIALS) — Space",
       "approve selected denials and refresh sandbox (in DENIALS) — Enter",
+      "go to last denial (in DENIALS) — J",
+      "go to first denial (in DENIALS) — K",
       "send message — s",
       "cross-repo send — E",
       "merge agent — m",

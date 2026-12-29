@@ -237,6 +237,23 @@ export function withApprovals(approvals: readonly Approval[], policy: AgentPolic
   };
 }
 
+/** Whether approving `wide` approves all of `approval`: the same one, or a read at or below a path for writing. */
+export function covers(wide: Approval, approval: Approval): boolean {
+  if (wide.kind === "path" && approval.kind === "path" && wide.op === "write" && approval.op === "read") {
+    return `${canonicalizeSandboxPath(approval.path)}/`.startsWith(`${canonicalizeSandboxPath(wide.path)}/`);
+  }
+  return JSON.stringify(wide) === JSON.stringify(approval);
+}
+
+/**
+ * `approvals` without those another one covers. A read left below a path for
+ * writing would, as the more specific entry, keep its own path read-only.
+ */
+export function mergedApprovals(approvals: readonly Approval[]): Approval[] {
+  return approvals.reduce<Approval[]>((merged, approval) => merged.some(wide => covers(wide, approval)) ? merged
+    : [...merged.filter(other => !covers(approval, other)), approval], []);
+}
+
 /**
  * `approval` for the nearest folder above its path, down to a path of one
  * element, whose grant would let the group's denied path through; undefined

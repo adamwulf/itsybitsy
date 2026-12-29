@@ -475,6 +475,7 @@ class StatusBarComponent implements Component {
    */
   hintFilter: () => (action: KeyAction) => boolean = () => () => true;
   hasResolvableWarnings = false;
+  denialsFocused = false;
 
   invalidate(): void {}
 
@@ -2243,9 +2244,9 @@ export class DashboardComponent implements Component {
 
   /** Whether one pane fills the main area: TREE, a full-width mode or a repo's scheduled messages. */
   private get onePaneVisible(): boolean {
-    const { mode } = this.rightPane;
-    return this.rightPaneVisible && (mode === "TREE" || FULL_WIDTH_MODES.has(mode)
-      || (mode === "SCHEDULED MESSAGES" && this.rightPane.selectedRepo !== null));
+    const { mode, selectedRepo } = this.rightPane;
+    return this.expandedAgentsTreeVisible
+      || (this.rightPaneVisible && (FULL_WIDTH_MODES.has(mode) || (mode === "SCHEDULED MESSAGES" && selectedRepo !== null)));
   }
 
   /** Whether TREE draws the Agents tree in the main area; the sidebar then hides its own. */
@@ -4361,15 +4362,9 @@ export class DashboardComponent implements Component {
    * navigateRow and does NOT touch activeSelectionSource (it's a right-pane
    * question selector, not a sidebar-tree navigation).
    *
-   * `J` / `K`: the next or previous repo (team anchor in the Teams tree), or
-   * the last or first row of a focused DENIALS list.
+   * `J` / `K`: the next or previous repo (team anchor in the Teams tree).
    */
   navigateRepo(delta: 1 | -1): void {
-    if (this.denialsFocused) {
-      this.rightPane.moveDenialCursor(delta * Infinity);
-      this.tui?.requestRender();
-      return;
-    }
     const navigatesTeams = this.visibleNavigationTree === "teams-tree";
     if (navigatesTeams) {
       this.teamsTree.navigateAnchor(delta);
@@ -4472,6 +4467,12 @@ export class DashboardComponent implements Component {
   /** DENIALS is on screen and focused: j/k move in its list, Space selects and Enter confirms. */
   get denialsFocused(): boolean {
     return this.rightPane.mode === "DENIALS" && this.focus === "right-pane" && this.rightPaneVisible;
+  }
+
+  /** `J` / `K` in a focused DENIALS: its last or first row. */
+  jumpDenials(end: "last" | "first"): void {
+    this.rightPane.moveDenialCursor(end === "last" ? Infinity : -Infinity);
+    this.tui?.requestRender();
   }
 
   private get scheduledMessagesFocused(): boolean {
@@ -4689,7 +4690,7 @@ export class DashboardComponent implements Component {
     const repoSchedule = this.rightPane.mode === "SCHEDULED MESSAGES" && this.rightPane.selectedRepo !== null;
     const isFullWidth = remoteCoordinator !== null || (!remoteView && (isCoordinatorView || repoSchedule || FULL_WIDTH_MODES.has(this.rightPane.mode)));
     this.rightPane.scheduledFocused = this.scheduledMessagesFocused;
-    this.rightPane.denials.focused = this.denialsFocused;
+    this.rightPane.denials.focused = this.statusBar.denialsFocused = this.denialsFocused;
 
     // Header. Its alert shows a remote diff's pull (leadingPending), the
     // transient notice, then each peer transfer in flight (SPEC §20.5), then
@@ -5126,8 +5127,7 @@ export class DashboardComponent implements Component {
     const fixedChars = leftPad + leftTitle.length + rightTitle.length + rightPad;
     const fillCount = Math.max(1, mainWidth - fixedChars);
     // One pane, so one title: both names highlight together.
-    const titleStyle = leftFocused || rightFocused ? `${REVERSE}${BOLD}` : BOLD;
-    const sep = `${leftDashColor}${"─".repeat(leftPad)}${RESET}${titleStyle}${leftTitle}${rightTitle}${RESET}${leftDashColor}${"─".repeat(fillCount)}${RESET}${rightDashColor}${"─".repeat(rightPad)}${RESET}`;
+    const sep = `${leftDashColor}${"─".repeat(leftPad)}${RESET}${rightTitleStyle}${leftTitle}${rightTitle}${RESET}${leftDashColor}${"─".repeat(fillCount)}${RESET}${rightDashColor}${"─".repeat(rightPad)}${RESET}`;
     return truncateToWidth(sep, mainWidth, "");
   }
 

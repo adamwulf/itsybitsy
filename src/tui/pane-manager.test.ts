@@ -17,7 +17,7 @@ import { closeOsc8, OSC8_OPEN, OSC8_CLOSE } from "../hyperlinks";
 import { stripAnsi } from "../parse-state";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import { parseDenials } from "../agents";
-import { approvalLabel } from "../denial-groups";
+import { approvalLabel, withApprovals } from "../denial-groups";
 import { prepareAccessTable } from "../sandbox";
 import { localDenialsKey, REMOTE_DENIALS_POLICY, type DenialsPolicy } from "./denials-pane";
 import { CYAN, YELLOW, RESET } from "./colors";
@@ -685,6 +685,31 @@ describe("RightPaneComponent", () => {
     rp.denialsContent = parseDenials([write, bashDenial("make", 2)]);
     rp.updateContent();
     expect(shown(rp).join("\n")).toContain("[x] 1× 12-28 16:00 write /opt/a/b/c.txt → write /opt/a/b");
+  });
+
+  test("DENIALS: a path selected for reading and, with its folder, for writing is one approval for writing", () => {
+    const read = `[2026-12-28 16:00:02] [Sandbox] file-read-data process="x" pid=1 target="/opt/a/b" launch=l boot=b mach=1`;
+    const write = `[2026-12-28 16:00:01] [Sandbox] file-write-create process="x" pid=1 target="/opt/a/b" launch=l boot=b mach=1`;
+    const rp = denialsPane([read, write]);
+    rp.denials.cycle();
+    rp.moveDenialCursor(1);
+    rp.denials.cycle();
+    rp.denials.cycle();
+    expect(selected(rp)).toEqual(["write /opt/a"]);
+    expect(shown(rp).join("\n")).toContain("2 selected for the next refresh");
+    rp.denials.deselect(localDenialsKey(rp.agent!), [{ kind: "path", op: "write", path: "/opt/a" }]);
+    expect(shown(rp).join("\n")).toContain("0 selected for the next refresh");
+  });
+
+  test("DENIALS: a reload drops a selected folder that no longer opens its row", () => {
+    const rp = denialsPane([`[2026-12-28 16:00:01] [Sandbox] file-write-create process="x" pid=1 target="/opt/a/b" launch=l boot=b mach=1`]);
+    rp.denials.cycle();
+    rp.denials.cycle();
+    expect(selected(rp)).toEqual(["write /opt/a"]);
+    const { policy } = rp.denialsPolicy;
+    rp.denialsPolicy = { policy: withApprovals([{ kind: "path", op: "read", path: "/opt/a/b" }], policy!), refusal: null };
+    rp.updateContent();
+    expect(selected(rp)).toEqual([]);
   });
 
   test("DENIALS: J and K go to the last and the first row", () => {

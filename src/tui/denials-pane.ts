@@ -5,7 +5,7 @@
  * selected for the next sandbox refresh is marked in the first. The right pane
  * owns loading and scrolling; this holds the cursor and the selection.
  */
-import { approvalLabel, approvalRefused, groupDenials, isApproved, widerPath, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
+import { approvalLabel, approvalRefused, covers, groupDenials, isApproved, mergedApprovals, widerPath, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
 import type { Agent, DenialEntry } from "../agents";
 import { BOLD, CYAN, DIM, GREEN, RESET, YELLOW } from "./colors";
 import { wordWrapLines, wrapLines } from "./wrap";
@@ -84,10 +84,13 @@ export class DenialsPane {
       const groups = this.groups.map(group => this.approved.has(group.key) ? group : approvable(group, current));
       this.groups = SECTIONS.flatMap((_, section) => groups.filter(group => this.section(group) === section));
     }
-    // Enter must approve nothing that no row shows as selected.
-    const selectable = new Set(this.groups.filter(group => !this.approved.has(group.key) && group.approvals.length > 0).map(group => group.key));
+    // Enter must approve nothing that no row shows as selected, or that no longer opens its row.
+    const selectable = new Map(this.groups.filter(group => !this.approved.has(group.key) && group.approvals.length > 0).map(group => [group.key, group]));
     const selection = this.selections.get(agentKey);
-    for (const key of selection?.keys() ?? []) if (!selectable.has(key)) selection!.delete(key);
+    for (const [key, approval] of selection ?? []) {
+      const group = selectable.get(key);
+      if (!group || (current && !isApproved(group, withApprovals([approval], current)))) selection!.delete(key);
+    }
     this.version++;
   }
 
@@ -169,17 +172,15 @@ export class DenialsPane {
     return this.policy.refusal;
   }
 
-  /** What Confirm approves for an agent, without repeats. */
+  /** What Confirm approves for an agent, without what another of its selections covers. */
   selectedFor(agentKey: string): Approval[] {
-    const selection = this.selections.get(agentKey)?.values() ?? [];
-    return [...new Map([...selection].map(approval => [approvalKey(approval), approval])).values()];
+    return mergedApprovals([...this.selections.get(agentKey)?.values() ?? []]);
   }
 
   /** Drop approvals that were made from an agent's selection, whichever agent shows now. */
   deselect(agentKey: string, approvals: readonly Approval[]): void {
-    const done = new Set(approvals.map(approvalKey));
     const selection = this.selections.get(agentKey);
-    for (const [key, approval] of selection ?? []) if (done.has(approvalKey(approval))) selection!.delete(key);
+    for (const [key, approval] of selection ?? []) if (approvals.some(done => covers(done, approval))) selection!.delete(key);
     this.version++;
   }
 

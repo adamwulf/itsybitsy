@@ -2389,7 +2389,7 @@ export function handleConfirmDenials(ctx: ActionCtx) {
   // Widening a path can reach the home folder: say so, on a row that is always listed.
   const wide = (approval: Approval) => approval.kind === "path" && opensHome(approval.path);
   const listed = [...approvals.filter(wide), ...approvals.filter(approval => !wide(approval))].slice(0, MAX_LISTED_APPROVALS)
-    .map(approval => truncateToWidth(`  ${approvalLabel(approval)}${wide(approval) ? " (your whole home folder)" : ""}`, dialogTitleMaxWidth(DIALOG_WIDTH), "…"));
+    .map(approval => truncateToWidth(`  ${wide(approval) ? "your whole home folder: " : ""}${approvalLabel(approval)}`, dialogTitleMaxWidth(DIALOG_WIDTH), "…"));
   if (approvals.length > listed.length) listed.push(`  and ${approvals.length - listed.length} more, marked [x] in the pane`);
   ctx.showDialog({
     type: "confirm",

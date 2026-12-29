@@ -9,6 +9,7 @@ import { brokerGitInspection } from "./broker-git-read";
 import { flock, LOCK_EX, LOCK_NB } from "./file-lock";
 import { resetUserHome, setUserHome } from "./home";
 import { diffStatusSpawnCtx } from "./ib-commands";
+import { setRepoMergeBase } from "./registry";
 import { agentDir, agentWorktree } from "./runtime-names";
 import { createCliFixture, withFixtureWatchdog, type CliFixture } from "./test-cli-runner";
 import { makeGitIdentity } from "./test-git-identity";
@@ -125,6 +126,29 @@ describe("watchdog Git inspection", () => {
       const status = await run("status");
       expect(status).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
       expect(status.stdout).toContain("Commits (1) vs shared checkout HEAD");
+      const check = await run("merge-check");
+      expect(check).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+      expect(check.stdout).toContain("Merge check passed: 1 commit(s)");
+    });
+  });
+
+  test("compares with the repo's merge base branch, which the scratch refs include", async () => {
+    const { caller, repo, worktree, git } = await makeCheckout();
+    await git(repo, "switch", "-c", "muse");
+    await Bun.write(join(repo, "muse.txt"), "muse work\n");
+    await git(repo, "add", "muse.txt");
+    await git(repo, "commit", "-m", "muse commit");
+    await git(worktree, "rebase", "muse");
+    expect((await setRepoMergeBase(repo, "muse")).ok).toBe(true);
+
+    await withFixtureWatchdog(caller, deps, async () => {
+      const run = (command: string) => cli.run([command, "@other/alias"], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
+      const diff = await run("diff");
+      expect(diff).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+      expect(diff.stdout).not.toContain("muse.txt");
+      const status = await run("status");
+      expect(status).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+      expect(status.stdout).toContain("Commits (1) vs muse");
       const check = await run("merge-check");
       expect(check).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
       expect(check.stdout).toContain("Merge check passed: 1 commit(s)");

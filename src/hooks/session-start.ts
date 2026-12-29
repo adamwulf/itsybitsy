@@ -12,6 +12,7 @@ import { writeAgentState } from "../agents";
 import { recordAgentTranscript } from "../agent-transcript";
 import { logAgent } from "../agent-lifecycle";
 import { listTeams } from "../teams";
+import { DEFAULT_MERGE_BASE, repoMergeBase } from "../merge-base";
 import { listRepos } from "../registry";
 import { sameRepoPath } from "../repo-identity";
 import { suggestedAddress } from "../resolve-target";
@@ -64,7 +65,7 @@ export function detectRole(
       role: "primary",
       agentId: "",
       agentManager: "",
-      parentBranch: "main",
+      parentBranch: DEFAULT_MERGE_BASE,
       branchName: "",
       worktreePath: "",
       rootRepoPath: "",
@@ -101,7 +102,7 @@ export function detectRole(
     agentManager = meta.manager;
   }
 
-  const parentBranch = agentManager ? `agent/${agentManager}` : "main";
+  const parentBranch = agentManager ? `agent/${agentManager}` : DEFAULT_MERGE_BASE;
 
   // Compute branch name — coordinators without worktrees have no branch
   let branchName = "";
@@ -296,6 +297,10 @@ See the current teammates of a team any time with: \`ib roster ${primary}\`. The
 }
 
 export async function generateInstructions(ctx: SessionContext): Promise<string> {
+  // detectRole reads no files, so it names the default; the repo may have another set.
+  if (ctx.parentBranch === DEFAULT_MERGE_BASE && ctx.rootRepoPath) {
+    ctx = { ...ctx, parentBranch: await repoMergeBase(ctx.rootRepoPath) };
+  }
   const body = await generateInstructionsInner(ctx);
   const teamBlock = await teamAwarenessBlock(ctx.agentId);
   if (!teamBlock) return body;

@@ -30,7 +30,7 @@ import {
   isKeyRelease,
 } from "@mariozechner/pi-tui";
 import type { Component, OverlayHandle } from "@mariozechner/pi-tui";
-import { listRepos, loadRegistry, setRepoDefaultAgentType, setRepoNotes } from "../registry";
+import { listRepos, loadRegistry, setRepoDefaultAgentType, setRepoMergeBase, setRepoNotes } from "../registry";
 import { claimScheduledRun, readScheduledTasks, recordScheduledRunResult } from "../scheduled-tasks";
 import { Scheduler, startLocalScheduledAgent } from "../scheduler";
 import { scanAndKillOrphans } from "../agent-lifecycle";
@@ -62,7 +62,8 @@ import {
 import type { Agent, FlatEntry, RemoteEntry, PendingQuestion } from "../agents";
 import { agentWorktreePath } from "../agents";
 import { captureAgentDiff } from "../peers/agent-diff";
-import { GIT_STATUS_PROBE_MS, getMainHead, probeWorktreeGitStatus, type WorktreeCleanliness } from "../git-status";
+import { DEFAULT_MERGE_BASE, listMergeBaseChoices, savedMergeBase } from "../merge-base";
+import { GIT_STATUS_PROBE_MS, getBranchHead, gitStatusSpawnCtx, probeWorktreeGitStatus, type WorktreeCleanliness } from "../git-status";
 import { SplitPane } from "./split-pane";
 import { TypePickerKeyboard } from "./type-picker-keyboard";
 import { installTerminalCleanup } from "./terminal-cleanup";
@@ -1069,7 +1070,7 @@ export class DashboardComponent implements Component {
   private gitStatusTimer: ReturnType<typeof setInterval> | null = null;
   /** In-flight guard so a slow `git status` never stacks up behind itself. */
   private gitStatusInFlight = false;
-  /** The repo whose `main` hash the panes show, and the repo a probe is running for. */
+  /** The repo whose merge base hash the panes show, and the repo and branch a probe is running for. */
   private mainHeadRepoPath: string | null = null;
   private mainHeadInFlight: string | null = null;
   /**
@@ -3366,13 +3367,7 @@ export class DashboardComponent implements Component {
     this.infoPanel.healthReport = healthReport;
     this.rightPane.healthReport = healthReport;
 
-    // A repo header's `main` hash (§8.11): never show one repo's for another.
-    if (selectedRepoPath !== this.mainHeadRepoPath) {
-      this.mainHeadRepoPath = selectedRepoPath;
-      this.infoPanel.repoMainHead = null;
-      this.rightPane.repoMainHead = null;
-      void this.refreshRepoMainHead();
-    }
+    this.syncRepoMergeBase(selectedRepoPath, savedMergeBase(repoForDefault) ?? DEFAULT_MERGE_BASE);
     this.statusBar.hasResolvableWarnings = !!(healthReport && getResolvableWarnings(healthReport.warnings).length > 0);
 
     // Find and wire per-repo coordinator for the selected repo
@@ -3779,21 +3774,37 @@ export class DashboardComponent implements Component {
   }
 
   /**
-   * Refresh the `main` hash of the selected repo header (§8.11), on selection
-   * change and on each `gitStatusTimer` tick. A result for a repo no longer
-   * selected is dropped.
+   * Show the merge base branch (§3.8) of the selected repo header, and its
+   * hash (§8.11) once probed: never one repo's or branch's hash for another.
+   */
+  private syncRepoMergeBase(repoPath: string | null, branch: string): void {
+    if (repoPath === this.mainHeadRepoPath && branch === this.infoPanel.repoMergeBase) return;
+    this.mainHeadRepoPath = repoPath;
+    this.infoPanel.repoMergeBase = branch;
+    this.rightPane.repoMergeBase = branch;
+    this.infoPanel.repoMainHead = null;
+    this.rightPane.repoMainHead = null;
+    void this.refreshRepoMainHead();
+  }
+
+  /**
+   * Refresh the merge base hash of the selected repo header (§8.11), on
+   * selection change and on each `gitStatusTimer` tick. A result for a repo or
+   * branch no longer shown is dropped.
    */
   private async refreshRepoMainHead(): Promise<void> {
     const repoPath = this.mainHeadRepoPath;
-    if (!repoPath || this.mainHeadInFlight === repoPath) return;
-    this.mainHeadInFlight = repoPath;
+    const branch = this.infoPanel.repoMergeBase;
+    const probe = `${branch}:${repoPath}`;
+    if (!repoPath || this.mainHeadInFlight === probe) return;
+    this.mainHeadInFlight = probe;
     let head: string | null;
     try {
-      head = await getMainHead(repoPath);
+      head = await getBranchHead(repoPath, branch);
     } finally {
-      if (this.mainHeadInFlight === repoPath) this.mainHeadInFlight = null;
+      if (this.mainHeadInFlight === probe) this.mainHeadInFlight = null;
     }
-    if (this.mainHeadRepoPath !== repoPath || this.infoPanel.repoMainHead === head) return;
+    if (this.mainHeadRepoPath !== repoPath || this.infoPanel.repoMergeBase !== branch || this.infoPanel.repoMainHead === head) return;
     this.infoPanel.repoMainHead = head;
     this.rightPane.repoMainHead = head;
     this.rightPane.updateContent();
@@ -3945,6 +3956,58 @@ export class DashboardComponent implements Component {
     }
     this.infoPanel.selectedRepoDefaultAgentType = repo.defaultAgentType;
     this.tui?.requestRender();
+  }
+
+  /** Persist the merge base branch of the repo at `repoPath`; the default is stored as no setting. */
+  private async persistMergeBase(repoPath: string, branch: string): Promise<void> {
+    const repo = this.repos.find((r) => r.path === repoPath);
+    if (!repo) return;
+    const saved = branch === DEFAULT_MERGE_BASE ? null : branch;
+    const result = await setRepoMergeBase(repoPath, saved).catch((err: Error) => ({ ok: false, message: err.message }));
+    if (!result.ok) {
+      this.setNotice(result.message, "error");
+      return;
+    }
+    if (saved !== null) {
+      repo.mergeBase = saved;
+    } else {
+      delete repo.mergeBase;
+    }
+    if (this.agentTree.selectedRepoPath === repoPath) this.syncRepoMergeBase(repoPath, branch);
+    this.rightPane.updateContent();
+    this.tui?.requestRender();
+  }
+
+  /** Space or Enter on the info panel's Merge Base field: pick one of the repo's branches. */
+  private async openMergeBasePicker(): Promise<void> {
+    const repoPath = this.agentTree.selectedRepoPath;
+    if (!repoPath) return;
+    let branches: string[];
+    try {
+      branches = await listMergeBaseChoices(repoPath, cmd => gitStatusSpawnCtx.run(cmd));
+    } catch (err) {
+      this.setNotice(`Could not list branches: ${err instanceof Error ? err.message : String(err)}`, "error");
+      return;
+    }
+    // The list took a moment: another dialog or row may be up by now.
+    if (this.dialog || this.agentTree.selectedRepoPath !== repoPath) return;
+    if (branches.length === 0) {
+      this.setNotice("No branches to choose from", "error");
+      return;
+    }
+    this.showDialog({
+      type: "fuzzy",
+      prompt: "Merge base branch:",
+      query: "",
+      allItems: branches,
+      filteredIndices: branches.map((_, i) => i),
+      filteredItems: [...branches],
+      selectedIndex: Math.max(0, branches.indexOf(this.infoPanel.repoMergeBase)),
+      onSelect: (index) => {
+        this.closeDialog();
+        void this.persistMergeBase(repoPath, branches[index]!);
+      },
+    });
   }
 
   /** Save notes for a repo to the registry and update the in-memory copy. */
@@ -4248,15 +4311,15 @@ export class DashboardComponent implements Component {
     }
 
     // Info panel: when a repo header is selected, Tab cycles between
-    // sub-fields (default-type → notes → next panel). Shift-Tab cycles back.
+    // sub-fields (default-type → merge-base → notes → next panel). Shift-Tab cycles back.
     // When the notes sub-field is leaving focus, save any edits.
     if (
       this.focusManager.current() === "info"
       && this.agentTree.selectedRepoHeader != null
     ) {
       if (data === "\t" || matchesKey(data, Key.tab)) {
-        if (this.infoPanel.subField === "default-type") {
-          this.infoPanel.subField = "notes";
+        if (this.infoPanel.subField !== "notes") {
+          this.infoPanel.subField = this.infoPanel.subField === "default-type" ? "merge-base" : "notes";
           this.tui?.requestRender();
           return;
         }
@@ -4270,6 +4333,11 @@ export class DashboardComponent implements Component {
       if (data === "\x1b[Z" || matchesKey(data, Key.shift("tab"))) {
         if (this.infoPanel.subField === "notes") {
           this.commitNotesIfChanged();
+          this.infoPanel.subField = "merge-base";
+          this.tui?.requestRender();
+          return;
+        }
+        if (this.infoPanel.subField === "merge-base") {
           this.infoPanel.subField = "default-type";
           this.tui?.requestRender();
           return;
@@ -4285,8 +4353,8 @@ export class DashboardComponent implements Component {
     // the table's focus-next / focus-prev, dispatched below. The notes editor
     // never sees them: the info-panel Tab handling above takes them first.
 
-    // Info panel: Default Agent Type cycle/clear when the row is the focused
-    // sub-field. selectedRepoHeader != null implies neither agent nor
+    // Info panel: Default Agent Type cycle/clear, or Merge Base choose/reset,
+    // when the row is the focused sub-field. selectedRepoHeader != null implies neither agent nor
     // system-coordinator is selected (discriminated union in agent-tree).
     if (
       this.focusManager.current() === "info"
@@ -4307,6 +4375,16 @@ export class DashboardComponent implements Component {
           return;
         }
         // Editor didn't consume — fall through to normal dashboard handling.
+      } else if (this.infoPanel.subField === "merge-base") {
+        if (data === " " || matchesKey(data, Key.enter)) {
+          void this.openMergeBasePicker();
+          return;
+        }
+        if (matchesKey(data, Key.backspace) || data === "\x7f" || matchesKey(data, Key.delete)) {
+          const repoPath = this.agentTree.selectedRepoPath;
+          if (repoPath) void this.persistMergeBase(repoPath, DEFAULT_MERGE_BASE);
+          return;
+        }
       } else {
         if (data === " ") {
           this.handleInfoCycleAgentType();
@@ -5047,7 +5125,7 @@ export class DashboardComponent implements Component {
       // Save edits and reset to the default sub-field.
       this.commitNotesIfChanged();
       this.infoPanel.subField = "default-type";
-    } else if (!this.infoPanel.focused && this.infoPanel.subField === "notes") {
+    } else if (!this.infoPanel.focused) {
       this.infoPanel.subField = "default-type";
     }
     // Coordinator input field activation is handled in the TMUX render branch above

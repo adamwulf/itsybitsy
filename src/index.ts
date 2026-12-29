@@ -587,7 +587,7 @@ const COMMAND_HELP: Record<string, string> = {
     "  <machine>/<repo>/<agent> on a paired machine, and <machine> is where it\n" +
     "  would go. One end must be this machine. The machine that has the agent\n" +
     "  checks the agent (a Claude agent with its own worktree and session, no\n" +
-    "  active sub-agents, a merge base with main); the other checks it can take\n" +
+    "  active sub-agents, a merge base with the repo's merge base branch); the other checks it can take\n" +
     "  it (the same registered repo, the agent type, the id free, history it\n" +
     "  shares with the agent's). Any problem stops the move, and every one is\n" +
     "  printed. A move pauses the agent where it is, carries a snapshot of\n" +
@@ -624,8 +624,9 @@ const COMMAND_HELP: Record<string, string> = {
     "Usage: ib merge <agent-id> [--force] [--keep]\n" +
     "  For a paired machine use <machine>/<agent> or <machine>/<repo>/<agent>.\n" +
     "  Merge an agent's branch into its parent and close the agent.\n" +
-    "  When the parent is main (or master) and the repo has remotes, main is\n" +
-    "  first pulled as `ib pull` does; a failed pull stops the merge.\n" +
+    "  When the parent is the repo's merge base branch (main, or the one set in\n" +
+    "  ib watch's Info panel) and the repo has remotes, that branch is first\n" +
+    "  pulled as `ib pull` does; a failed pull stops the merge.\n" +
     "  --force         Accepted for compatibility (no-op; the native merge never prompts)\n" +
     "  --keep          Merge exactly as above (same checks, rebase and merge;\n" +
     "                  fails the same way on conflict) but leave the agent running\n" +
@@ -893,16 +894,18 @@ const COMMAND_HELP: Record<string, string> = {
     "  Agents cannot run it, except the system coordinator.",
   push:
     "Usage: ib push <repo-id>\n" +
-    "  Push the repo's main (or master) branch to every configured remote.\n" +
+    "  Push the repo's merge base branch (main, or the one set in ib watch's\n" +
+    "  Info panel) to every configured remote.\n" +
     "  Each remote is attempted independently — read-only remotes are\n" +
     "  reported but do not stop pushes to the others.\n" +
     "  <repo-id>       Registered repo name, nickname, or absolute path",
   pull:
     "Usage: ib pull <repo-id> [--interactive]\n" +
-    "  Fetch every configured remote and bring the repo's checked-out main (or\n" +
-    "  master) branch up to it: fast-forward when possible, otherwise\n" +
+    "  Fetch every configured remote and bring the repo's merge base branch\n" +
+    "  (main, or the one set in ib watch's Info panel), which must be checked\n" +
+    "  out, up to it: fast-forward when possible, otherwise\n" +
     "  git rebase --rebase-merges, which keeps merge commits. Never forces, and\n" +
-    "  never rebases away commits another remote's main already has.\n" +
+    "  never rebases away commits another remote's branch already has.\n" +
     "  Does nothing if the working tree has uncommitted changes. A rebase that\n" +
     "  hits conflicts is aborted and the branch left as it was.\n" +
     "  <repo-id>       Registered repo name, nickname, or absolute path\n" +
@@ -1050,8 +1053,8 @@ function printUsage(): void {
   console.log("  list-repos, repos   List registered repos and their notes, no agents (--json, --md)");
   console.log("  state               List agents with PID/liveness diagnostics + orphan detection (--manager <id>, --json, --cleanup, --dry-run)");
   console.log("  check               Report local installation health (--repo <name|path>, --json)");
-  console.log("  push <repo-id>      Push the repo's main branch to every configured remote");
-  console.log("  pull <repo-id>      Update the repo's main branch from every configured remote (fast-forward, else rebase; --interactive)");
+  console.log("  push <repo-id>      Push the repo's merge base branch (default main) to every configured remote");
+  console.log("  pull <repo-id>      Update the repo's merge base branch (default main) from every configured remote (fast-forward, else rebase; --interactive)");
   console.log("  notes show <repo>   Print a repo's notes");
   console.log("  notes set <repo> [text]  Replace a repo's notes, from stdin when no text (agents: coordinators only)");
   console.log("  notes clear <repo>  Remove a repo's notes (agents: coordinators only)");

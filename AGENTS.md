@@ -149,6 +149,7 @@ The interesting modules and their entry points:
 | Scheduled tasks | `src/scheduled-tasks.ts` (store), `src/scheduler.ts` (tick, started at the end of `startDashboard`), `autoRetireIfRequested` in `src/watchdog.ts`, `src/tui/scheduled-dialog.ts` (SPEC.md §21) |
 | TUI | `src/tui/dashboard.ts`, `src/tui/split-pane.ts`, `src/tui/widths.ts`, `src/tmux-poller.ts` |
 | Config | `src/config.ts` (user-wide; per-agent permissions live in agent-type `.md` files) |
+| Per-repo merge base branch (instead of a hardcoded `main`) | `src/merge-base.ts` (SPEC.md §3.8) |
 | Validation | `src/validation.ts` (shell-injection allowlists) |
 | Debug / orphans | `src/state-command.ts` (`ib state`, `ib state --cleanup`) |
 | Ghostty integration | `src/ghostty.ts` |

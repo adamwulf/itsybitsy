@@ -10,13 +10,15 @@ import { coordinatorIdFromFolderName } from "./coordinator";
 // after both modules finish initializing (never at module-init / top-level).
 // See SPEC §16.1 (bidirectional repo↔team name-collision refusal).
 import { getTeam, normalizeTeamName } from "./teams";
-import { isValidRepoName } from "./validation";
+import { isValidBranchName, isValidRepoName } from "./validation";
 
 export interface RepoEntry {
   path: string;
   name: string;
   nickname?: string;
   defaultAgentType?: string;
+  /** The repo's merge base branch; unset means `main` (src/merge-base.ts). */
+  mergeBase?: string;
   notes?: string;
 }
 
@@ -135,7 +137,7 @@ export async function readRegistryStrict(): Promise<RegistryData> {
     for (const [index, repo] of data.repos.entries()) {
       if (typeof repo?.path !== "string" || !isAbsolute(repo.path) ||
           !isStoredRepoName(repo.name) ||
-          [repo.nickname, repo.defaultAgentType, repo.notes].some((v) => v !== undefined && typeof v !== "string")) {
+          [repo.nickname, repo.defaultAgentType, repo.mergeBase, repo.notes].some((v) => v !== undefined && typeof v !== "string")) {
         throw new Error(`invalid repository entry at index ${index}`);
       }
     }
@@ -351,6 +353,34 @@ export async function setRepoDefaultAgentType(
     message: trimmed
       ? `Set default agent type for ${entry.name} → ${trimmed}`
       : `Cleared default agent type for ${entry.name}`,
+  };
+}
+
+/** Set the repo's merge base branch; null goes back to the default, `main`. */
+export async function setRepoMergeBase(
+  repoPath: string,
+  branch: string | null,
+): Promise<{ ok: boolean; message: string }> {
+  const resolved = resolve(repoPath);
+  if (branch !== null && !isValidBranchName(branch)) {
+    return { ok: false, message: `"${branch}" cannot be a merge base — use a branch named with letters, digits, "_", "-", "." and "/" only` };
+  }
+  const registry = await readRegistryStrict();
+  const entry = registry.repos.find((r) => r.path === resolved);
+  if (!entry) {
+    return { ok: false, message: `Not found: ${resolved}` };
+  }
+  if (branch !== null) {
+    entry.mergeBase = branch;
+  } else {
+    delete entry.mergeBase;
+  }
+  await saveRegistry(registry);
+  return {
+    ok: true,
+    message: branch !== null
+      ? `Set merge base for ${entry.name} → ${branch}`
+      : `Cleared merge base for ${entry.name}`,
   };
 }
 

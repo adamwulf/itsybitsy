@@ -5,13 +5,14 @@ import { sealDir } from "./agent-seal";
 import type { Agent } from "./agents";
 import { flock, LOCK_EX, LOCK_NB } from "./file-lock";
 import { diffAgent, diffStatusSpawnCtx, mergeCheckAgent, statusAgent, type DiffStatusRunner, type IbCommandResult } from "./ib-commands";
+import { repoMergeBase } from "./merge-base";
 import { runBoundedGitRead, type BoundedGit } from "./peers/agent-reads";
 import { pinnedPath, readBoundedRegularFile, withPinnedDirectory, withPinnedRegularFile } from "./pinned-directory";
 import { brokerAgentDirectory } from "./read-broker-context";
 import { matchAgentPrefix } from "./runtime-names";
 import { brokerFail } from "./spawn-broker";
 import type { SpawnFn } from "./types";
-import { isValidPeerSenderIdSegment } from "./validation";
+import { isValidBranchName, isValidPeerSenderIdSegment } from "./validation";
 
 type GitInspection = { op: "diff"; stat: boolean } | { op: "status" | "merge-check" };
 
@@ -21,11 +22,9 @@ const MAX_GENERATED_BYTES = 64 * 1024 * 1024;
 const MAX_MERGE_INPUT_ENTRIES = 4_096;
 const GIT_DEADLINE_MS = 15_000;
 const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
-const REF_COMPONENT = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/;
 
 function usableHeadRef(ref: string): boolean {
-  return ref.startsWith("refs/heads/") && ref.slice(11).split("/").every(part =>
-    REF_COMPONENT.test(part) && !part.includes("..") && !part.endsWith(".lock") && !part.endsWith("."));
+  return ref.startsWith("refs/heads/") && isValidBranchName(ref.slice(11));
 }
 
 async function readGitFile(path: string, limit: number): Promise<string> {
@@ -121,7 +120,7 @@ async function snapshotReferences(agent: Agent, common: string, gitDir: string, 
   const head = (await readGitFile(join(gitDir, "HEAD"), 4096)).trim();
   const headRef = head.startsWith("ref: ") ? head.slice(5) : null;
   if (headRef ? !usableHeadRef(headRef) : !OID.test(head)) throw new Error("Invalid worktree HEAD");
-  const names = new Set(["refs/heads/main", `refs/heads/agent/${agent.id}`]);
+  const names = new Set([`refs/heads/${await repoMergeBase(agent.repoPath)}`, `refs/heads/agent/${agent.id}`]);
   if (agent.meta.manager) {
     names.add(`refs/heads/agent/${agent.meta.manager}`);
   }

@@ -36,6 +36,7 @@ import {
   effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, type PermissionChangeResult,
 } from "../agent-permissions";
 import { pushFailureNotice, pushRetryHint } from "../push-failure";
+import { repoMergeBase } from "../merge-base";
 import { repoDisplayName, type RepoEntry } from "../registry";
 import { logToWatchLog } from "../watch-log";
 import { captureTmuxOutput, sendTmuxEscape } from "../tmux-poller";
@@ -181,15 +182,16 @@ export interface AgentHandle extends RowAccess, MessageRecipient {
   /** `b`: make one change on its machine. The handler shows the outcome. */
   changePermission(change: { allow: string } | { canSpawnChildren: boolean }): Promise<PermissionChangeResult>;
   /**
-   * `o`: the directory the diff tool runs in, diffed against its merge-base
-   * with main: the worktree locally, a copy of the diff from its machine
+   * `o`: the directory the diff tool runs in, and the commit to diff against:
+   * its merge-base with the repo's merge base branch (src/merge-base.ts). The
+   * directory is the worktree locally, a copy of the diff from its machine
    * remotely (SPEC §20.4). When there is none it fails with the notice to
    * show: it throws at once for what it can tell without waiting (no
    * worktree; no peer service, the caller's denial or no local repo for a
    * peer), so that notice shows before the key returns, and rejects
    * otherwise.
    */
-  diffDirectory(): Promise<string>;
+  diffDirectory(): Promise<{ cwd: string; ref: string; label: string }>;
   /**
    * `O`: the directory the diff tool runs in and the manager's current ref
    * (its branch tip or shared checkout HEAD). For a remote agent, the tool
@@ -324,7 +326,7 @@ function remoteRecipient(ctx: HandleCtx, remote: RemoteMessageEntry): MessageRec
 
 /**
  * Local `agent`'s worktree, ready for the diff tool: it must exist and differ
- * from the base `resolveBase` names (its merge-base with main when unset).
+ * from the base `resolveBase` names (when unset, its merge-base with the repo's merge base branch).
  * `o` and `O` share it. A missing worktree throws at once, so its notice
  * shows before the key returns; the git checks reject.
  */
@@ -336,15 +338,17 @@ export function worktreeDiff(
   if (!existsSync(cwd)) throw new Error("Worktree no longer exists — agent may have been merged");
   return (async () => {
     let ref: string;
-    let label = "merge-base with main";
+    let label: string;
     if (resolveBase) {
       const base = await resolveBase(cwd, agent);
       if ("error" in base) throw new Error(base.error);
       ref = base.ref;
       label = base.label;
     } else {
-      const base = await Bun.$`git merge-base HEAD main`.cwd(cwd).quiet().nothrow();
-      if (base.exitCode) throw new Error("Could not determine merge-base with main");
+      const branch = await repoMergeBase(agent.repoPath);
+      label = `merge-base with ${branch}`;
+      const base = await Bun.$`git merge-base HEAD ${branch}`.cwd(cwd).quiet().nothrow();
+      if (base.exitCode) throw new Error(`Could not determine ${label}`);
       ref = base.text().trim();
     }
     const check = await Bun.$`git diff --quiet ${ref}`.cwd(cwd).quiet().nothrow();
@@ -360,7 +364,7 @@ export function worktreeDiff(
  */
 async function managerDiffBase(cwd: string, agent: Agent): Promise<{ ref: string; label: string } | { error: string }> {
   const manager = agent.meta.manager;
-  if (!manager) return { error: "Agent has no manager — use 'o' to diff against main" };
+  if (!manager) return { error: `Agent has no manager — use 'o' to diff against ${await repoMergeBase(agent.repoPath)}` };
   const base = await agentReviewBase(agent, async cmd => {
     const result = await Bun.$`${cmd}`.quiet().nothrow();
     return { stdout: result.text(), stderr: result.stderr.toString().trim(), exitCode: result.exitCode };
@@ -567,7 +571,7 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
     changePermission: (change) => "allow" in change
       ? grantAgentPermission(agent, change.allow)
       : setAgentSpawnCapability(agent, change.canSpawnChildren),
-    diffDirectory: () => worktreeDiff(agent).then(({ cwd }) => cwd),
+    diffDirectory: () => worktreeDiff(agent),
     diffVsManager: () => worktreeDiff(agent, managerDiffBase),
     openTerminal: () => {
       const session = agent.meta.tmux_session;
@@ -739,7 +743,8 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
       ({ notifyError }) => ({ ok: true, ...(notifyError !== undefined && { notifyError }) }),
       (err) => ({ ok: false, error: (err as Error).message }),
     ),
-    diffDirectory: () => diffCopy("main").then(({ cwd }) => cwd),
+    // Its machine picks the branch, by its own setting for the repo, and sends only the commit.
+    diffDirectory: () => diffCopy("main").then(({ cwd, diff }) => ({ cwd, ref: diff.base, label: `merge-base on ${row.peerName}` })),
     diffVsManager: () => diffCopy("manager").then(({ cwd, diff }) => {
       if (!diff.manager) throw new Error("Malformed agent-diff header");
       const { ref } = diff.manager;

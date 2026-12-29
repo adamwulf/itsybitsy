@@ -3,6 +3,7 @@ import { isAbsolute, join } from "path";
 import { metadataCli, parseModel } from "../agent-cli";
 import type { Agent, AgentMeta, RepoReadInput } from "../agents";
 import { isCoordinatorType } from "../coordinator-type-names";
+import { mergeBaseCandidates, savedMergeBase } from "../merge-base";
 import { isStoredRepoName, repoDisplayName, type RepoEntry } from "../registry";
 import { sameRepoPath } from "../repo-identity";
 import * as runtimeNames from "../runtime-names";
@@ -95,7 +96,7 @@ export interface MoveAgentFacts {
   agentType: string | null;
   /** The repo's registry name: the receiving machine must have it registered too. */
   repo: string;
-  /** The agent's merge base with main; null when it could not be found. */
+  /** The agent's merge base with its repo's merge base branch; null when it could not be found. */
   base: string | null;
   /**
    * Commits on the merge base's first-parent line at growing distances behind
@@ -216,18 +217,20 @@ function registeredRepos(repos: RepoEntry[], name: string): RepoEntry[] {
 const MOVE_GIT_GROUP_EXIT_WAIT_MS = 2_000;
 
 /**
- * The merge base of agent `id`'s branch with the repo's main branch: `main`,
- * or `master` only when git lists no `main`. The branch, not the worktree's
+ * The merge base of agent `id`'s branch with the first of `candidates` git
+ * lists (the repo's merge base branch: the one set, else `main`, else
+ * `master`). The branch, not the worktree's
  * HEAD, since the branch is what a move carries (an agent mid-rebase has
  * another HEAD), asked in the registered checkout, where a carry builds its
  * bundle. Null when the branches cannot be listed, neither exists, or they
  * share no history.
  */
-async function mergeBase(repoPath: string, id: string, deps: Pick<MoveCheckDeps, "run">, signal?: AbortSignal): Promise<string | null> {
-  const listed = await deps.run(["git", "-C", repoPath, "for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/heads/master"], signal);
+async function mergeBase(repoPath: string, id: string, candidates: string[], deps: Pick<MoveCheckDeps, "run">, signal?: AbortSignal): Promise<string | null> {
+  const names = candidates.map(branch => `refs/heads/${branch}`);
+  const listed = await deps.run(["git", "-C", repoPath, "for-each-ref", "--format=%(refname)", ...names], signal);
   if (listed.exitCode !== 0) return null;
   const refs = listed.stdout.split("\n");
-  const ref = ["refs/heads/main", "refs/heads/master"].find(name => refs.includes(name));
+  const ref = names.find(name => refs.includes(name));
   if (!ref) return null;
   const result = await deps.run(["git", "-C", repoPath, "merge-base", agentBranchRef(id), ref], signal);
   const base = result.stdout.trim();
@@ -300,11 +303,12 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
     problems.push(`${agent.id} manages ${managed.join(", ")}: merge, retire or reassign ${managed.length === 1 ? "it" : "them"} first`);
   }
   signal?.throwIfAborted();
-  const base = meta.worktree === false ? null : await mergeBase(agent.repoPath, agent.id, deps, signal);
+  const candidates = mergeBaseCandidates(savedMergeBase(registered[0]));
+  const base = meta.worktree === false ? null : await mergeBase(agent.repoPath, agent.id, candidates, deps, signal);
   signal?.throwIfAborted();
   const history = base === null ? [] : await sampleBaseHistory(deps.run, agent.repoPath, base, signal);
   signal?.throwIfAborted();
-  if (base === null && meta.worktree !== false) problems.push("Could not find the agent's merge base with main");
+  if (base === null && meta.worktree !== false) problems.push(`Could not find the agent's merge base with ${candidates[0]}`);
   // A carry sends every object in the commits after the shared one, which a partial clone may never have fetched.
   if (base !== null && await isPartialClone(deps.run, agent.repoPath, signal)) {
     warnings.push(`${agent.repoRegistryName} here is a partial clone: a carry needs every object in the commits it sends (fetch them, then carry)`);

@@ -2497,12 +2497,12 @@ export function handleOpenWorktree(ctx: ActionCtx) {
 }
 
 /**
- * 'o' — diff the agent's worktree against its merge-base with main. A remote
- * agent's diff comes from its machine (SPEC §20.4).
+ * 'o' — diff the agent's worktree against its merge-base with the repo's merge
+ * base branch. A remote agent's diff comes from its machine (SPEC §20.4).
  */
 export async function handleOpenDiffTool(ctx: ActionCtx) {
   const handle = selectedAgentHandle(ctx);
-  await openDiffTool(ctx, handle && { id: handle.id, prepare: () => handle.diffDirectory().then((cwd) => ({ cwd })) });
+  await openDiffTool(ctx, handle && { id: handle.id, prepare: () => handle.diffDirectory() });
 }
 
 /**
@@ -2517,19 +2517,19 @@ export async function handleOpenDiffToolVsManager(ctx: ActionCtx) {
   const handle = selectedAgentHandle(ctx);
   await openDiffTool(ctx, handle && {
     id: handle.id,
-    prepare: () => handle.diffVsManager().then(({ cwd, ref, label }) => ({ cwd, manager: { ref, label } })),
+    prepare: () => handle.diffVsManager(),
   });
 }
 
 /**
  * What the diff tool opens: the agent's id, and `prepare`, which gets the
- * directory ready (with the manager's branch for `O`). When there is nothing
+ * directory ready and names the ref to diff against. When there is nothing
  * to diff, `prepare` throws or rejects with the notice to show; a throw shows
  * it before the key returns, as before any await.
  */
 interface DiffTarget {
   id: string;
-  prepare(): Promise<{ cwd: string; manager?: { ref: string; label: string } }>;
+  prepare(): Promise<{ cwd: string; ref: string; label: string }>;
 }
 
 /** Shared launcher for the external diff tool; `target` is null when no agent is selected. */
@@ -2545,26 +2545,24 @@ async function openDiffTool(ctx: ActionCtx, target: DiffTarget | null) {
 
   diffToolLaunching = true;
   try {
-    const { cwd, manager } = await target.prepare();
-    launchDiffTool(ctx, cwd, tool, target.id, manager);
+    launchDiffTool(ctx, tool, target.id, await target.prepare());
   } catch (err) {
     ctx.setNotice(err instanceof Error ? err.message : String(err), "error");
   } finally { diffToolLaunching = false; }
 }
 
-function launchDiffTool(ctx: ActionCtx, cwd: string, tool: string, agentId: string, manager?: { ref: string; label: string }) {
+function launchDiffTool(ctx: ActionCtx, tool: string, agentId: string, { cwd, ref, label }: { cwd: string; ref: string; label: string }) {
   if (diffToolsStopped) return;
   // Run diff tool in the worktree against the resolved base ref.
   // 'exec' replaces bash so kill signals reach the actual process tree.
   // WEBDIFF_RUN_IN_PROCESS=1 prevents webdiff from forking/detaching, keeping
   // the HTTP server under ib's control (harmless for other diff tools).
   const proc = Bun.spawn(
-    manager ? ["/bin/bash", "-c", 'exec $1 $2', "--", tool, manager.ref]
-      : ["/bin/bash", "-c", 'exec $1 $(git merge-base HEAD main)', "--", tool],
+    ["/bin/bash", "-c", 'exec $1 $2', "--", tool, ref],
     { cwd, stdout: "ignore", stderr: "pipe", env: { ...process.env, WEBDIFF_RUN_IN_PROCESS: "1" } },
   );
   activeDiffProc = { proc, agentId };
-  ctx.setNotice(`Opened diff vs ${manager?.label ?? "merge-base with main"} in ${tool}`, "info");
+  ctx.setNotice(`Opened diff vs ${label} in ${tool}`, "info");
 
   // Report errors asynchronously, stripping newlines for single-line status bar display
   (async () => {

@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeEach, afterEach, spyOn, setDefaultTimeout } from "bun:test";
-import { loadRegistry, saveRegistry, addRepo, removeRepo, renameRepo, listRepos, repoDisplayName, setRepoDefaultAgentType, setRepoNotes, checkNewRepoEntry, readRegistryStrict } from "./registry";
+import { loadRegistry, saveRegistry, addRepo, removeRepo, renameRepo, listRepos, repoDisplayName, setRepoDefaultAgentType, setRepoMergeBase, setRepoNotes, checkNewRepoEntry, readRegistryStrict } from "./registry";
 import { join } from "path";
 import { chmod, mkdtemp, open, stat, rm, mkdir, symlink } from "fs/promises";
 import { tmpdir } from "os";
@@ -551,6 +551,18 @@ describe("registry", () => {
   });
 
   // --- setRepoNotes ---
+
+  test("setRepoMergeBase sets, refuses a name git could misread, clears, and fails for an unknown path", async () => {
+    await addRepo("/tmp/merge-base");
+    expect(await setRepoMergeBase("/tmp/merge-base", "release/1.0")).toMatchObject({ ok: true });
+    for (const branch of ["", "-f", "a b", "../main"]) {
+      expect(await setRepoMergeBase("/tmp/merge-base", branch)).toMatchObject({ ok: false });
+    }
+    expect((await loadRegistry()).repos[0]!.mergeBase).toBe("release/1.0");
+    expect(await setRepoMergeBase("/tmp/merge-base", null)).toMatchObject({ ok: true });
+    expect((await loadRegistry()).repos[0]).not.toHaveProperty("mergeBase");
+    expect(await setRepoMergeBase("/tmp/nowhere", "muse")).toMatchObject({ ok: false });
+  });
 
   test("setRepoNotes sets the field and persists", async () => {
     const repoDir = join(tempDir, "myrepo");

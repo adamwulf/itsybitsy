@@ -1099,6 +1099,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     await waitFor(() => view.notice?.includes(registry) === true);
     expect(repo.defaultAgentType).toBe("worker");
     view.setNotice("", "info");
+    view.handleInput("\t"); // focus the merge base
     view.handleInput("\t"); // focus notes
     view.infoPanel.notesEditor.setText("new draft");
     view.handleInput("\x1b[Z"); // blur notes
@@ -4457,7 +4458,8 @@ describe("focus cycling", () => {
     expect(dashboard.agentTree.selectByRepoPath("/repos/test")).toBe(true);
     dashboard.syncSelectedAgent();
     dashboard.handleInput("\t"); // agent-tree → info
-    dashboard.handleInput("\t"); // info default-type → notes sub-field
+    dashboard.handleInput("\t"); // info default-type → merge-base sub-field
+    dashboard.handleInput("\t"); // merge-base → notes sub-field
     expect(dashboard.focus).toBe("info");
     expect(dashboard.infoPanel.subField).toBe("notes");
 
@@ -10211,13 +10213,14 @@ describe("Git Status commit count (§11.4)", () => {
    * Fake git for the Git Status probes. Returns the array it records every
    * `rev-list` range into, and answers 5 for a range against `main` and 3 for
    * a range against a manager's branch, so a test can tell the two apart.
+   * An earlier test's probe can still be running: only this repo's count.
    */
   function fakeGit(): string[] {
     const ranges: string[] = [];
     gitStatusSpawnCtx.set((cmd: string[]) => {
       if (cmd.includes("rev-list")) {
         const range = cmd[cmd.length - 1]!;
-        ranges.push(range);
+        if (cmd[2]!.startsWith("/tmp/repo-git-count/")) ranges.push(range);
         return makeSpawnResult(0, range.startsWith("main..") ? "5\n" : "3\n");
       }
       if (cmd.includes("rev-parse")) return makeSpawnResult(0, "abc1234\n");
@@ -16304,7 +16307,7 @@ describe("Unified peer repos in the Agents tree", () => {
       await writeFile(tool, '#!/bin/bash\nprintf "%s\\n" "$1" > ../launched\n', { mode: 0o700 });
       dashboard.diffTool = tool;
       dashboard.handleInput("o");
-      await waitFor(() => dashboard.notice === `Opened diff vs merge-base with main in ${tool}` && !agentActions.getDiffToolLaunching());
+      await waitFor(() => dashboard.notice === `Opened diff vs merge-base on Laptop B in ${tool}` && !agentActions.getDiffToolLaunching());
       const [name] = await readdir(join(staging, "diffs"));
       const dir = join(staging, "diffs", name!);
       await waitFor(() => agentActions.getActiveDiffProc() === null);
@@ -16428,7 +16431,7 @@ describe("Unified peer repos in the Agents tree", () => {
           await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
         } finally { pull.mockRestore(); }
       }
-      expect(dashboard.notice).toBe(`Opened diff vs merge-base with main in ${tool}`);
+      expect(dashboard.notice).toBe(`Opened diff vs merge-base on Laptop B in ${tool}`);
       expect(stripAnsi(dashboard.render(WIDTH)[0]!)).not.toContain("pulling itsybitsy…");
       // The copy came from the first reply: the peer was asked once.
       expect(service.fetchAgentDiff).toHaveBeenCalledTimes(1);
@@ -16597,7 +16600,7 @@ describe("Unified peer repos in the Agents tree", () => {
       }
       expect(started).toBe(2);
       expect(most).toBe(1);
-      expect(dashboard.notice).toBe(`Opened diff vs merge-base with main in ${tool}`);
+      expect(dashboard.notice).toBe(`Opened diff vs merge-base on Laptop B in ${tool}`);
     });
 
     test("the pull keeps the checkout's own core.sshCommand, in batch mode, and asks no askpass program or credential manager", async () => {
@@ -16615,7 +16618,7 @@ describe("Unified peer repos in the Agents tree", () => {
       const userSsh = process.env.GIT_SSH_COMMAND;
       delete process.env.GIT_SSH_COMMAND;
       try {
-        expect(await pressO(dashboard)).toBe(`Opened diff vs merge-base with main in ${tool}`);
+        expect(await pressO(dashboard)).toBe(`Opened diff vs merge-base on Laptop B in ${tool}`);
       } finally {
         if (userSsh !== undefined) process.env.GIT_SSH_COMMAND = userSsh;
       }
@@ -19513,6 +19516,100 @@ describe("Repo header main hash (§8.11)", () => {
     dashboard.syncSelectedAgent();
     expect(dashboard.infoPanel.repoMainHead).toBeNull();
     expect(dashboard.rightPane.repoMainHead).toBeNull();
+  });
+});
+
+describe("Merge Base field (§3.8)", () => {
+  const PATH = "/repos/test";
+  const MAIN = "0".repeat(40);
+  const MUSE = "1".repeat(40);
+  let home: string;
+
+  beforeEach(async () => {
+    home = await mkdtemp(join(tmpdir(), "ib-merge-base-field-"));
+    setUserHome(home);
+    await Bun.write(join(home, ".itsybitsy", "repos.json"), JSON.stringify({ repos: [{ path: PATH, name: "test" }] }));
+  });
+  afterEach(async () => {
+    gitStatusSpawnCtx.reset();
+    resetUserHome();
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const saved = async () => (await Bun.file(join(home, ".itsybitsy", "repos.json")).json()).repos[0].mergeBase;
+  const panel = (dashboard: DashboardComponent) => stripAnsi(dashboard.infoPanel.render(120).join("\n"));
+
+  /** The repo header selected, its Merge Base field focused. `branches` is what git lists, or its failure. */
+  function focusField(branches: string[] | null): DashboardComponent {
+    gitStatusSpawnCtx.set((cmd: string[]) => {
+      if (cmd.includes("for-each-ref")) return branches === null ? makeSpawnResult(128, "", "fatal: not a git repository") : makeSpawnResult(0, branches.join("\n"));
+      if (cmd.includes("refs/heads/main^{commit}")) return makeSpawnResult(0, MAIN);
+      return cmd.includes("refs/heads/muse^{commit}") ? makeSpawnResult(0, MUSE) : makeSpawnResult(1);
+    });
+    const dashboard = makeDashboard();
+    dashboard.setRepos([{ path: PATH, name: "test" }]);
+    dashboard.onUpdate([], [makeFlatRepoHeader("test", PATH, false, false, false)], [], []);
+    expect(dashboard.agentTree.selectByRepoPath(PATH)).toBe(true);
+    dashboard.syncSelectedAgent();
+    dashboard.handleInput("\t"); // agent-tree → info, on the default type
+    dashboard.handleInput("\t"); // → merge base
+    expect(dashboard.infoPanel.subField).toBe("merge-base");
+    dashboard.render(200);
+    return dashboard;
+  }
+
+  test("Space opens the branches, a choice is saved and shown with its own hash, and Delete goes back to main", async () => {
+    const dashboard = focusField(["feature", "agent/worker", "muse", "main"]);
+    expect(panel(dashboard)).toContain("Merge Base: main");
+    await waitFor(() => dashboard.infoPanel.repoMainHead === MAIN, { message: "main's hash" });
+
+    dashboard.handleInput(" ");
+    await waitFor(() => dashboard.dialog !== null, { message: "the branch picker" });
+    const picker = assertDialog(dashboard.dialog, "fuzzy");
+    expect(picker.allItems).toEqual(["feature", "muse", "main"]);
+    expect(picker.selectedIndex).toBe(2); // the branch in use
+    for (const key of "muse") dashboard.handleInput(key);
+    dashboard.handleInput("\r");
+    expect(dashboard.dialog).toBeNull();
+    await waitFor(async () => await saved() === "muse", { message: "muse to be saved" });
+    await waitFor(() => dashboard.infoPanel.repoMainHead === MUSE, { message: "muse's hash" });
+    expect(panel(dashboard)).toContain("Merge Base: muse");
+    expect(panel(dashboard)).toContain(`muse: ${MUSE}`);
+    expect(stripAnsi(dashboard.rightPane.render(120).join("\n"))).toContain(`muse: ${MUSE}`);
+    // A later selection sync reads the same value.
+    dashboard.syncSelectedAgent();
+    expect(dashboard.infoPanel.repoMergeBase).toBe("muse");
+
+    dashboard.handleInput("\x7f");
+    await waitFor(async () => await saved() === undefined, { message: "the setting to be cleared" });
+    await waitFor(() => dashboard.infoPanel.repoMainHead === MAIN, { message: "main's hash again" });
+    expect(panel(dashboard)).toContain("Merge Base: main");
+  });
+
+  test("Enter opens it too; Escape changes nothing; a git failure is a notice", async () => {
+    const dashboard = focusField(["muse", "main"]);
+    dashboard.handleInput("\r");
+    await waitFor(() => dashboard.dialog !== null, { message: "the branch picker" });
+    dashboard.handleInput("\x1b");
+    expect(dashboard.dialog).toBeNull();
+    expect(dashboard.infoPanel.repoMergeBase).toBe("main");
+    expect(await saved()).toBeUndefined();
+
+    const failing = focusField(null);
+    failing.handleInput(" ");
+    await waitFor(() => failing.notice === "Could not list branches: fatal: not a git repository", { message: "the notice" });
+    expect(failing.dialog).toBeNull();
+  });
+
+  test("Tab goes default type → merge base → notes, and Shift-Tab back", () => {
+    const dashboard = focusField(["main"]);
+    dashboard.handleInput("\t");
+    expect(dashboard.infoPanel.subField).toBe("notes");
+    dashboard.handleInput("\x1b[Z");
+    expect(dashboard.infoPanel.subField).toBe("merge-base");
+    dashboard.handleInput("\x1b[Z");
+    expect(dashboard.infoPanel.subField).toBe("default-type");
+    expect(dashboard.focus).toBe("info");
   });
 });
 

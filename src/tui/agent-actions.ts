@@ -25,6 +25,7 @@ import {
 } from "../ib-commands";
 import { approveDenials, INVALID_PERMISSION_ENTRY, type PermissionChangeResult } from "../agent-permissions";
 import { approvalLabel } from "../denial-groups";
+import { singleLine } from "../peers/single-line";
 import { localDenialsKey, type DenialsPane } from "./denials-pane";
 import { repoNameFromFolder, sanitizeAgentNameInput } from "../validation";
 import type { NewAgentOptions, IbCommandResult } from "../ib-commands";
@@ -2400,7 +2401,10 @@ export function handleConfirmDenials(ctx: ActionCtx) {
       ctx.executeAndRefresh(async () => {
         const result = await approveDenials(agent, approvals).finally(() => denials.applying.delete(key));
         if (!result.ok) {
-          ctx.setNotice(result.stderr || result.stdout, "error");
+          const error = result.stderr || result.stdout;
+          ctx.setNotice(error, "error");
+          // The notice is one row and goes away; the agent may be left stopped.
+          ctx.addError?.(singleLine(`Approving denials for ${agent.id}: ${error}`));
           return;
         }
         denials.deselect(key, approvals);

@@ -7356,6 +7356,7 @@ describe("input field integration", () => {
         expect(approve.mock.calls.map(([agent, list]) => [agent.id, list])).toEqual([["agent-a", approvals]]);
         // A failure keeps the selection for another try; a success drops it.
         expect((dashboard as any).lastSentNotice).toBe("resume failed");
+        expect(dashboard.rightPane.errors.map(stripAnsi).join()).toEndWith(" Approving denials for agent-a: resume failed");
         expect(selectedDenials(dashboard)).toHaveLength(2);
         approve.mockResolvedValue({ ok: true, exitCode: 0, stdout: "", stderr: "" });
         await confirm();

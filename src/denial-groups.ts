@@ -115,7 +115,7 @@ function parseTool(invoked: string, command: string | undefined): Parsed {
   // An approval of the bare name would allow every command.
   if (command === undefined) return { key, label, subject, approvals: [], blocked: "the log does not say which command" };
   const approvals = commandPatterns(command).map((pattern): Approval => ({ kind: "tool", pattern }));
-  return { key, label, subject, approvals, ...(approvals.length === 0 && { blocked: "no allow-list pattern can match this command" }) };
+  return { key, label, subject, approvals, ...(approvals.length === 0 && { blocked: "no approval offered here matches this command" }) };
 }
 
 /** Why `path` cannot be approved, or undefined. An approval covers everything below the path. */

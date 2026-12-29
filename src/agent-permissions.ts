@@ -250,7 +250,8 @@ export async function approveDenials(agent: Agent, approvals: readonly Approval[
   const result = await refreshAgentSandbox({ ...agent, meta }, {
     grants: { allowRead: paths("read"), allowWrite: paths("write"), domains: approvals.flatMap(a => a.kind === "domain" ? [a.domain] : []) },
     resumeNotice: `Your sandbox permissions have been updated. The user approved: ${approvals.map(approvalLabel).join(", ")}. You may retry what was denied.`,
-  });
+    // Such as a full disk after the grants were saved: say what was saved then too.
+  }).catch((err): IbCommandResult => failed(err instanceof Error ? err.message : String(err)));
   if (result.ok) return result;
   // A refresh saves the grants before it resumes the agent.
   const stored = (await readAgentMeta(agentDir)).meta?.grants;
@@ -258,6 +259,9 @@ export async function approveDenials(agent: Agent, approvals: readonly Approval[
     (approval.kind === "domain" ? stored?.domains : approval.op === "read" ? stored?.allowRead : stored?.allowWrite)
       ?.includes(approval.kind === "domain" ? approval.domain : approval.path));
   if (saved.length === 0) return result;
-  const what = saved.length === approvals.length ? "The approvals are saved" : `Saved only ${saved.map(approvalLabel).join(", ")}`;
-  return { ...result, stderr: `${what}, but the refresh failed: ${result.stderr}` };
+  if (saved.length < approvals.length) {
+    return { ...result, stderr: `Saved only ${saved.map(approvalLabel).join(", ")}, but the refresh failed: ${result.stderr}` };
+  }
+  // No row is left to select, so Enter cannot try again.
+  return { ...result, stderr: `The approvals are saved, but the refresh failed: ${result.stderr}. Fix the cause, then run 'ib sandbox refresh ${agent.id}'` };
 }

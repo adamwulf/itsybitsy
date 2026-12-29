@@ -475,6 +475,7 @@ class StatusBarComponent implements Component {
    */
   hintFilter: () => (action: KeyAction) => boolean = () => () => true;
   hasResolvableWarnings = false;
+  denialsFocused = false;
 
   invalidate(): void {}
 
@@ -1107,7 +1108,7 @@ export class DashboardComponent implements Component {
    * `ActionCtx` team-send branch and `@`-jump's `setFocus("agent-tree")`) can
    * read/write it through ctx without going through dashboard internals.
    */
-  focusManager = new FocusManager();
+  focusManager = new FocusManager("agent-tree", () => this.onePaneVisible);
   inputField: InputFieldComponent;
   coordinatorInputField: InputFieldComponent;
   repoCoordinatorInputField: InputFieldComponent;
@@ -2239,6 +2240,13 @@ export class DashboardComponent implements Component {
   get rightPaneVisible(): boolean {
     if (this.teamChannelVisible || (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected)) return false;
     return !this.remoteSelection || this.remoteSelection.kind === "remote-agent";
+  }
+
+  /** Whether one pane fills the main area: TREE, a full-width mode or a repo's scheduled messages. */
+  private get onePaneVisible(): boolean {
+    const { mode, selectedRepo } = this.rightPane;
+    return this.expandedAgentsTreeVisible
+      || (this.rightPaneVisible && (FULL_WIDTH_MODES.has(mode) || (mode === "SCHEDULED MESSAGES" && selectedRepo !== null)));
   }
 
   /** Whether TREE draws the Agents tree in the main area; the sidebar then hides its own. */
@@ -4461,6 +4469,12 @@ export class DashboardComponent implements Component {
     return this.rightPane.mode === "DENIALS" && this.focus === "right-pane" && this.rightPaneVisible;
   }
 
+  /** `J` / `K` in a focused DENIALS: its last or first row. */
+  jumpDenials(end: "last" | "first"): void {
+    this.rightPane.moveDenialCursor(end === "last" ? Infinity : -Infinity);
+    this.tui?.requestRender();
+  }
+
   private get scheduledMessagesFocused(): boolean {
     if (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected) {
       return this.coordinatorViewMode === "SCHEDULED MESSAGES" && this.focus === "coordinator";
@@ -4676,7 +4690,7 @@ export class DashboardComponent implements Component {
     const repoSchedule = this.rightPane.mode === "SCHEDULED MESSAGES" && this.rightPane.selectedRepo !== null;
     const isFullWidth = remoteCoordinator !== null || (!remoteView && (isCoordinatorView || repoSchedule || FULL_WIDTH_MODES.has(this.rightPane.mode)));
     this.rightPane.scheduledFocused = this.scheduledMessagesFocused;
-    this.rightPane.denials.focused = this.denialsFocused;
+    this.rightPane.denials.focused = this.statusBar.denialsFocused = this.denialsFocused;
 
     // Header. Its alert shows a remote diff's pull (leadingPending), the
     // transient notice, then each peer transfer in flight (SPEC §20.5), then
@@ -5112,7 +5126,8 @@ export class DashboardComponent implements Component {
 
     const fixedChars = leftPad + leftTitle.length + rightTitle.length + rightPad;
     const fillCount = Math.max(1, mainWidth - fixedChars);
-    const sep = `${leftDashColor}${"─".repeat(leftPad)}${RESET}${leftTitleStyle}${leftTitle}${RESET}${rightTitleStyle}${rightTitle}${RESET}${leftDashColor}${"─".repeat(fillCount)}${RESET}${rightDashColor}${"─".repeat(rightPad)}${RESET}`;
+    // One pane, so one title: both names highlight together.
+    const sep = `${leftDashColor}${"─".repeat(leftPad)}${RESET}${rightTitleStyle}${leftTitle}${rightTitle}${RESET}${leftDashColor}${"─".repeat(fillCount)}${RESET}${rightDashColor}${"─".repeat(rightPad)}${RESET}`;
     return truncateToWidth(sep, mainWidth, "");
   }
 

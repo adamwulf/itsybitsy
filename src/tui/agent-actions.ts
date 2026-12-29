@@ -24,7 +24,7 @@ import {
   teamCreate, teamAdd, teamDelete, teamRemove, teamRemoveStoredMember,
 } from "../ib-commands";
 import { approveDenials, INVALID_PERMISSION_ENTRY, type PermissionChangeResult } from "../agent-permissions";
-import { approvalLabel } from "../denial-groups";
+import { approvalLabel, opensHome, type Approval } from "../denial-groups";
 import { singleLine } from "../peers/single-line";
 import { localDenialsKey, type DenialsPane } from "./denials-pane";
 import { repoNameFromFolder, sanitizeAgentNameInput } from "../validation";
@@ -304,6 +304,7 @@ export interface ActionCtx {
     mode: PaneMode;
     agent: Agent | null;
     denials: Pick<DenialsPane, "cycle" | "refusal" | "selectedFor" | "deselect" | "applying">;
+    moveDenialCursor(delta: number): void;
     repoCoordinatorAgent: Agent | null;
     filteredQuestions: PendingQuestion[];
     questionsSelectedIndex: number;
@@ -2366,6 +2367,8 @@ export function handleFuzzyAgent(ctx: ActionCtx) {
 export function handleSelectDenial(ctx: ActionCtx) {
   const refusal = ctx.rightPane.denials.cycle();
   if (refusal) ctx.setNotice(refusal, "error");
+  // The row can now be longer: scroll to what it says would be approved.
+  else ctx.rightPane.moveDenialCursor(0);
   ctx.tui?.requestRender();
 }
 
@@ -2386,7 +2389,10 @@ export function handleConfirmDenials(ctx: ActionCtx) {
     ctx.setNotice(`Still refreshing the sandbox of ${agent.id}`, "error");
     return;
   }
-  const listed = approvals.slice(0, MAX_LISTED_APPROVALS).map(approval => truncateToWidth(`  ${approvalLabel(approval)}`, dialogTitleMaxWidth(DIALOG_WIDTH), "…"));
+  // Widening a path can reach the home folder: say so, on a row that is always listed.
+  const wide = (approval: Approval) => approval.kind === "path" && opensHome(approval.path);
+  const listed = [...approvals.filter(wide), ...approvals.filter(approval => !wide(approval))].slice(0, MAX_LISTED_APPROVALS)
+    .map(approval => truncateToWidth(`  ${wide(approval) ? "your whole home folder: " : ""}${approvalLabel(approval)}`, dialogTitleMaxWidth(DIALOG_WIDTH), "…"));
   if (approvals.length > listed.length) listed.push(`  and ${approvals.length - listed.length} more, marked [x] in the pane`);
   ctx.showDialog({
     type: "confirm",

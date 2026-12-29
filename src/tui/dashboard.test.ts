@@ -7232,9 +7232,9 @@ describe("input field integration", () => {
         dashboard.handleInput("\t"); // send → right-pane
         dashboard.jumpToMode(mode);
 
-        // The draft is off screen: Shift-Tab must not arm its [Send].
+        // The agent's pane is off screen with its draft: Shift-Tab must not arm its [Send].
         dashboard.handleInput("\x1b[Z");
-        expect(dashboard.focus).toBe("active-agent");
+        expect(dashboard.focus).toBe("info");
         expect(dashboard.subFocus).toBe("pane");
         // Nor does Tab stop at the hidden input.
         dashboard.handleInput("\t");
@@ -7279,6 +7279,91 @@ describe("input field integration", () => {
         dashboard.handleInput("j");
         expect(dashboard.selectedAgent?.id).toBe("agent-b");
       });
+    });
+
+    test("J and K go to its last and first row, and select repos again once it loses focus", () => {
+      const dashboard = denialsDashboard();
+      withTerminalSize(160, 30, () => {
+        const cursor = () => stripAnsi(dashboard.render(160).join("\n")).split("\n").find(row => row.includes("▸ ["));
+        const footer = () => stripAnsi(dashboard.render(160).join("\n"));
+        dashboard.handleInput("J");
+        expect(cursor()).toContain("Bash(make)");
+        dashboard.handleInput("K");
+        expect(cursor()).toContain("Bash(git pull)");
+        expect(footer()).toContain("J/K: last/first");
+        dashboard.focusManager.setFocus("agent-tree");
+        expect(footer()).toContain("J/K: repo");
+        const moveToRepo = spyOn(dashboard.agentTree, "moveToRepo");
+        dashboard.handleInput("J");
+        expect(moveToRepo).toHaveBeenCalledWith(1);
+      });
+    });
+
+    test("Space on the last row scrolls down to the wider path it now shows", () => {
+      const dashboard = denialsDashboard();
+      const path = `/opt/${"long-folder-name/".repeat(4)}file`;
+      dashboard.rightPane.denialsContent = parseDenials([
+        ...Array.from({ length: 40 }, (_, i) => denial(`tool${i}`, 2)),
+        `[2026-12-28 16:00:01] [Sandbox] file-read-data process="x" pid=1 target="${path}" launch=l boot=b mach=1`,
+      ]);
+      dashboard.rightPane.updateContent();
+      withTerminalSize(160, 30, () => {
+        const paths = () => stripAnsi(dashboard.render(160).join("\n")).split("/opt/long-folder-name").length - 1;
+        dashboard.handleInput("J");
+        expect(paths()).toBe(1);
+        dashboard.handleInput(" ");
+        dashboard.handleInput(" ");
+        expect(paths()).toBe(2);
+      });
+    });
+
+    test("is one Tab stop with the agent's name, and the agent's own pane has its stop back in a split mode", () => {
+      const dashboard = denialsDashboard();
+      withTerminalSize(160, 30, () => {
+        expect(dashboard.render(160).join("\n")).toContain(`${REVERSE}${BOLD} agent-a  DENIALS ${RESET}`);
+        const stops = (key: string, count: number) => Array.from({ length: count }, () => { dashboard.handleInput(key); return dashboard.focus; });
+        expect(stops("\t", 3)).toEqual(["agent-tree", "info", "right-pane"]);
+        expect(stops("\x1b[Z", 3)).toEqual(["info", "agent-tree", "right-pane"]);
+        dashboard.jumpToMode("AGENT LOG");
+        dashboard.handleInput("\x1b[Z");
+        expect(dashboard.focus).toBe("active-agent");
+        // From the agent's pane, DENIALS takes the focus only while it shows.
+        dashboard.jumpToMode("DENIALS");
+        expect(dashboard.denialsFocused).toBe(true);
+        dashboard.jumpToMode("AGENT LOG");
+        expect(dashboard.focus).toBe("active-agent");
+      });
+    });
+
+    test("with no agent in a split mode, the mode's title highlights only for its own stop", () => {
+      const dashboard = makeDashboard();
+      withTerminalSize(160, 30, () => {
+        const highlighted = (focus: "active-agent" | "right-pane") => {
+          dashboard.focusManager.setFocus(focus);
+          return dashboard.render(160).join("\n").includes(`${REVERSE}${BOLD} AGENT LOG ${RESET}`);
+        };
+        expect(highlighted("right-pane")).toBe(true);
+        expect(highlighted("active-agent")).toBe(false);
+      });
+    });
+
+    test("the dialog lists first, and labels, a path that opens the whole home folder", () => {
+      setUserHome("/opt/me");
+      try {
+        const dashboard = denialsDashboard();
+        dashboard.rightPane.denialsContent = parseDenials([
+          ...Array.from({ length: 11 }, (_, i) => denial(`tool${i}`, 2)),
+          '[2026-12-28 16:00:01] [Sandbox] file-read-data process="x" pid=1 target="/opt/me/notes" launch=l boot=b mach=1',
+        ]);
+        dashboard.rightPane.updateContent();
+        for (let i = 0; i < 11; i++) for (const key of [" ", "j"]) dashboard.handleInput(key);
+        for (const key of [" ", " ", "\r"]) dashboard.handleInput(key);
+        const lines = assertDialog(dashboard.dialog!, "confirm").prompt.split("\n");
+        expect(lines[2]).toBe("  your whole home folder: read /opt/me");
+        expect(lines.at(-1)).toContain("and 2 more");
+      } finally {
+        resetUserHome();
+      }
     });
 
     test("after a switch to another agent, no key acts on the first one's selection", () => {
@@ -13828,7 +13913,7 @@ describe("Unified peer repos in the Agents tree", () => {
       // Tab reaches the right pane, whose title shows the focus, as on a local agent.
       for (let i = 0; i < 10 && dashboard.focus !== "right-pane"; i++) dashboard.handleInput("\t");
       expect(dashboard.focus).toBe("right-pane");
-      expect(dashboard.render(WIDTH)[1]).toContain(`${REVERSE}${BOLD} ERRORS `);
+      expect(dashboard.render(WIDTH)[1]).toContain(`${REVERSE}${BOLD} Laptop B/abc-nick  ERRORS ${RESET}`);
       // A split mode reads the capture again.
       dashboard.jumpToMode("AGENT LOG");
       expect(timers.size).toBe(1);
@@ -14455,6 +14540,17 @@ describe("Unified peer repos in the Agents tree", () => {
     expect(dashboard.infoPanel.render(60).map(stripAnsi).join("\n")).toContain("Agents: 2");
     selectByKey(dashboard, agentKey(PEER_C, "app", "agent-1"));
     expect(dashboard.infoPanel.render(60).map(stripAnsi).join("\n")).toContain("Machine: Laptop C · offline");
+  });
+
+  test("TREE is one Tab stop on a remote-only header too", () => {
+    const { dashboard } = setup();
+    selectByKey(dashboard, repoKey("itsybitsy"));
+    dashboard.jumpToMode("TREE");
+    dashboard.focusManager.setFocus("info");
+    dashboard.handleInput("\t");
+    expect(dashboard.focus).toBe("right-pane");
+    dashboard.handleInput("\t");
+    expect(dashboard.focus).toBe("agent-tree");
   });
 
   test("on a remote row no local path runs: no tmux setAgent, no git probe, no right-pane loader", async () => {
@@ -16327,8 +16423,10 @@ describe("Unified peer repos in the Agents tree", () => {
         expect(dashboard.notice).toBe("Diff tool is already launching");
       } finally {
         gate.resolve();
-        await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
-        pull.mockRestore();
+        // Restored even when the wait fails: the next test would wrap a spy left here around itself, and never end.
+        try {
+          await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
+        } finally { pull.mockRestore(); }
       }
       expect(dashboard.notice).toBe(`Opened diff vs merge-base with main in ${tool}`);
       expect(stripAnsi(dashboard.render(WIDTH)[0]!)).not.toContain("pulling itsybitsy…");
@@ -16359,8 +16457,10 @@ describe("Unified peer repos in the Agents tree", () => {
         agentActions.stopDiffTools();
       } finally {
         gate.resolve();
-        await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
-        pull.mockRestore();
+        // Restored even when the wait fails: the next test would wrap a spy left here around itself, and never end.
+        try {
+          await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
+        } finally { pull.mockRestore(); }
       }
       expect(await head(local)).toBe(base);
       expect(agentActions.getActiveDiffProc()).toBeNull();
@@ -17559,7 +17659,7 @@ describe("Unified peer repos in the Agents tree", () => {
     const worker = dashboard.agentTree.selectedRemote!;
     if (worker.kind !== "remote-agent") throw new Error("expected a remote agent");
     const repoCoordinator = remoteAgentHandle(dashboard, { ...worker, remote: { ...worker.remote, agentType: "repo-coordinator" } });
-    expect(footerHints("agent", (action) => footerShows(dashboard, repoCoordinator, action), { pendingQuestions: 0, hasResolvableWarnings: true })).toEqual([
+    expect(footerHints("agent", (action) => footerShows(dashboard, repoCoordinator, action), { pendingQuestions: 0, hasResolvableWarnings: true, denialsFocused: false })).toEqual([
       ["j/k: select", "J/K: repo", ";/l: scroll", "p/n: pane", "q: questions", "s: send"],
       ["@: jump", "/: commands", "a: new agent", "?: help", "h: setup"],
     ]);
@@ -19164,6 +19264,8 @@ describe("footer and palette regressions (plan Phase 6)", () => {
       "kill orphaned tmux session (in ERRORS) — Enter",
       "select denial to approve / widen it (in DENIALS) — Space",
       "approve selected denials and refresh sandbox (in DENIALS) — Enter",
+      "go to last denial (in DENIALS) — J",
+      "go to first denial (in DENIALS) — K",
       "send message — s",
       "cross-repo send — E",
       "merge agent — m",

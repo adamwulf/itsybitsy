@@ -4,7 +4,7 @@ import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseDenials } from "./agents";
-import { approvalLabel, approvalRefused, commandPatterns, groupDenials, isApproved, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "./denial-groups";
+import { approvalLabel, approvalRefused, commandPatterns, groupDenials, isApproved, widerPath, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "./denial-groups";
 import { resetUserHome, setUserHome } from "./home";
 import { allowListDenialReason, formatDenialLog } from "./hooks/shared";
 import { prepareAccessTable } from "./sandbox";
@@ -181,6 +181,14 @@ describe("approvals", () => {
     // The same when the read-only path is approved along with it.
     expect(covered([parent, ...read!.approvals], [read, write])).toEqual([true, false]);
     expect(covered([{ kind: "tool", pattern: "Bash(git:*)" }], [push], policy({ deny: ["Bash(git push:*)"] }))).toEqual([false]);
+  });
+
+  test("widerPath offers no folder whose grant a more specific read-only path beats", () => {
+    const [write] = group(kernel("file-write-data", join(home, "d/e/a")));
+    const exact: Approval = { kind: "path", op: "write", path: join(home, "d/e/a") };
+    expect(widerPath(write!, exact, policy())).toEqual({ ...exact, path: join(home, "d/e") });
+    expect(widerPath(write!, exact, policy({ access: table({ allowRead: [exact.path] }) }))).toBeUndefined();
+    expect(widerPath(write!, { ...exact, path: "/opt" }, policy())).toBeUndefined();
   });
 
   test("an approval covers the denied path however the agent spelled it: letter case, or through a symlink", async () => {

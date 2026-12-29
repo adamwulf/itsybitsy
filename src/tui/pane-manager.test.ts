@@ -17,7 +17,7 @@ import { closeOsc8, OSC8_OPEN, OSC8_CLOSE } from "../hyperlinks";
 import { stripAnsi } from "../parse-state";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import { parseDenials } from "../agents";
-import { approvalLabel } from "../denial-groups";
+import { approvalLabel, withApprovals } from "../denial-groups";
 import { prepareAccessTable } from "../sandbox";
 import { localDenialsKey, REMOTE_DENIALS_POLICY, type DenialsPolicy } from "./denials-pane";
 import { CYAN, YELLOW, RESET } from "./colors";
@@ -626,7 +626,7 @@ describe("RightPaneComponent", () => {
     expect(shown(rp).filter(Boolean)).toEqual([
       " 5 denial(s), 1 collector alert(s) · 5 unique · 2 still denied · 1 approved since · 2 cannot be approved here · 0",
       " selected for the next refresh",
-      " [ Confirm 0 approval(s) & refresh sandbox ]  j/k: move · Space: select, again to widen · Enter: confirm",
+      " [ Confirm 0 approval(s) & refresh sandbox ]  j/k/J/K: move · Space: select, again to widen · Enter: confirm",
       " Still denied",
       " ▸ [ ] 2× 12-28 16:00 Bash(git push)",
       "   [ ] 1× 12-28 16:00 a.example",
@@ -670,6 +670,62 @@ describe("RightPaneComponent", () => {
     for (let i = 0; i < 3; i++) rp.denials.cycle();
     expect(shown(rp)[0]).toContain("2 selected for the next refresh");
     expect(shown(rp)[1]).toContain("[ Confirm 1 approval(s) & refresh sandbox ]");
+  });
+
+  test("DENIALS: Space takes a path up one folder at a time to its first, then off", () => {
+    const write = `[2026-12-28 16:00:01] [Sandbox] file-write-create process="x" pid=1 target="/opt/a/b/c.txt" launch=l boot=b mach=1`;
+    const rp = denialsPane([write]);
+    const steps = Array.from({ length: 6 }, () => {
+      expect(rp.denials.cycle()).toBeNull();
+      return selected(rp);
+    });
+    expect(steps).toEqual([["write /opt/a/b/c.txt"], ["write /opt/a/b"], ["write /opt/a"], ["write /opt"], [], ["write /opt/a/b/c.txt"]]);
+    rp.denials.cycle();
+    // A reload keeps the step it is on.
+    rp.denialsContent = parseDenials([write, bashDenial("make", 2)]);
+    rp.updateContent();
+    expect(shown(rp).join("\n")).toContain("[x] 1× 12-28 16:00 write /opt/a/b/c.txt → write /opt/a/b");
+  });
+
+  test("DENIALS: a path selected for reading and, with its folder, for writing is one approval for writing", () => {
+    const read = `[2026-12-28 16:00:02] [Sandbox] file-read-data process="x" pid=1 target="/opt/a/b" launch=l boot=b mach=1`;
+    const write = `[2026-12-28 16:00:01] [Sandbox] file-write-create process="x" pid=1 target="/opt/a/b" launch=l boot=b mach=1`;
+    const rp = denialsPane([read, write]);
+    rp.denials.cycle();
+    rp.moveDenialCursor(1);
+    rp.denials.cycle();
+    rp.denials.cycle();
+    expect(selected(rp)).toEqual(["write /opt/a"]);
+    expect(shown(rp).join("\n")).toContain("2 selected for the next refresh");
+    // The read's row names what is approved for it, after its own selection.
+    expect(shown(rp).join("\n")).toContain("read /opt/a/b → write /opt/a");
+    rp.moveDenialCursor(-1);
+    rp.denials.cycle();
+    expect(shown(rp).join("\n")).toContain("read /opt/a/b → read /opt/a → write /opt/a");
+    rp.denials.deselect(localDenialsKey(rp.agent!), [{ kind: "path", op: "write", path: "/opt/a" }]);
+    expect(shown(rp).join("\n")).toContain("0 selected for the next refresh");
+  });
+
+  test("DENIALS: a reload drops a selected folder that no longer opens its row", () => {
+    const rp = denialsPane([`[2026-12-28 16:00:01] [Sandbox] file-write-create process="x" pid=1 target="/opt/a/b" launch=l boot=b mach=1`]);
+    rp.denials.cycle();
+    rp.denials.cycle();
+    expect(selected(rp)).toEqual(["write /opt/a"]);
+    const { policy } = rp.denialsPolicy;
+    rp.denialsPolicy = { policy: withApprovals([{ kind: "path", op: "read", path: "/opt/a/b" }], policy!), refusal: null };
+    rp.updateContent();
+    expect(selected(rp)).toEqual([]);
+  });
+
+  test("DENIALS: J and K go to the last and the first row", () => {
+    const rp = denialsPane(Array.from({ length: 9 }, (_, i) => bashDenial(`tool${i}`, i)));
+    const cursor = () => shown(rp).find(row => row.includes("▸"));
+    rp.moveDenialCursor(Infinity);
+    expect(cursor()).toContain("Bash(tool0)");
+    rp.moveDenialCursor(1);
+    expect(cursor()).toContain("Bash(tool0)");
+    rp.moveDenialCursor(-Infinity);
+    expect(cursor()).toContain("Bash(tool8)");
   });
 
   test("DENIALS: two commands whose labels look alike are two approvals", () => {

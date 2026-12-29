@@ -859,8 +859,8 @@ export class RightPaneComponent implements Component {
     return Math.max(1, this.displayHeight - view.header.length);
   }
 
-  /** j/k in a focused DENIALS. */
-  moveDenialCursor(delta: 1 | -1): void {
+  /** j/k in a focused DENIALS, with ±Infinity J/K, and with 0 Space, which can lengthen the cursor's row. */
+  moveDenialCursor(delta: number): void {
     if (!this.denials.move(delta)) return;
     this.scrollIntent = null;
     this.denialsNext = "reveal";

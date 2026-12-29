@@ -5,7 +5,7 @@
  * selected for the next sandbox refresh is marked in the first. The right pane
  * owns loading and scrolling; this holds the cursor and the selection.
  */
-import { approvalLabel, approvalRefused, groupDenials, isApproved, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
+import { approvalLabel, approvalRefused, covers, groupDenials, isApproved, mergedApprovals, widerPath, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
 import type { Agent, DenialEntry } from "../agents";
 import { BOLD, CYAN, DIM, GREEN, RESET, YELLOW } from "./colors";
 import { wordWrapLines, wrapLines } from "./wrap";
@@ -84,10 +84,13 @@ export class DenialsPane {
       const groups = this.groups.map(group => this.approved.has(group.key) ? group : approvable(group, current));
       this.groups = SECTIONS.flatMap((_, section) => groups.filter(group => this.section(group) === section));
     }
-    // Enter must approve nothing that no row shows as selected.
-    const selectable = new Set(this.groups.filter(group => !this.approved.has(group.key) && group.approvals.length > 0).map(group => group.key));
+    // Enter must approve nothing that no row shows as selected, or that no longer opens its row.
+    const selectable = new Map(this.groups.filter(group => !this.approved.has(group.key) && group.approvals.length > 0).map(group => [group.key, group]));
     const selection = this.selections.get(agentKey);
-    for (const key of selection?.keys() ?? []) if (!selectable.has(key)) selection!.delete(key);
+    for (const [key, approval] of selection ?? []) {
+      const group = selectable.get(key);
+      if (!group || (current && !isApproved(group, withApprovals([approval], current)))) selection!.delete(key);
+    }
     this.version++;
   }
 
@@ -107,8 +110,8 @@ export class DenialsPane {
     return Math.max(0, this.groups.findIndex(group => group.key === this.cursorKey));
   }
 
-  /** Move the cursor; false when there is no row to move to. */
-  move(delta: 1 | -1): boolean {
+  /** Move the cursor by `delta` rows, ±Infinity to an end; false when there is no row to move to. */
+  move(delta: number): boolean {
     if (this.groups.length === 0) return false;
     this.cursorKey = this.groups[Math.min(this.groups.length - 1, Math.max(0, this.cursorIndex + delta))]!.key;
     return true;
@@ -144,10 +147,11 @@ export class DenialsPane {
 
   /**
    * Space: step the cursor's row through its approvals, narrowest first, then
-   * back to none. Returns why the row cannot be selected, or null.
+   * back to none. A path goes up one folder at a time. Returns why the row
+   * cannot be selected, or null.
    */
   cycle(): string | null {
-    if (this.policy.refusal) return this.policy.refusal;
+    if (!this.policy.policy) return this.policy.refusal;
     const group = this.groups[this.cursorIndex];
     if (!group) return "No denial to select";
     this.cursorKey = group.key;
@@ -156,7 +160,7 @@ export class DenialsPane {
     // By key: a reload parses the approvals anew.
     const current = this.selection.get(group.key);
     const index = current ? group.approvals.findIndex(approval => approvalKey(approval) === approvalKey(current)) : -1;
-    const next = group.approvals[index + 1];
+    const next = current?.kind === "path" ? widerPath(group, current, this.policy.policy) : group.approvals[index + 1];
     if (next) this.selection.set(group.key, next);
     else this.selection.delete(group.key);
     this.version++;
@@ -168,17 +172,15 @@ export class DenialsPane {
     return this.policy.refusal;
   }
 
-  /** What Confirm approves for an agent, without repeats. */
+  /** What Confirm approves for an agent, without what another of its selections covers. */
   selectedFor(agentKey: string): Approval[] {
-    const selection = this.selections.get(agentKey)?.values() ?? [];
-    return [...new Map([...selection].map(approval => [approvalKey(approval), approval])).values()];
+    return mergedApprovals([...this.selections.get(agentKey)?.values() ?? []]);
   }
 
   /** Drop approvals that were made from an agent's selection, whichever agent shows now. */
   deselect(agentKey: string, approvals: readonly Approval[]): void {
-    const done = new Set(approvals.map(approvalKey));
     const selection = this.selections.get(agentKey);
-    for (const [key, approval] of selection ?? []) if (done.has(approvalKey(approval))) selection!.delete(key);
+    for (const [key, approval] of selection ?? []) if (approvals.some(done => covers(done, approval))) selection!.delete(key);
     this.version++;
   }
 
@@ -213,7 +215,7 @@ export class DenialsPane {
     if (this.policy.refusal) header.push(...wrap(`${DIM}${this.policy.refusal}${RESET}`, ""));
     else {
       const button = `[ Confirm ${selected.length} approval(s) & refresh sandbox ]`;
-      const hint = this.focused ? "j/k: move · Space: select, again to widen · Enter: confirm" : "Tab here to select";
+      const hint = this.focused ? "j/k/J/K: move · Space: select, again to widen · Enter: confirm" : "Tab here to select";
       header.push(...wrap(`${selected.length > 0 ? `${BOLD}${GREEN}${button}${RESET}` : `${DIM}${button}${RESET}`}  ${DIM}${hint}${RESET}`, ""));
     }
     header.push(" ");
@@ -223,8 +225,12 @@ export class DenialsPane {
     // All of them together: a more specific read-only path beats a wider one for writing.
     const refreshed = policy && withApprovals(selected, policy);
     const alone = policy ? selected.map(approval => ({ approval, policy: withApprovals([approval], policy) })) : [];
-    const coveredBy = (group: DenialGroup) => refreshed && isApproved(group, refreshed)
-      ? alone.find(({ policy }) => isApproved(group, policy))?.approval : undefined;
+    /** What Confirm approves for a row: its own selection, or another one that covers it. */
+    const approvalFor = (group: DenialGroup) => {
+      const own = this.selection.get(group.key);
+      if (own) return selected.find(approval => covers(approval, own));
+      return refreshed && isApproved(group, refreshed) ? alone.find(({ policy }) => isApproved(group, policy))?.approval : undefined;
+    };
     const rows: string[] = [];
     const entries: DenialsViewEntry[] = [];
     let section = -1;
@@ -234,7 +240,7 @@ export class DenialsPane {
         section = this.section(group);
         rows.push(` ${BOLD}${SECTIONS[section]}${RESET}`);
       }
-      const { mark, label } = this.describe(group, coveredBy);
+      const { mark, label } = this.describe(group, approvalFor);
       const when = group.timestamp.slice(5, 16).replace("T", " ");
       const line = `${mark} ${String(group.count).padStart(countWidth)}× ${DIM}${when}${RESET} ${label}`;
       // Spaces in a command can matter; word-wrapping drops them at a row's end.
@@ -246,16 +252,18 @@ export class DenialsPane {
     return { header, rows, entries };
   }
 
-  /** `coveredBy` finds the selected approval that lets a row not yet approved through. */
-  private describe(group: DenialGroup, coveredBy: (group: DenialGroup) => Approval | undefined): { mark: string; label: string } {
+  /** `approvalFor` finds the selected approval that lets a row not yet approved through. */
+  private describe(group: DenialGroup, approvalFor: (group: DenialGroup) => Approval | undefined): { mark: string; label: string } {
     if (this.approved.has(group.key)) return { mark: `${GREEN} ✓ ${RESET}`, label: `${GREEN}${group.label}${RESET}` };
     if (this.policy.refusal) return { mark: " · ", label: group.label };
-    const own = this.selection.get(group.key);
-    // Another row's approval can cover one that has none of its own.
-    const approval = own ?? coveredBy(group);
+    const approval = approvalFor(group);
     if (!approval && group.blocked) return { mark: `${DIM} – ${RESET}`, label: `${DIM}${group.label} (${group.blocked})${RESET}` };
     if (!approval) return { mark: "[ ]", label: group.label };
-    const wider = approvalLabel(approval) === group.label ? "" : ` → ${BOLD}${approvalLabel(approval)}${RESET}`;
+    // Its own selection too when another one covers it, so that each Space shows.
+    const own = this.selection.get(group.key);
+    const steps = new Set([...(own ? [own] : []), approval].map(approvalLabel));
+    steps.delete(group.label);
+    const wider = [...steps].map(step => ` → ${BOLD}${step}${RESET}`).join("");
     return { mark: `${YELLOW}[${own ? "x" : "+"}]${RESET}`, label: `${YELLOW}${group.label}${RESET}${wider}` };
   }
 }

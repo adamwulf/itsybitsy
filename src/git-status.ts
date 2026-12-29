@@ -60,11 +60,11 @@ export async function getWorktreeHead(cwd: string, run: GitStatusRunner = runGit
   }
 }
 
-/** The full commit hash of the repo's local `main` branch; null when it has none or git fails. */
-export async function getMainHead(repoPath: string, run: GitStatusRunner = runGitStatus): Promise<string | null> {
+/** The full commit hash of the repo's local branch `branch`; null when it has none or git fails. */
+export async function getBranchHead(repoPath: string, branch: string, run: GitStatusRunner = runGitStatus): Promise<string | null> {
   try {
     const { stdout, exitCode } = await run([
-      "git", "-C", repoPath, "rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}",
+      "git", "-C", repoPath, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`,
     ]);
     const hash = stdout.trim();
     return exitCode === 0 && /^[0-9a-f]+$/i.test(hash) ? hash : null;

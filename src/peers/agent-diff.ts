@@ -14,6 +14,7 @@ import { hasSharedCheckoutManager, sharedCheckoutHead, SHARED_CHECKOUT_HEAD_LABE
 import { isCoordinatorType } from "../coordinator-type-names";
 import { transferStagingRoot } from "../runtime-names";
 import type { SpawnFn } from "../types";
+import { repoMergeBase } from "../merge-base";
 import { isValidAgentId } from "../validation";
 import { findSharedAgent, runBoundedGitRead, type BoundedGit, type GitReadBounds, type HostReadOptions } from "./agent-reads";
 import { stagingArea } from "./transfer-owner";
@@ -158,7 +159,7 @@ async function capture(git: BoundedGit, agent: Agent, base: AgentDiffBase, patch
   if (base === "manager") {
     // The local O's checks, in its order, on the host's own record of the agent.
     const id = agent.meta.manager;
-    if (!id) throw new Error("Agent has no manager — use 'o' to diff against main");
+    if (!id) throw new Error(`Agent has no manager — use 'o' to diff against ${await repoMergeBase(agent.repoPath)}`);
     if (await hasSharedCheckoutManager(agent)) {
       const head = await sharedCheckoutHead(agent.repoPath, runGit);
       if ("error" in head) throw new Error(head.error);
@@ -175,9 +176,10 @@ async function capture(git: BoundedGit, agent: Agent, base: AgentDiffBase, patch
     if (same.exitCode === 0) throw new Error(EMPTY_DIFF);
   }
   const sharedHead = manager?.ref === SHARED_CHECKOUT_DIFF_REF ? manager.tip : null;
-  const mergeBase = await run(["merge-base", "HEAD", sharedHead ?? "main"]);
+  const branch = await repoMergeBase(agent.repoPath);
+  const mergeBase = await run(["merge-base", "HEAD", sharedHead ?? `refs/heads/${branch}`]);
   if (mergeBase.exitCode !== 0 || !COMMIT_ID.test(mergeBase.stdout)) {
-    throw new Error(`Could not determine merge-base with ${sharedHead ? SHARED_CHECKOUT_HEAD_LABEL : "main"}`);
+    throw new Error(`Could not determine merge-base with ${sharedHead ? SHARED_CHECKOUT_HEAD_LABEL : branch}`);
   }
   const worktree = await patch([mergeBase.stdout], "Agent diff exceeds 64 MiB");
   if (!manager) {

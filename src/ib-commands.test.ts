@@ -6890,7 +6890,7 @@ describe("mergeAgent (native)", () => {
         }
       });
 
-      test("resolves a detached target's main branch in the requester's directory", async () => {
+      test("resolves a detached target's main branch in the target directory", async () => {
         await makeKeepAgentDir();
         const runner = makeMergeMock({ currentBranch: "" });
         lifecycleSpawnCtx.set(runner);
@@ -13331,6 +13331,8 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await callNewAgent("do work", { name: "test-exit" });
 
     const exitSh = await Bun.file(join(agentsDir, "test-exit", "exit-check.sh")).text();
+    expect(exitSh).toContain('ib merge $(basename "$(dirname "$0")")');
+    expect(exitSh).not.toContain("git checkout main");
     expect(exitSh).toContain("#!/bin/bash");
     expect(exitSh).toContain("UNCOMMITTED CHANGES DETECTED");
   });
@@ -16575,7 +16577,7 @@ describe("mergeCheckAgent (native)", () => {
       await mkdir(join(agentDir, "repo"), { recursive: true });
       setMergeSpawnRunner((cmd: string[]) => {
         spawnCalls.push(cmd);
-        if (cmd.includes("rev-parse") && cmd.includes("main^{commit}")) {
+        if (cmd.includes("rev-parse") && cmd.includes("refs/heads/main^{commit}")) {
           return fail === "resolve"
             ? makeSpawnResult(128, "", "fatal: Needed a single revision")
             : makeSpawnResult(0, "main-tip\n");
@@ -16641,7 +16643,7 @@ describe("mergeCheckAgent (native)", () => {
       expect(result.ok).toBe(false);
       expect(result.stderr).toBe(
         "Could not run the conflict check between 'agent/agent-abc' and 'main': step \"resolve target\" failed.\n" +
-        "git rev-parse --verify main^{commit} (exit 128):\n" +
+        "git rev-parse --verify refs/heads/main^{commit} (exit 128):\n" +
         "  fatal: Needed a single revision",
       );
     });
@@ -16812,7 +16814,7 @@ describe("diffCwd", () => {
 
     const result = await diffCwd();
     expect(result.ok).toBe(true);
-    expect(mergeBaseArgs).toContain("main");
+    expect(mergeBaseArgs).toContain("refs/heads/main");
   });
 });
 

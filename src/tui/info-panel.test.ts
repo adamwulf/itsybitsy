@@ -1191,6 +1191,17 @@ describe("repo main hash", () => {
     expect(lines[at + 1]! + lines[at + 2]!).toBe(hash);
   });
 
+  test("labels the hash and the Merge Base row with the branch set", () => {
+    const panel = new InfoPanelComponent();
+    Object.assign(panel, { selectedRepoHeader: "my-repo", selectedRepoPath: "/repo", repoMainHead: hash, repoMergeBase: "muse", displayHeight: 20 });
+    const lines = panel.render(60).map(line => stripAnsi(line).trimEnd());
+    expect(lines).toContain(`muse: ${hash}`);
+    expect(lines).toContain("Merge Base: muse");
+    panel.focused = true;
+    panel.subField = "merge-base";
+    expect(panel.render(60).map(line => stripAnsi(line).trimEnd())).toContain("Merge Base: muse [Space to choose, Del to reset]");
+  });
+
   test("draws no row without a hash", () => {
     expect(draw(60, null).join("\n")).not.toContain("Main:");
   });

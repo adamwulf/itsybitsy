@@ -12,6 +12,7 @@ import { getResolvableWarnings } from "../health-check";
 import { readAgentLog, readAgentFileWindow, statAgentFileSize, statAgentLogSize, readAgentPrompt, parseDenials, resolveAgentIcon } from "../agents";
 import { diffAgent, statusAgent } from "../ib-commands";
 import { approvalRefusal, readAgentPolicy } from "../agent-permissions";
+import { DEFAULT_MERGE_BASE, mergeBaseHashLabel } from "../merge-base";
 import { isCollectorAlert } from "../peers/agent-reads";
 import { wrapLines, wordWrapLines } from "./wrap";
 import { CaptureView } from "./capture-view";
@@ -316,8 +317,10 @@ export class RightPaneComponent implements Component {
   errors: string[] = [];
   orphanedTmuxSessions: string[] = [];
   healthReport: RepoHealthReport | undefined = undefined;
-  /** Full hash of the selected repo's `main` branch (§8.11); null draws no row. */
+  /** Full hash of the selected repo's merge base branch (§8.11); null draws no row. */
   repoMainHead: string | null = null;
+  /** The selected repo's merge base branch (§3.8), which labels the hash. */
+  repoMergeBase: string = DEFAULT_MERGE_BASE;
   diffContent: string[] | null = null;
   diffLoading = false;
   statusContent: string[] | null = null;
@@ -557,6 +560,14 @@ export class RightPaneComponent implements Component {
     return Math.max(0, this.content.length - height);
   }
 
+  /** The selected repo's merge base hash. A name longer than `Main` gets its own row, so the hash is not cut. */
+  private repoHashRows(): string[] {
+    if (!this.repoMainHead) return [];
+    const name = mergeBaseHashLabel(this.repoMergeBase);
+    const label = `${DIM}${name}:${RESET}`;
+    return name.length > "Main".length ? [label, this.repoMainHead] : [`${label} ${this.repoMainHead}`];
+  }
+
   private buildRepoSummary(): string[] {
     const { repoName, repoPath } = this.selectedRepo!;
     const repoAgents = this.allAgents.filter(
@@ -574,7 +585,7 @@ export class RightPaneComponent implements Component {
       const encodedPath = repoPath.replace(/%/g, "%25").replace(/ /g, "%20").replace(/#/g, "%23").replace(/\?/g, "%3F");
       const hyperlink = `\x1b]8;;file://${encodedPath}\x07${repoPath}\x1b]8;;\x07`;
       lines.push(`${DIM}Path:${RESET} ${hyperlink}`);
-      if (this.repoMainHead) lines.push(`${DIM}Main:${RESET} ${this.repoMainHead}`);
+      lines.push(...this.repoHashRows());
       lines.push("");
     }
     lines.push(`${BOLD}Agents: ${repoAgents.length}${RESET}`);
@@ -675,7 +686,7 @@ export class RightPaneComponent implements Component {
           const encodedPath = repoPath.replace(/%/g, "%25").replace(/ /g, "%20").replace(/#/g, "%23").replace(/\?/g, "%3F");
           const hyperlink = `\x1b]8;;file://${encodedPath}\x07${repoPath}\x1b]8;;\x07`;
           this.content.push(`${DIM}Path:${RESET} ${hyperlink}`);
-          if (this.repoMainHead) this.content.push(`${DIM}Main:${RESET} ${this.repoMainHead}`);
+          this.content.push(...this.repoHashRows());
           this.content.push("");
         }
         const repoAgents = this.allAgents.filter(

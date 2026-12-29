@@ -743,7 +743,7 @@ describe("agent-probe over real git repos", () => {
       expect(seen).toEqual([
         { cmd: ["git", "-C", tree, "--no-optional-locks", "status", "--porcelain"], detached: true },
         { cmd: ["git", "-C", tree, "rev-parse", "--short", "HEAD"], detached: true },
-        { cmd: ["git", "-C", tree, "rev-list", "--count", "main..HEAD"], detached: true },
+        { cmd: ["git", "-C", tree, "rev-list", "--count", "refs/heads/main..HEAD"], detached: true },
       ]);
     } finally { gitStatusSpawnCtx.reset(); }
   });

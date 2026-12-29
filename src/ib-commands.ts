@@ -109,6 +109,7 @@ import { recordResumedTranscript } from "./agent-transcript";
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
 import { withRepoSync } from "./repo-sync";
+import { configuredMergeBase, DEFAULT_MERGE_BASE, firstLocalBranch, mergeBaseCandidates, repoMergeBase } from "./merge-base";
 import { captureTmuxOutputResult, listTmuxSessions, probeTmuxPane, probeTmuxSession, tmuxRawPasteFlags } from "./tmux-poller";
 import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection } from "./parse-state";
 import { logToWatchLog, logWarning } from "./watch-log";
@@ -752,7 +753,7 @@ fi
 
 echo ""
 echo "Agent session complete. Branch: $(git branch --show-current)"
-echo "To merge this work: git checkout main && git merge $(git branch --show-current)"
+echo "To merge this work, run in the repo: ib merge $(basename "$(dirname "$0")")"
 echo ""
 `;
   await Bun.write(exitScript, exitCheckContent);
@@ -3865,7 +3866,7 @@ export async function renameAgent(agent: Agent, nickname: string | null): Promis
  *
  * 1. Check worktree directory exists
  * 2. Check no uncommitted changes in worktree
- * 3. Resolve the shared checkout HEAD for a repo coordinator's worker, or check main exists
+ * 3. Resolve the shared checkout HEAD for a repo coordinator's worker, or check the repo's merge base branch exists
  * 4. Check agent branch exists
  * 5. Run checkRebaseConflicts for conflict detection
  */
@@ -3906,16 +3907,17 @@ export async function mergeCheckAgent(agent: Agent, options?: {
 
     // 2. Resolve the target and check that the agent branch exists.
     const branchCheck = await timed("merge-check", "branch-resolve", async () => {
-      let target = { ref: "main", label: "main" };
+      let target: { ref: string; label: string };
       if (await hasSharedCheckoutManager(agent)) {
         const sharedHead = await sharedCheckoutHead(agent.repoPath, run);
         if ("error" in sharedHead) return { ok: false as const, stderr: sharedHead.error };
         target = sharedHead;
       } else {
-        const mainRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", "refs/heads/main"]);
-        if (mainRef.exitCode !== 0) {
-          return { ok: false as const, stderr: "Main branch not found" };
+        const mergeBase = await repoMergeBase(agent.repoPath);
+        if (await firstLocalBranch([mergeBase], agent.repoPath, run) === null) {
+          return { ok: false as const, stderr: `Merge base branch '${mergeBase}' not found` };
         }
+        target = { ref: `refs/heads/${mergeBase}`, label: mergeBase };
       }
       const branchRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", `refs/heads/${branchName}`]);
       if (branchRef.exitCode !== 0) {
@@ -4123,7 +4125,8 @@ async function rebaseInProgress(worktreePath: string): Promise<boolean> {
 
 /**
  * Before a merge into `targetBranch`: pull it from every remote the way
- * `ib pull` does, when it is `main` or `master`, is checked out in
+ * `ib pull` does, when it is the repo's merge base branch
+ * (src/merge-base.ts: the one set, else `main` or `master`), is checked out in
  * `targetDir`, and the repo has remotes (SPEC.md §3.4). Any other target —
  * a manager's `agent/<id>` branch, a detached HEAD, a repo with no remotes —
  * has nothing to pull. `report` is the pull's status lines (or, for a
@@ -4142,7 +4145,7 @@ async function pullBeforeMerge(
   repoName: string,
   repoPath: string,
 ): Promise<{ ok: true; report: string | null; remotes: string[] } | { ok: false; stderr: string }> {
-  if (!targetCheckedOut || (targetBranch !== "main" && targetBranch !== "master")) {
+  if (!targetCheckedOut || !mergeBaseCandidates(await configuredMergeBase(repoPath)).includes(targetBranch)) {
     return { ok: true, report: null, remotes: [] };
   }
   const listed = await listRemotes(mergeSpawnCtx, targetDir);
@@ -4265,10 +4268,10 @@ export interface MergeAgentOptions {
  * 1. Verify agent directory exists
  * 2. Verify worktree exists
  * 3. Check worktree has no uncommitted changes
- * 4. Detect target branch (current branch → main → master → error)
+ * 4. Detect target branch (current branch → merge base branch set → main → master → error)
  * 5. Verify agent branch exists
  * 6. Check current dir has no uncommitted changes
- * 6b. Pull the target from its remotes when it is main/master (pullBeforeMerge)
+ * 6b. Pull the target from its remotes when it is the merge base branch (pullBeforeMerge)
  * 7. Pre-rebase conflict check
  * 8. Rebase agent branch onto target
  * 9. Checkout target branch
@@ -4348,19 +4351,12 @@ export async function mergeAgent(
       }
       const targetCheckedOut = targetBranch !== "";
       if (!targetBranch) {
-        // These two run in the caller's cwd; a brokered merge names it.
-        const inCallerCwd = brokered ? ["-C", brokered.cwd] : [];
-        const mainRef = await mergeSpawnCtx.run(["git", ...inCallerCwd, "show-ref", "--verify", "refs/heads/main"]);
-        if (mainRef.exitCode === 0) {
-          targetBranch = "main";
-        } else {
-          const masterRef = await mergeSpawnCtx.run(["git", ...inCallerCwd, "show-ref", "--verify", "refs/heads/master"]);
-          if (masterRef.exitCode === 0) {
-            targetBranch = "master";
-          } else {
-            return { ok: false as const, stderr: "Could not determine target branch (detached HEAD with no main/master)" };
-          }
+        const candidates = mergeBaseCandidates(await configuredMergeBase(agent.repoPath));
+        const found = await firstLocalBranch(candidates, targetDir, cmd => mergeSpawnCtx.run(cmd));
+        if (found === null) {
+          return { ok: false as const, stderr: `Could not determine target branch (detached HEAD with no ${candidates.join("/")})` };
         }
+        targetBranch = found;
       }
 
       // 5. Agent branch must exist
@@ -9733,17 +9729,23 @@ export async function diffAgent(agent: Agent, opts?: DiffStatusOptions & { stat?
 /**
  * Diff the current working directory's branch against its merge-base.
  * Used when `ib diff` is run without an agent ID and outside an agent worktree.
- * Finds the merge-base of HEAD vs the default branch (main/master) and diffs against it.
+ * Finds the merge-base of HEAD vs the repo's merge base branch when one is set (src/merge-base.ts),
+ * else vs the default branch (origin's HEAD, else main), and diffs against it.
  */
 export async function diffCwd(opts?: { stat?: boolean }): Promise<IbCommandResult> {
   const cwd = process.cwd();
 
-  // Determine the default branch (try main, then master)
-  const symbolicRef = await diffStatusSpawnCtx.run(["git", "-C", cwd, "symbolic-ref", "refs/remotes/origin/HEAD"]);
-  let baseBranch = "main";
-  if (symbolicRef.exitCode === 0 && symbolicRef.stdout) {
-    const ref = symbolicRef.stdout.replace("refs/remotes/origin/", "");
-    if (ref) baseBranch = ref;
+  // The setting wins over origin's default branch: this checkout's own when it
+  // is registered, else, in a linked worktree, its main checkout's.
+  const topLevel = await diffStatusSpawnCtx.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"]);
+  let baseBranch = topLevel.exitCode === 0 && topLevel.stdout ? await configuredMergeBase(topLevel.stdout) : null;
+  if (baseBranch === null) {
+    const mainCheckout = await resolveGitRoot(cwd);
+    if (mainCheckout !== null) baseBranch = await configuredMergeBase(mainCheckout);
+  }
+  if (baseBranch === null) {
+    const symbolicRef = await diffStatusSpawnCtx.run(["git", "-C", cwd, "symbolic-ref", "refs/remotes/origin/HEAD"]);
+    baseBranch = (symbolicRef.exitCode === 0 && symbolicRef.stdout.replace("refs/remotes/origin/", "")) || DEFAULT_MERGE_BASE;
   }
 
   // Get the current branch
@@ -9754,7 +9756,7 @@ export async function diffCwd(opts?: { stat?: boolean }): Promise<IbCommandResul
   const currentBranch = headRef.stdout;
 
   // Find merge-base
-  const mergeBase = await diffStatusSpawnCtx.run(["git", "-C", cwd, "merge-base", baseBranch, currentBranch]);
+  const mergeBase = await diffStatusSpawnCtx.run(["git", "-C", cwd, "merge-base", `refs/heads/${baseBranch}`, currentBranch]);
   if (mergeBase.exitCode !== 0) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Failed to find merge-base between ${baseBranch} and ${currentBranch}: ${mergeBase.stderr}` };
   }
@@ -9789,6 +9791,10 @@ export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promi
 
   // Get merge-base
   const mb = "ref" in base ? await run(["git", "-C", worktreePath, "merge-base", base.ref, agentBranch]) : null;
+  // A merge base branch the user set is never passed over in silence (SPEC §3.8).
+  if (mb?.exitCode && "label" in base && !agent.meta.manager && await configuredMergeBase(agent.repoPath) !== null) {
+    return { ok: false, exitCode: 1, stdout: "", stderr: `Failed to find merge-base between ${base.label} and ${agentBranch}: ${mb.stderr}` };
+  }
   if (mb?.exitCode === 0 && mb.stdout && "label" in base) {
     // Commits
     const log = await run(["git", "-C", worktreePath, "log", "--oneline", `${mb.stdout}..${agentBranch}`]);
@@ -10735,23 +10741,19 @@ export function resetPushSpawnRunner(): void {
 }
 
 /**
- * The main branch and remotes that `ib push` and `ib pull` act on, or the
- * error result to return when the repo has neither "main" nor "master", or no
- * remotes.
+ * The branch and remotes that `ib push` and `ib pull` act on, or the error
+ * result to return when the repo has no such branch, or no remotes. The branch
+ * is the repo's merge base (src/merge-base.ts): the one set, else "main",
+ * else "master".
  */
 async function mainBranchAndRemotes(
   ctx: SpawnContext,
   repoPath: string,
 ): Promise<{ ok: true; branch: string; remotes: string[] } | { ok: false; result: IbCommandResult }> {
-  // Detect the local main-branch ref (prefer "main", fall back to "master").
-  const mainRef = await ctx.run(["git", "-C", repoPath, "show-ref", "--verify", "refs/heads/main"]);
-  let branch = "main";
-  if (mainRef.exitCode !== 0) {
-    const masterRef = await ctx.run(["git", "-C", repoPath, "show-ref", "--verify", "refs/heads/master"]);
-    if (masterRef.exitCode !== 0) {
-      return { ok: false, result: { ok: false, exitCode: 1, stdout: "", stderr: `No 'main' or 'master' branch in ${repoPath}` } };
-    }
-    branch = "master";
+  const candidates = mergeBaseCandidates(await configuredMergeBase(repoPath));
+  const branch = await firstLocalBranch(candidates, repoPath, cmd => ctx.run(cmd));
+  if (branch === null) {
+    return { ok: false, result: { ok: false, exitCode: 1, stdout: "", stderr: `No ${candidates.map(name => `'${name}'`).join(" or ")} branch in ${repoPath}` } };
   }
 
   const listed = await listRemotes(ctx, repoPath);
@@ -10788,7 +10790,7 @@ async function listRemotes(
 }
 
 /**
- * Push the repo's main branch to every remote it has. A remote is "writable"
+ * Push the repo's merge base branch to every remote it has. A remote is "writable"
  * iff `git push` succeeds against it; we attempt every remote independently
  * and report per-remote success/failure rather than aborting on the first
  * read-only origin.

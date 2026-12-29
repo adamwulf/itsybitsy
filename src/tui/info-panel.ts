@@ -1,7 +1,8 @@
 /**
  * InfoPanelComponent — displays details for the currently selected agent or repo header.
- * The Default Agent Type row in repo-info mode is interactive when this panel
- * has focus (Space cycles, Backspace/Delete clears).
+ * The Default Agent Type and Merge Base rows in repo-info mode are interactive
+ * when this panel has focus (Space cycles the type or opens the branch picker,
+ * Backspace/Delete clears).
  */
 
 import type { Component } from "@mariozechner/pi-tui";
@@ -23,6 +24,7 @@ import { _formatTimestamp } from "../agent-lifecycle";
 import { cliDisplayName, kernelSandboxStatus, metadataCli } from "../agent-cli";
 import { resolvePathsConfig, type PathsConfig } from "../sandbox";
 import { FALLBACK_MACHINE_NAME } from "../machine-name";
+import { DEFAULT_MERGE_BASE, mergeBaseHashLabel } from "../merge-base";
 import { fullyQualifiedAgentId, localAgentKey } from "./row-keys";
 import { truncatePeerField } from "./peer-repos";
 import { cleanPeerName } from "../peers/store";
@@ -46,7 +48,7 @@ export interface SelectedTeamInfo {
 }
 
 /** Sub-field within the Info panel that has focus when the panel is focused. */
-export type InfoSubField = "default-type" | "notes";
+export type InfoSubField = "default-type" | "merge-base" | "notes";
 
 /** The process lights as the panel draws them: each true (green), false (red) or null (unknown, grey). */
 type LightValues = ProcessDetails & { cli: boolean | null; watchdog: boolean | null; tmux: boolean | null };
@@ -131,15 +133,17 @@ export class InfoPanelComponent implements Component {
   gitHead: string | null = null;
   /**
    * Commits on the worktree's HEAD since its merge base with the parent
-   * agent's branch (or `main` with no parent). Refreshed and cleared alongside
+   * agent's branch (or the repo's merge base branch with no parent). Refreshed and cleared alongside
    * gitCleanliness; shown inside the HEAD parentheses.
    */
   gitCommitCount: number | null = null;
   /**
-   * Full hash of the selected repo's `main` branch (SPEC §8.11). Null, with no
-   * row drawn, until probed and when the repo has no `main`.
+   * Full hash of the selected repo's merge base branch (SPEC §8.11). Null,
+   * with no row drawn, until probed and when the repo has no such branch.
    */
   repoMainHead: string | null = null;
+  /** The selected repo's merge base branch (SPEC §3.8), `main` unless one is set. */
+  repoMergeBase: string = DEFAULT_MERGE_BASE;
   /** The selected repo's coordinator agent, if any — drives the repo-info stoplights. */
   repoCoordinatorAgent: Agent | null = null;
   /** The currently saved default agent type for the selected repo, if any. */
@@ -456,6 +460,13 @@ export class InfoPanelComponent implements Component {
     return [truncateToWidth(`${DIM}Default Agent Type:${RESET} ${valueText}`, width, "")];
   }
 
+  private renderMergeBaseRow(width: number): string {
+    const row = this.focused && this.subField === "merge-base"
+      ? `${BOLD}${GREEN}Merge Base:${RESET} ${BOLD}${GREEN}${this.repoMergeBase}${RESET} ${DIM}[Space to choose, Del to reset]${RESET}`
+      : `${DIM}Merge Base:${RESET} ${this.repoMergeBase}`;
+    return truncateToWidth(row, width, "");
+  }
+
   private renderNotesSection(width: number): string[] {
     const focused = this.focused && this.subField === "notes";
     const labelStyle = focused ? `${BOLD}${GREEN}` : DIM;
@@ -490,7 +501,7 @@ export class InfoPanelComponent implements Component {
 
     // The hash is never cut short: a narrow panel wraps it under its label.
     if (this.repoMainHead) {
-      const label = `${DIM}Main:${RESET}`;
+      const label = `${DIM}${mergeBaseHashLabel(this.repoMergeBase)}:${RESET}`;
       const row = `${label} ${this.repoMainHead}`;
       lines.push(...(visibleWidth(row) <= width
         ? [row]
@@ -499,6 +510,9 @@ export class InfoPanelComponent implements Component {
 
     // Default Agent Type — focusable cycle field
     lines.push(...this.renderDefaultAgentTypeRow(width));
+
+    // Merge Base — focusable field that opens the branch picker
+    lines.push(this.renderMergeBaseRow(width));
 
     // Notes — focusable multi-line editor
     lines.push(...this.renderNotesSection(width));

@@ -137,6 +137,16 @@ export function repoNameFromFolder(folderName: string): string {
   return folderName.toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9_-]/g, "");
 }
 
+/**
+ * Validate a local branch name (no `refs/heads/`) that ib stores or turns into
+ * a ref file's path: "/"-separated parts of [A-Za-z0-9_.-], none starting with
+ * "." or "-", so it is never a git option or a path that climbs out.
+ */
+export function isValidBranchName(value: string): boolean {
+  return value.split("/").every(part =>
+    /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(part) && !part.includes("..") && !part.endsWith(".lock") && !part.endsWith("."));
+}
+
 /** Validate a Claude session ID (UUID format): hex digits and hyphens only. */
 export function isValidSessionId(value: string): boolean {
   return /^[a-fA-F0-9-]+$/.test(value);

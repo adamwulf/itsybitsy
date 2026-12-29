@@ -1,5 +1,5 @@
 import { test, expect, describe, afterEach } from "bun:test";
-import { checkWorktreeCleanliness, getCommitsSinceParent, getMainHead, gitStatusSpawnCtx, probeWorktreeGitStatus, type GitStatusRunner } from "./git-status";
+import { checkWorktreeCleanliness, getBranchHead, getCommitsSinceParent, gitStatusSpawnCtx, probeWorktreeGitStatus, type GitStatusRunner } from "./git-status";
 import { makeAgent } from "./test-utils";
 import type { SpawnFn, SpawnResult } from "./types";
 
@@ -162,21 +162,21 @@ describe("probeWorktreeGitStatus", () => {
   });
 });
 
-describe("getMainHead", () => {
+describe("getBranchHead", () => {
   const hash = "0123456789abcdef0123456789abcdef01234567";
 
-  test("returns the full hash of refs/heads/main", async () => {
+  test("returns the full hash of the local branch", async () => {
     const commands: string[][] = [];
-    const head = await getMainHead("/repo", async cmd => {
+    const head = await getBranchHead("/repo", "muse", async cmd => {
       commands.push(cmd);
       return { stdout: `${hash}\n`, stderr: "", exitCode: 0 };
     });
     expect(head).toBe(hash);
-    expect(commands).toEqual([["git", "-C", "/repo", "rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}"]]);
+    expect(commands).toEqual([["git", "-C", "/repo", "rev-parse", "--verify", "--quiet", "refs/heads/muse^{commit}"]]);
   });
 
-  test("is null when there is no main branch or git cannot run", async () => {
-    expect(await getMainHead("/repo", async () => ({ stdout: "", stderr: "", exitCode: 1 }))).toBeNull();
-    expect(await getMainHead("/repo", async () => { throw new Error("no git"); })).toBeNull();
+  test("is null when there is no such branch or git cannot run", async () => {
+    expect(await getBranchHead("/repo", "main", async () => ({ stdout: "", stderr: "", exitCode: 1 }))).toBeNull();
+    expect(await getBranchHead("/repo", "main", async () => { throw new Error("no git"); })).toBeNull();
   });
 });

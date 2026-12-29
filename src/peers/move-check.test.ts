@@ -139,6 +139,18 @@ describe("checkMoveSource", () => {
     }
   });
 
+  test("uses only the merge base branch set for the repo", async () => {
+    const worker = agent("worker-1");
+    const listing = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads/muse`;
+    const repos = [{ ...REPO, mergeBase: "muse" }];
+    const { deps: d } = deps({ repos, agents: [worker], commands: {
+      [listing]: { stdout: "refs/heads/muse\n", exitCode: 0 }, [mergeBase("worker-1", "muse")]: { stdout: BASE, exitCode: 0 },
+    } });
+    expect((await checkMoveSource(worker, d)).agent?.base).toBe(BASE);
+    const gone = await checkMoveSource(worker, deps({ repos, agents: [worker], commands: { ...movable("worker-1"), [listing]: { exitCode: 0 } } }).deps);
+    expect(gone.problems).toEqual(["Could not find the agent's merge base with muse"]);
+  });
+
   test("an agent whose repo is not the one registered under its name is not described", async () => {
     const stray = makeAgent({ id: "worker-1", repoPath: "/scratch/app", repoName: "app", repoRegistryName: "app" });
     const { deps: d, ran } = deps({ agents: [stray] });

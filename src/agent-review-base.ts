@@ -1,6 +1,7 @@
 import { readAgentMeta, type Agent, type AgentMeta } from "./agents";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import type { GitStatusRunner } from "./git-status";
+import { repoMergeBase } from "./merge-base";
 import { agentDir } from "./runtime-names";
 import { isValidPeerSenderIdSegment } from "./validation";
 
@@ -33,7 +34,12 @@ export async function sharedCheckoutHead(repoPath: string, run: GitStatusRunner)
 /** The reference to use for reviews of the agent's branch or worktree. */
 export async function agentReviewBase(agent: Agent, run: GitStatusRunner, fullBranchRef = false): Promise<ReviewBase> {
   if (await hasSharedCheckoutManager(agent)) return sharedCheckoutHead(agent.repoPath, run);
-  const branch = agent.meta.manager ? `agent/${agent.meta.manager}` : "main";
+  if (!agent.meta.manager) {
+    const mergeBase = await repoMergeBase(agent.repoPath);
+    // The full name, so a tag named like the branch is not taken for it.
+    return { ref: `refs/heads/${mergeBase}`, label: mergeBase };
+  }
+  const branch = `agent/${agent.meta.manager}`;
   const ref = fullBranchRef ? `refs/heads/${branch}` : branch;
   return { ref, label: ref };
 }

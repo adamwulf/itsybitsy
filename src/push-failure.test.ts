@@ -17,8 +17,8 @@ describe("pushFailureEntry", () => {
 
 describe("pushRetryHint", () => {
   test("names the machine only when one is given", () => {
-    expect(pushRetryHint("app")).toBe("Run `ib push app` to push it.");
-    expect(pushRetryHint("app", "Studio")).toBe("Run `ib push app` on Studio to push it.");
+    expect(pushRetryHint("app")).toBe("Run `ib push app` to push it to every remote.");
+    expect(pushRetryHint("app", "Studio")).toBe("Run `ib push app` on Studio to push it to every remote.");
   });
 });
 

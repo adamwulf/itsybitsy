@@ -904,11 +904,12 @@ const COMMAND_HELP: Record<string, string> = {
     "  <repo-id>       Registered repo name, nickname, or absolute path",
   pull:
     "Usage: ib pull <repo-id> [--interactive]\n" +
-    "  Fetch every configured remote and bring the repo's merge base branch (the\n" +
-    "  one set in ib watch's Info panel, else main or master), which must be\n" +
-    "  checked out, up to it: fast-forward when possible, otherwise\n" +
+    "  Fetch the remote that the repo's merge base branch (the one set in ib\n" +
+    "  watch's Info panel, else main or master) tracks, or every configured\n" +
+    "  remote when it tracks none, and bring the branch, which must be checked\n" +
+    "  out, up to it: fast-forward when possible, otherwise\n" +
     "  git rebase --rebase-merges, which keeps merge commits. Never forces, and\n" +
-    "  never rebases away commits another remote's branch already has.\n" +
+    "  never rebases away commits another remote's branch had when last fetched.\n" +
     "  Does nothing if the working tree has uncommitted changes. A rebase that\n" +
     "  hits conflicts is aborted and the branch left as it was.\n" +
     "  <repo-id>       Registered repo name, nickname, or absolute path\n" +
@@ -1057,7 +1058,7 @@ function printUsage(): void {
   console.log("  state               List agents with PID/liveness diagnostics + orphan detection (--manager <id>, --json, --cleanup, --dry-run)");
   console.log("  check               Report local installation health (--repo <name|path>, --json)");
   console.log("  push <repo-id>      Push the repo's merge base branch (default main) to every configured remote");
-  console.log("  pull <repo-id>      Update the repo's merge base branch (default main) from every configured remote (fast-forward, else rebase; --interactive)");
+  console.log("  pull <repo-id>      Update the repo's merge base branch (default main) from the remote it tracks, else every remote (fast-forward, else rebase; --interactive)");
   console.log("  notes show <repo>   Print a repo's notes");
   console.log("  notes set <repo> [text]  Replace a repo's notes, from stdin when no text (agents: coordinators only)");
   console.log("  notes clear <repo>  Remove a repo's notes (agents: coordinators only)");

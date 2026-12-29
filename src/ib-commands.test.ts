@@ -10909,10 +10909,10 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await Bun.write(join(agentsDir, id, "meta.json"), JSON.stringify(meta));
     setSandboxRefreshPauseForTesting(async () => { throw new Error("no space left on device"); });
     try {
-      const agent = makeAgent(id, tempDir, "running", meta as unknown as AgentMeta);
+      const agent = { ...makeAgent(id, tempDir, "running", meta as unknown as AgentMeta), repoRegistryName: "My App" };
       const tool = { kind: "tool", pattern: "Bash(make)" } as const;
       expect((await approveDenials(agent, [tool])).stderr)
-        .toBe(`The approvals are saved, but the refresh failed: no space left on device. Fix the cause, then run 'ib sandbox refresh ${id}'`);
+        .toBe(`The approvals are saved, but the refresh failed: no space left on device. Fix the cause, then run: ib sandbox refresh '@My App/${id}'`);
       expect((await approveDenials(agent, [tool, { kind: "domain", domain: "a.example" }])).stderr)
         .toBe("Saved only Bash(make), but the refresh failed: no space left on device");
     } finally {

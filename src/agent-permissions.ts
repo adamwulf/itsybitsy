@@ -14,6 +14,7 @@ import { loadAgyEffectivePermissions } from "./hooks/agy-pre-tool-use";
 import { loadCodexEffectivePermissions } from "./hooks/codex-pre-tool-use";
 import { buildAgentAccessTable } from "./hooks/paths-table";
 import { refreshAgentSandbox, sealAgentRecord, sendMessage, writeMetaJsonAtomic, type IbCommandResult } from "./ib-commands";
+import { suggestedAddress } from "./resolve-target";
 import * as runtimeNames from "./runtime-names";
 import { canonicalizeSandboxPath, metaKernelSandboxed } from "./sandbox";
 import { isValidToolList } from "./validation";
@@ -262,6 +263,7 @@ export async function approveDenials(agent: Agent, approvals: readonly Approval[
   if (saved.length < approvals.length) {
     return { ...result, stderr: `Saved only ${saved.map(approvalLabel).join(", ")}, but the refresh failed: ${result.stderr}` };
   }
-  // No row is left to select, so Enter cannot try again.
-  return { ...result, stderr: `The approvals are saved, but the refresh failed: ${result.stderr}. Fix the cause, then run 'ib sandbox refresh ${agent.id}'` };
+  // No row is left to select, so Enter cannot try again. A bare id could name another repo's agent.
+  const address = suggestedAddress(`@${agent.repoRegistryName}/${agent.id}`);
+  return { ...result, stderr: `The approvals are saved, but the refresh failed: ${result.stderr}. Fix the cause, then run: ib sandbox refresh ${address}` };
 }

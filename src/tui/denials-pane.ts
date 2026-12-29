@@ -259,8 +259,12 @@ export class DenialsPane {
     const approval = approvalFor(group);
     if (!approval && group.blocked) return { mark: `${DIM} – ${RESET}`, label: `${DIM}${group.label} (${group.blocked})${RESET}` };
     if (!approval) return { mark: "[ ]", label: group.label };
-    const wider = approvalLabel(approval) === group.label ? "" : ` → ${BOLD}${approvalLabel(approval)}${RESET}`;
-    return { mark: `${YELLOW}[${this.selection.has(group.key) ? "x" : "+"}]${RESET}`, label: `${YELLOW}${group.label}${RESET}${wider}` };
+    // Its own selection too when another one covers it, so that each Space shows.
+    const own = this.selection.get(group.key);
+    const steps = new Set([...(own ? [own] : []), approval].map(approvalLabel));
+    steps.delete(group.label);
+    const wider = [...steps].map(step => ` → ${BOLD}${step}${RESET}`).join("");
+    return { mark: `${YELLOW}[${own ? "x" : "+"}]${RESET}`, label: `${YELLOW}${group.label}${RESET}${wider}` };
   }
 }
 

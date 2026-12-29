@@ -221,12 +221,12 @@ export const ACTIONS = [
   // The list in DENIALS, once Tab has focused the pane.
   { id: "select-denial", keys: [" "], capability: "permissions", ...onlyWhen(d => d.denialsFocused, "Focus the DENIALS pane first (Tab)"),
     run: d => agentActions.handleSelectDenial(d), palette: "select denial to approve / widen it (in DENIALS) — Space",
-    help: { section: "Panes", key: "Space / Enter", text: "in DENIALS: select (again to widen) / approve and refresh" } },
+    help: { section: "Panes", key: "Space / Enter", text: "in focused DENIALS: select (again to widen) / confirm" } },
   { id: "confirm-denials", keys: [named(Key.enter)], capability: "permissions", ...onlyWhen(d => d.denialsFocused, "Focus the DENIALS pane first (Tab)"),
     run: d => agentActions.handleConfirmDenials(d), palette: "approve selected denials and refresh sandbox (in DENIALS) — Enter" },
   { id: "last-denial", keys: ["J"], capability: "navigate", ...onlyWhen(d => d.denialsFocused, "Focus the DENIALS pane first (Tab)"),
     run: d => d.jumpDenials("last"), palette: "go to last denial (in DENIALS) — J",
-    help: { section: "Panes", key: "J / K", text: "in DENIALS: go to last / first row" } },
+    help: { section: "Panes", key: "J / K", text: "in focused DENIALS: go to last / first row" } },
   { id: "first-denial", keys: ["K"], capability: "navigate", ...onlyWhen(d => d.denialsFocused, "Focus the DENIALS pane first (Tab)"),
     run: d => d.jumpDenials("first"), palette: "go to first denial (in DENIALS) — K" },
 

@@ -617,34 +617,38 @@ describe("RightPaneComponent", () => {
     `[2026-12-28 16:00:${String(second).padStart(2, "0")}] [SandboxProxy] denied network-outbound target="${host}:443"`;
   const shown = (rp: RightPaneComponent, width = 120) => rp.render(width).map(stripAnsi).map(row => row.trimEnd());
 
-  test("DENIALS lists each unique denial once with its count: still denied, approved since, then what cannot be approved", () => {
+  test("DENIALS lists each unique denial once with its count, in a section for its kind, the last first denied on top", () => {
     const rp = denialsPane([
-      bashDenial("ls -la", 1), bashDenial("git push", 2), proxyDenial("a.example", 3), bashDenial("git push", 4),
+      bashDenial("git push", 1), bashDenial("ls -la", 2), proxyDenial("a.example", 3), bashDenial("git push", 4),
+      '[2026-12-28 16:00:05] [Sandbox] file-read-data process="x" pid=1 target="/opt/x" launch=l boot=b mach=1',
       '[2026-12-28 16:00:05] [Sandbox] mach-lookup process="x" pid=1 target="com.apple.y" launch=l boot=b mach=1',
       "[2026-12-28 16:00:06] [SandboxCollector] ERROR: launch=sandbox-log.ABC collector unavailable",
     ]);
     expect(shown(rp).filter(Boolean)).toEqual([
-      " 5 denial(s), 1 collector alert(s) · 5 unique · 2 still denied · 1 approved since · 2 cannot be approved here · 0",
+      " 6 denial(s), 1 collector alert(s) · 6 unique · 3 still denied · 1 approved since · 2 cannot be approved here · 0",
       " selected for the next refresh",
       " [ Confirm 0 approval(s) & refresh sandbox ]  j/k/J/K: move · Space: select, again to widen · Enter: confirm",
-      " Still denied",
-      " ▸ [ ] 2× 12-28 16:00 Bash(git push)",
+      " Paths",
+      " ▸ [ ] 1× 12-28 16:00 read /opt/x",
+      " Domains",
       "   [ ] 1× 12-28 16:00 a.example",
-      " Approved since denied",
+      " Terminal commands",
       "    ✓  1× 12-28 16:00 Bash(ls -la)",
-      " Cannot be approved here",
+      "   [ ] 2× 12-28 16:00 Bash(git push)",
+      " Other",
       "    –  1× 12-28 16:00 [SandboxCollector] ERROR: collector unavailable (collector alert)",
       "    –  1× 12-28 16:00 mach-lookup com.apple.y (x) (not a tool, path or domain)",
     ]);
-    // Selected for the next refresh, and then approved by it: the row changes section.
+    // Selected for the next refresh, and then approved by it: the row stays where it is.
+    rp.moveDenialCursor(3);
+    const at = shown(rp).indexOf(" ▸ [ ] 2× 12-28 16:00 Bash(git push)");
     rp.denials.cycle();
-    expect(shown(rp, 160)[0]).toContain("2 still denied · 1 approved since · 2 cannot be approved here · 1 selected for the next refresh");
+    expect(shown(rp, 160)[0]).toContain("3 still denied · 1 approved since · 2 cannot be approved here · 1 selected for the next refresh");
     expect(shown(rp)).toContain(" ▸ [x] 2× 12-28 16:00 Bash(git push)");
     rp.denialsPolicy = allowing({ allow: ["Bash(ls:*)", "Bash(git push)"] });
     rp.updateContent();
-    expect(shown(rp, 160)[0]).toContain("1 still denied · 2 approved since · 2 cannot be approved here · 0 selected for the next refresh");
-    const rows = shown(rp);
-    expect(rows.indexOf(" ▸  ✓  2× 12-28 16:00 Bash(git push)")).toBe(rows.indexOf(" Approved since denied") + 1);
+    expect(shown(rp, 160)[0]).toContain("2 still denied · 2 approved since · 2 cannot be approved here · 0 selected for the next refresh");
+    expect(shown(rp).indexOf(" ▸  ✓  2× 12-28 16:00 Bash(git push)")).toBe(at);
   });
 
   test("DENIALS: the header counts denials as the rows do, duplicate reports included", () => {
@@ -799,13 +803,14 @@ describe("RightPaneComponent", () => {
     expect(remote.denials.cycle()).toBe("Approve a remote agent's denials on its own machine");
     expect(shown(remote).join("\n")).not.toContain("Confirm");
     expect(shown(remote)[1]).toBe(" Approve a remote agent's denials on its own machine");
+    expect(shown(remote)).toContain(" Terminal commands");
   });
 
   test("DENIALS: the cursor scrolls into view under the pinned header, and ; and l take it along", () => {
     const rp = denialsPane(Array.from({ length: 30 }, (_, i) => proxyDenial(`host-${i}.example`, i)));
     rp.displayHeight = 8;
     const hosts = () => shown(rp).flatMap(row => /host-(\d+)/.exec(row)?.[1] ?? []).map(Number);
-    const heading = () => shown(rp).includes(" Still denied");
+    const heading = () => shown(rp).includes(" Domains");
     expect(hosts()).toEqual([29, 28, 27, 26]);
     for (let i = 0; i < 6; i++) rp.moveDenialCursor(1);
     expect(heading()).toBe(false);
@@ -841,19 +846,19 @@ describe("RightPaneComponent", () => {
     expect(shown(rp)[3]).toStartWith("   [x] xxx");
   });
 
-  test("DENIALS: after a jump to the end, a row that changes section takes the view along for good", async () => {
-    const rp = denialsPane(Array.from({ length: 45 }, (_, i) => proxyDenial(`host-${i}.example`, i)));
+  test("DENIALS: after a jump to the top, new denials above the cursor's row take the view along for good", async () => {
+    const lines = Array.from({ length: 45 }, (_, i) => proxyDenial(`host-${i}.example`, i));
+    const rp = denialsPane(lines);
     rp.displayHeight = 10;
     const cursor = () => shown(rp).find(row => row.includes("▸"));
     await rp.jumpToEdge({} as PaneCtx, false, 120);
     expect(cursor()).toContain("host-44.");
-    const { policy } = allowing({});
-    rp.denialsPolicy = { policy: { ...policy!, domains: ["host-44.example"] }, refusal: null };
+    rp.denialsContent = parseDenials([...lines, ...Array.from({ length: 15 }, (_, i) => proxyDenial(`new-${i}.example`, 45 + i))]);
     rp.updateContent();
-    expect(cursor()).toContain("✓");
+    expect(cursor()).toContain("host-44.");
     // One row up from there, not from the old edge.
     rp.scrollBy(-1);
-    expect(cursor()).toContain("host-0.");
+    expect(cursor()).toContain("new-0.");
   });
 
   test("DENIALS: a list cut short counts log lines, since the lines left out may stand for several denials", () => {

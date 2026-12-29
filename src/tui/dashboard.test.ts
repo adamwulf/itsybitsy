@@ -7303,8 +7303,8 @@ describe("input field integration", () => {
       const dashboard = denialsDashboard();
       const path = `/opt/${"long-folder-name/".repeat(4)}file`;
       dashboard.rightPane.denialsContent = parseDenials([
-        ...Array.from({ length: 40 }, (_, i) => denial(`tool${i}`, 2)),
-        `[2026-12-28 16:00:01] [Sandbox] file-read-data process="x" pid=1 target="${path}" launch=l boot=b mach=1`,
+        ...[path, ...Array.from({ length: 40 }, (_, i) => `/opt/file${i}`)].map((target, i) =>
+          `[2026-12-28 16:00:0${i === 0 ? 1 : 2}] [Sandbox] file-read-data process="x" pid=1 target="${target}" launch=l boot=b mach=1`),
       ]);
       dashboard.rightPane.updateContent();
       withTerminalSize(160, 30, () => {
@@ -7356,8 +7356,8 @@ describe("input field integration", () => {
           '[2026-12-28 16:00:01] [Sandbox] file-read-data process="x" pid=1 target="/opt/me/notes" launch=l boot=b mach=1',
         ]);
         dashboard.rightPane.updateContent();
-        for (let i = 0; i < 11; i++) for (const key of [" ", "j"]) dashboard.handleInput(key);
-        for (const key of [" ", " ", "\r"]) dashboard.handleInput(key);
+        for (let i = 0; i < 11; i++) for (const key of ["j", " "]) dashboard.handleInput(key);
+        for (const key of ["K", " ", " ", "\r"]) dashboard.handleInput(key);
         const lines = assertDialog(dashboard.dialog!, "confirm").prompt.split("\n");
         expect(lines[2]).toBe("  your whole home folder: read /opt/me");
         expect(lines.at(-1)).toContain("and 2 more");

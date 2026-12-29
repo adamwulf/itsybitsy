@@ -36,11 +36,33 @@ const covered = (approvals: Approval[], rows: (DenialGroup | undefined)[], curre
   rows.map(row => isApproved(row!, withApprovals(approvals, current)));
 
 describe("groupDenials", () => {
-  test("counts each unique call once, the most recently denied first", () => {
+  test("counts each unique call once, the last one to be first denied on top: a repeat moves no row", () => {
     const groups = group(bash("git push"), bash("npm test"), bash("git push"));
     expect(groups.map(g => [g.label, g.count, g.timestamp])).toEqual([
-      ["Bash(git push)", 2, "2026-12-28 16:00:02"],
       ["Bash(npm test)", 1, "2026-12-28 16:00:01"],
+      ["Bash(git push)", 2, "2026-12-28 16:00:00"],
+    ]);
+  });
+
+  test("puts paths, domains, terminal commands, other tools and the rest in sections, each sorted on its own", () => {
+    const structural = (tool: string, input: Record<string, unknown>, reason: string) => formatDenialLog(tool, input, `Access denied: ${reason}`);
+    const groups = group(
+      proxied("a.example"), bash("make"), kernel("file-read-data", join(home, "a")), kernel("mach-lookup", "com.apple.x"),
+      "[PermissionRequest] Tool denied: WebFetch", "[SandboxCollector] ERROR: launch=l collector unavailable",
+      structural("Bash", { command: "cat /x", description: "path=/x" }, "bash command references main repo"),
+      structural("Grep", { pattern: "a, b", path: "/x" }, "work in your worktree, not the main repo"),
+      structural("Task", { prompt: "go" }, "this agent cannot spawn sub-agents"),
+      '[SandboxProxy] denied network-outbound target="10.0.0.1:443"',
+      kernel("file-read-data", join(home, "b")), proxied("b.example"), bash("ls"),
+    );
+    const sections = new Map<string, string[]>();
+    for (const { section, label } of groups) sections.set(section, [...sections.get(section) ?? [], label]);
+    expect([...sections]).toEqual([
+      ["Paths", [`read ${join(home, "b")}`, expect.stringMatching(/^Grep /), `read ${join(home, "a")}`]],
+      ["Domains", ["b.example", "10.0.0.1:443", "a.example"]],
+      ["Terminal commands", ["Bash(ls)", expect.stringMatching(/^Bash \(command="cat \/x"/), "Bash(make)"]],
+      ["Other tools", [expect.stringMatching(/^Task /), "WebFetch"]],
+      ["Other", ["[SandboxCollector] ERROR: collector unavailable", "mach-lookup com.apple.x (cat)"]],
     ]);
   });
 
@@ -49,7 +71,7 @@ describe("groupDenials", () => {
     const groups = groupDenials(parseDenials([
       at(1, `${kernel("file-read-data", file)} duplicates=29`), at(1, bash("make")), at(1, kernel("file-read-data", file, 2)), at(1, bash("ls")),
     ]));
-    expect(groups.map(g => [g.label, g.count])).toEqual([["Bash(ls)", 1], [`read ${file}`, 30], ["Bash(make)", 1]]);
+    expect(groups.map(g => [g.label, g.count])).toEqual([[`read ${file}`, 30], ["Bash(ls)", 1], ["Bash(make)", 1]]);
   });
 
   test("only Bash gets command patterns: other tools are approved by name, one row per command", () => {
@@ -89,7 +111,7 @@ describe("groupDenials", () => {
 
   test("a PermissionRequest denial shares the row of the same PreToolUse denial", () => {
     const groups = group(bash("git push"), '[PermissionRequest] Tool denied: Bash("git push")', "[PermissionRequest] Tool denied: WebFetch");
-    expect(groups.map(g => [g.label, g.count])).toEqual([["WebFetch", 1], ["Bash(git push)", 2]]);
+    expect(groups.map(g => [g.label, g.count])).toEqual([["Bash(git push)", 2], ["WebFetch", 1]]);
     // Without its command, an approval of the name would allow every command.
     expect(group("[PermissionRequest] Tool denied: Bash")[0]!.approvals).toEqual([]);
   });
@@ -104,8 +126,8 @@ describe("groupDenials", () => {
       formatDenialLog("Edit", { file_path: "/x/y.ts" }, "Tool in deny list"),
       formatDenialLog("WebFetch", {}, "Tool in deny list"),
     );
-    expect(groups.map(g => [g.label, g.count])).toEqual([["WebFetch", 1], ["Edit", 1], ["Bash(git push)", 5]]);
-    expect(isApproved(groups[2]!, policy({ allow: ["Bash(git:*)"] }))).toBe(true);
+    expect(groups.map(g => [g.label, g.count])).toEqual([["Bash(git push)", 5], ["WebFetch", 1], ["Edit", 1]]);
+    expect(isApproved(groups[0]!, policy({ allow: ["Bash(git:*)"] }))).toBe(true);
   });
 
   test("agy's tool names become the names its allow list uses", () => {
@@ -169,7 +191,7 @@ describe("domainPatterns", () => {
 describe("approvals", () => {
   test("isApproved follows the agent's current policy, deny lists included", () => {
     const file = join(home, "Documents/a.txt");
-    const [domain, path, tool] = group(bash("git push origin"), kernel("file-read-data", file),
+    const [path, domain, tool] = group(bash("git push origin"), kernel("file-read-data", file),
       '[SandboxProxy] denied network-outbound target="api.example.com:443"');
     expect([tool!, path!, domain!].map(g => isApproved(g, policy()))).toEqual([false, false, false]);
     const access = table({ allowRead: [join(home, "Documents")] });
@@ -219,7 +241,7 @@ describe("approvals", () => {
       kernel("file-read-data", join(home, "a")), formatDenialLog("Bash", { command: "cat x" }, "Access denied: bash command references main repo"));
     const approved = (current: AgentPolicy) => rows.filter(row => isApproved(row, current)).map(row => row.label);
     expect(approved(policy())).toEqual([]);
-    expect(approved(policy({ sandboxed: false }))).toEqual(["mach-lookup com.apple.x (cat)", "a.example:8443", "a.example"]);
+    expect(approved(policy({ sandboxed: false }))).toEqual(["a.example:8443", "a.example", "mach-lookup com.apple.x (cat)"]);
   });
 
   test("a path in the agents directory cannot be granted, and says so unless a deny rule covers it", async () => {

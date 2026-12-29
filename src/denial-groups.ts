@@ -143,6 +143,12 @@ function parsePath(op: PathOperation, path: string): Parsed {
   return { key: `path:${op}:${path}`, label: `${op} ${oneLine(path)}`, subject, approvals: [subject] };
 }
 
+/** The allow-list entries for a denied domain, narrowest first: the name itself, then `*.` with each parent of two labels or more. */
+export function domainPatterns(domain: string): string[] {
+  const labels = domain.split(".");
+  return [domain, ...labels.slice(1, -1).map((_, i) => `*.${labels.slice(i + 1).join(".")}`)];
+}
+
 function parseTarget(target: string): Parsed {
   const colon = target.lastIndexOf(":");
   const domain = normalizeHostname(target.slice(0, colon)) ?? "";
@@ -151,7 +157,8 @@ function parseTarget(target: string): Parsed {
   const blocked = port !== "80" && port !== "443" ? "the proxy allows only ports 80 and 443"
     : !isSandboxDomainAllowed(domain, ["*"]) ? "the proxy allows only domain names" : undefined;
   if (blocked) return { key: `target:${target}`, label: oneLine(target), subject: { kind: "sandboxed" }, approvals: [], blocked };
-  return { key: `domain:${domain}`, label: domain, subject: { kind: "domain", domain }, approvals: [{ kind: "domain", domain }] };
+  const approvals = domainPatterns(domain).map((pattern): Approval => ({ kind: "domain", domain: pattern }));
+  return { key: `domain:${domain}`, label: domain, subject: { kind: "domain", domain }, approvals };
 }
 
 /** One denial line, without its stamp. */

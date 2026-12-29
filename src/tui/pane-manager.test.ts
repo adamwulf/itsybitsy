@@ -687,6 +687,18 @@ describe("RightPaneComponent", () => {
     expect(shown(rp).join("\n")).toContain("[x] 1× 12-28 16:00 write /opt/a/b/c.txt → write /opt/a/b");
   });
 
+  test("DENIALS: Space widens a domain to all names under each parent, then off, and marks the other rows it covers", () => {
+    const rp = denialsPane([proxyDenial("api.mumble.com", 1), proxyDenial("foo.bar.mumble.com", 2)]);
+    const steps = Array.from({ length: 4 }, () => {
+      expect(rp.denials.cycle()).toBeNull();
+      return selected(rp);
+    });
+    expect(steps).toEqual([["foo.bar.mumble.com"], ["*.bar.mumble.com"], ["*.mumble.com"], []]);
+    for (let i = 0; i < 3; i++) rp.denials.cycle();
+    expect(shown(rp)).toContain(" ▸ [x] 1× 12-28 16:00 foo.bar.mumble.com → *.mumble.com");
+    expect(shown(rp)).toContain("   [+] 1× 12-28 16:00 api.mumble.com → *.mumble.com");
+  });
+
   test("DENIALS: a path selected for reading and, with its folder, for writing is one approval for writing", () => {
     const read = `[2026-12-28 16:00:02] [Sandbox] file-read-data process="x" pid=1 target="/opt/a/b" launch=l boot=b mach=1`;
     const write = `[2026-12-28 16:00:01] [Sandbox] file-write-create process="x" pid=1 target="/opt/a/b" launch=l boot=b mach=1`;

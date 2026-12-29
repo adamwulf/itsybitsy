@@ -4,7 +4,7 @@ import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseDenials } from "./agents";
-import { approvalLabel, approvalRefused, commandPatterns, groupDenials, isApproved, widerPath, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "./denial-groups";
+import { approvalLabel, approvalRefused, commandPatterns, domainPatterns, groupDenials, isApproved, widerPath, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "./denial-groups";
 import { resetUserHome, setUserHome } from "./home";
 import { allowListDenialReason, formatDenialLog } from "./hooks/shared";
 import { prepareAccessTable } from "./sandbox";
@@ -149,6 +149,20 @@ describe("commandPatterns", () => {
     expect(commandPatterns("FOO=1 npm test")).toEqual(["Bash(FOO=1 npm test)"]);
     // The hook's exact pattern is one line; the prefix still matches.
     expect(commandPatterns("cat <<EOF\nx\nEOF")).toEqual(["Bash(cat:*)"]);
+  });
+});
+
+describe("domainPatterns", () => {
+  test("offers the domain, then every name under each of its parents, down to a parent of two labels", () => {
+    expect(domainPatterns("foo.bar.mumble.com")).toEqual(["foo.bar.mumble.com", "*.bar.mumble.com", "*.mumble.com"]);
+    expect(domainPatterns("api.mumble.com")).toEqual(["api.mumble.com", "*.mumble.com"]);
+    expect(domainPatterns("mumble.com")).toEqual(["mumble.com"]);
+    expect(domainPatterns("intranet")).toEqual(["intranet"]);
+  });
+
+  test("the proxy lets the denied domain through on every one of them", () => {
+    const [row] = group(proxied("foo.bar.mumble.com"));
+    expect(row!.approvals.map(approval => covered([approval], [row]))).toEqual([[true], [true], [true]]);
   });
 });
 

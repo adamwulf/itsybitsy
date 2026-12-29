@@ -5,7 +5,7 @@
  * selected for the next sandbox refresh is marked in the first. The right pane
  * owns loading and scrolling; this holds the cursor and the selection.
  */
-import { approvalLabel, approvalRefused, groupDenials, isApproved, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
+import { approvalLabel, approvalRefused, groupDenials, isApproved, widerPath, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
 import type { Agent, DenialEntry } from "../agents";
 import { BOLD, CYAN, DIM, GREEN, RESET, YELLOW } from "./colors";
 import { wordWrapLines, wrapLines } from "./wrap";
@@ -107,8 +107,8 @@ export class DenialsPane {
     return Math.max(0, this.groups.findIndex(group => group.key === this.cursorKey));
   }
 
-  /** Move the cursor; false when there is no row to move to. */
-  move(delta: 1 | -1): boolean {
+  /** Move the cursor by `delta` rows, ±Infinity to an end; false when there is no row to move to. */
+  move(delta: number): boolean {
     if (this.groups.length === 0) return false;
     this.cursorKey = this.groups[Math.min(this.groups.length - 1, Math.max(0, this.cursorIndex + delta))]!.key;
     return true;
@@ -144,10 +144,11 @@ export class DenialsPane {
 
   /**
    * Space: step the cursor's row through its approvals, narrowest first, then
-   * back to none. Returns why the row cannot be selected, or null.
+   * back to none. A path goes up one folder at a time. Returns why the row
+   * cannot be selected, or null.
    */
   cycle(): string | null {
-    if (this.policy.refusal) return this.policy.refusal;
+    if (!this.policy.policy) return this.policy.refusal;
     const group = this.groups[this.cursorIndex];
     if (!group) return "No denial to select";
     this.cursorKey = group.key;
@@ -156,7 +157,7 @@ export class DenialsPane {
     // By key: a reload parses the approvals anew.
     const current = this.selection.get(group.key);
     const index = current ? group.approvals.findIndex(approval => approvalKey(approval) === approvalKey(current)) : -1;
-    const next = group.approvals[index + 1];
+    const next = current?.kind === "path" ? widerPath(group, current, this.policy.policy) : group.approvals[index + 1];
     if (next) this.selection.set(group.key, next);
     else this.selection.delete(group.key);
     this.version++;
@@ -213,7 +214,7 @@ export class DenialsPane {
     if (this.policy.refusal) header.push(...wrap(`${DIM}${this.policy.refusal}${RESET}`, ""));
     else {
       const button = `[ Confirm ${selected.length} approval(s) & refresh sandbox ]`;
-      const hint = this.focused ? "j/k: move · Space: select, again to widen · Enter: confirm" : "Tab here to select";
+      const hint = this.focused ? "j/k/J/K: move · Space: select, again to widen · Enter: confirm" : "Tab here to select";
       header.push(...wrap(`${selected.length > 0 ? `${BOLD}${GREEN}${button}${RESET}` : `${DIM}${button}${RESET}`}  ${DIM}${hint}${RESET}`, ""));
     }
     header.push(" ");

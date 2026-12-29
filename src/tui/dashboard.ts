@@ -1107,7 +1107,7 @@ export class DashboardComponent implements Component {
    * `ActionCtx` team-send branch and `@`-jump's `setFocus("agent-tree")`) can
    * read/write it through ctx without going through dashboard internals.
    */
-  focusManager = new FocusManager();
+  focusManager = new FocusManager("agent-tree", () => this.onePaneVisible);
   inputField: InputFieldComponent;
   coordinatorInputField: InputFieldComponent;
   repoCoordinatorInputField: InputFieldComponent;
@@ -2239,6 +2239,13 @@ export class DashboardComponent implements Component {
   get rightPaneVisible(): boolean {
     if (this.teamChannelVisible || (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected)) return false;
     return !this.remoteSelection || this.remoteSelection.kind === "remote-agent";
+  }
+
+  /** Whether one pane fills the main area: TREE, a full-width mode or a repo's scheduled messages. */
+  private get onePaneVisible(): boolean {
+    const { mode } = this.rightPane;
+    return this.rightPaneVisible && (mode === "TREE" || FULL_WIDTH_MODES.has(mode)
+      || (mode === "SCHEDULED MESSAGES" && this.rightPane.selectedRepo !== null));
   }
 
   /** Whether TREE draws the Agents tree in the main area; the sidebar then hides its own. */
@@ -4354,9 +4361,15 @@ export class DashboardComponent implements Component {
    * navigateRow and does NOT touch activeSelectionSource (it's a right-pane
    * question selector, not a sidebar-tree navigation).
    *
-   * `J` / `K`: the next or previous repo (team anchor in the Teams tree).
+   * `J` / `K`: the next or previous repo (team anchor in the Teams tree), or
+   * the last or first row of a focused DENIALS list.
    */
   navigateRepo(delta: 1 | -1): void {
+    if (this.denialsFocused) {
+      this.rightPane.moveDenialCursor(delta * Infinity);
+      this.tui?.requestRender();
+      return;
+    }
     const navigatesTeams = this.visibleNavigationTree === "teams-tree";
     if (navigatesTeams) {
       this.teamsTree.navigateAnchor(delta);
@@ -5112,7 +5125,9 @@ export class DashboardComponent implements Component {
 
     const fixedChars = leftPad + leftTitle.length + rightTitle.length + rightPad;
     const fillCount = Math.max(1, mainWidth - fixedChars);
-    const sep = `${leftDashColor}${"─".repeat(leftPad)}${RESET}${leftTitleStyle}${leftTitle}${RESET}${rightTitleStyle}${rightTitle}${RESET}${leftDashColor}${"─".repeat(fillCount)}${RESET}${rightDashColor}${"─".repeat(rightPad)}${RESET}`;
+    // One pane, so one title: both names highlight together.
+    const titleStyle = leftFocused || rightFocused ? `${REVERSE}${BOLD}` : BOLD;
+    const sep = `${leftDashColor}${"─".repeat(leftPad)}${RESET}${titleStyle}${leftTitle}${rightTitle}${RESET}${leftDashColor}${"─".repeat(fillCount)}${RESET}${rightDashColor}${"─".repeat(rightPad)}${RESET}`;
     return truncateToWidth(sep, mainWidth, "");
   }
 

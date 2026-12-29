@@ -626,7 +626,7 @@ describe("RightPaneComponent", () => {
     expect(shown(rp).filter(Boolean)).toEqual([
       " 5 denial(s), 1 collector alert(s) · 5 unique · 2 still denied · 1 approved since · 2 cannot be approved here · 0",
       " selected for the next refresh",
-      " [ Confirm 0 approval(s) & refresh sandbox ]  j/k: move · Space: select, again to widen · Enter: confirm",
+      " [ Confirm 0 approval(s) & refresh sandbox ]  j/k/J/K: move · Space: select, again to widen · Enter: confirm",
       " Still denied",
       " ▸ [ ] 2× 12-28 16:00 Bash(git push)",
       "   [ ] 1× 12-28 16:00 a.example",
@@ -670,6 +670,32 @@ describe("RightPaneComponent", () => {
     for (let i = 0; i < 3; i++) rp.denials.cycle();
     expect(shown(rp)[0]).toContain("2 selected for the next refresh");
     expect(shown(rp)[1]).toContain("[ Confirm 1 approval(s) & refresh sandbox ]");
+  });
+
+  test("DENIALS: Space takes a path up one folder at a time to its first, then off", () => {
+    const write = `[2026-12-28 16:00:01] [Sandbox] file-write-create process="x" pid=1 target="/opt/a/b/c.txt" launch=l boot=b mach=1`;
+    const rp = denialsPane([write]);
+    const steps = Array.from({ length: 6 }, () => {
+      expect(rp.denials.cycle()).toBeNull();
+      return selected(rp);
+    });
+    expect(steps).toEqual([["write /opt/a/b/c.txt"], ["write /opt/a/b"], ["write /opt/a"], ["write /opt"], [], ["write /opt/a/b/c.txt"]]);
+    rp.denials.cycle();
+    // A reload keeps the step it is on.
+    rp.denialsContent = parseDenials([write, bashDenial("make", 2)]);
+    rp.updateContent();
+    expect(shown(rp).join("\n")).toContain("[x] 1× 12-28 16:00 write /opt/a/b/c.txt → write /opt/a/b");
+  });
+
+  test("DENIALS: J and K go to the last and the first row", () => {
+    const rp = denialsPane(Array.from({ length: 9 }, (_, i) => bashDenial(`tool${i}`, i)));
+    const cursor = () => shown(rp).find(row => row.includes("▸"));
+    rp.moveDenialCursor(Infinity);
+    expect(cursor()).toContain("Bash(tool0)");
+    rp.moveDenialCursor(1);
+    expect(cursor()).toContain("Bash(tool0)");
+    rp.moveDenialCursor(-Infinity);
+    expect(cursor()).toContain("Bash(tool8)");
   });
 
   test("DENIALS: two commands whose labels look alike are two approvals", () => {

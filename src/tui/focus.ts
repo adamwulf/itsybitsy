@@ -80,13 +80,16 @@ export class FocusManager {
   /** Targets to skip when cycling (e.g., repo-coordinator when not in REPO mode) */
   skipTargets: Set<FocusTarget> = new Set(["repo-coordinator"]);
 
-  constructor(initial: FocusTarget = "agent-tree") {
+  /** `onePane`: whether one pane fills the main area. It hides the agent's
+   *  pane, so `active-agent` is then no stop of its own: focus left on it
+   *  counts as `right-pane`, and is on the agent's pane again once that shows. */
+  constructor(initial: FocusTarget = "agent-tree", private readonly onePane: () => boolean = () => false) {
     this.focus = initial;
   }
 
   /** Returns the currently focused panel. */
   current(): FocusTarget {
-    return this.focus;
+    return this.focus === "active-agent" && this.onePane() ? "right-pane" : this.focus;
   }
 
   /** Returns true if the given panel has an input field (supports sub-focus). */
@@ -111,13 +114,14 @@ export class FocusManager {
       : this.sidebarMode === "teams"
       ? TEAMS_FOCUS_ORDER
       : FOCUS_ORDER;
-    const idx = order.indexOf(this.focus);
+    const idx = order.indexOf(this.current());
+    const skipped = (target: FocusTarget) => this.skipTargets.has(target) || (target === "active-agent" && this.onePane());
     // If current focus is not in the active order, reset to first
     const currentIdx = idx === -1 ? 0 : idx;
     let next = (currentIdx + delta + order.length) % order.length;
     // Skip targets that are in the skip set (guard against infinite loop)
     for (let i = 0; i < order.length; i++) {
-      if (!this.skipTargets.has(order[next]!)) break;
+      if (!skipped(order[next]!)) break;
       next = (next + delta + order.length) % order.length;
     }
     this.focus = order[next]!;

@@ -7232,9 +7232,9 @@ describe("input field integration", () => {
         dashboard.handleInput("\t"); // send → right-pane
         dashboard.jumpToMode(mode);
 
-        // The draft is off screen: Shift-Tab must not arm its [Send].
+        // The agent's pane is off screen with its draft: Shift-Tab must not arm its [Send].
         dashboard.handleInput("\x1b[Z");
-        expect(dashboard.focus).toBe("active-agent");
+        expect(dashboard.focus).toBe("info");
         expect(dashboard.subFocus).toBe("pane");
         // Nor does Tab stop at the hidden input.
         dashboard.handleInput("\t");
@@ -7279,6 +7279,58 @@ describe("input field integration", () => {
         dashboard.handleInput("j");
         expect(dashboard.selectedAgent?.id).toBe("agent-b");
       });
+    });
+
+    test("J and K go to its last and first row, and select repos again once it loses focus", () => {
+      const dashboard = denialsDashboard();
+      withTerminalSize(160, 30, () => {
+        const cursor = () => stripAnsi(dashboard.render(160).join("\n")).split("\n").find(row => row.includes("▸ ["));
+        dashboard.handleInput("J");
+        expect(cursor()).toContain("Bash(make)");
+        dashboard.handleInput("K");
+        expect(cursor()).toContain("Bash(git pull)");
+        dashboard.focusManager.setFocus("agent-tree");
+        const moveToRepo = spyOn(dashboard.agentTree, "moveToRepo");
+        dashboard.handleInput("J");
+        expect(moveToRepo).toHaveBeenCalledWith(1);
+      });
+    });
+
+    test("is one Tab stop with the agent's name, and the agent's own pane has its stop back in a split mode", () => {
+      const dashboard = denialsDashboard();
+      withTerminalSize(160, 30, () => {
+        expect(dashboard.render(160).join("\n")).toContain(`${REVERSE}${BOLD} agent-a  DENIALS ${RESET}`);
+        const stops = (key: string, count: number) => Array.from({ length: count }, () => { dashboard.handleInput(key); return dashboard.focus; });
+        expect(stops("\t", 3)).toEqual(["agent-tree", "info", "right-pane"]);
+        expect(stops("\x1b[Z", 3)).toEqual(["info", "agent-tree", "right-pane"]);
+        dashboard.jumpToMode("AGENT LOG");
+        dashboard.handleInput("\x1b[Z");
+        expect(dashboard.focus).toBe("active-agent");
+        // From the agent's pane, DENIALS takes the focus only while it shows.
+        dashboard.jumpToMode("DENIALS");
+        expect(dashboard.denialsFocused).toBe(true);
+        dashboard.jumpToMode("AGENT LOG");
+        expect(dashboard.focus).toBe("active-agent");
+      });
+    });
+
+    test("the dialog lists first, and labels, a path that opens the whole home folder", () => {
+      setUserHome("/opt/me");
+      try {
+        const dashboard = denialsDashboard();
+        dashboard.rightPane.denialsContent = parseDenials([
+          ...Array.from({ length: 11 }, (_, i) => denial(`tool${i}`, 2)),
+          '[2026-12-28 16:00:01] [Sandbox] file-read-data process="x" pid=1 target="/opt/me/notes" launch=l boot=b mach=1',
+        ]);
+        dashboard.rightPane.updateContent();
+        for (let i = 0; i < 11; i++) for (const key of [" ", "j"]) dashboard.handleInput(key);
+        for (const key of [" ", " ", "\r"]) dashboard.handleInput(key);
+        const lines = assertDialog(dashboard.dialog!, "confirm").prompt.split("\n");
+        expect(lines[2]).toBe("  read /opt/me (your whole home folder)");
+        expect(lines.at(-1)).toContain("and 2 more");
+      } finally {
+        resetUserHome();
+      }
     });
 
     test("after a switch to another agent, no key acts on the first one's selection", () => {
@@ -13828,7 +13880,7 @@ describe("Unified peer repos in the Agents tree", () => {
       // Tab reaches the right pane, whose title shows the focus, as on a local agent.
       for (let i = 0; i < 10 && dashboard.focus !== "right-pane"; i++) dashboard.handleInput("\t");
       expect(dashboard.focus).toBe("right-pane");
-      expect(dashboard.render(WIDTH)[1]).toContain(`${REVERSE}${BOLD} ERRORS `);
+      expect(dashboard.render(WIDTH)[1]).toContain(`${REVERSE}${BOLD} Laptop B/abc-nick  ERRORS ${RESET}`);
       // A split mode reads the capture again.
       dashboard.jumpToMode("AGENT LOG");
       expect(timers.size).toBe(1);

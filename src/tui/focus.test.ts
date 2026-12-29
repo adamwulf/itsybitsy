@@ -221,6 +221,21 @@ describe("FocusManager", () => {
     expect(fm.current()).toBe("agent-tree");
   });
 
+  test("while one pane fills the main area, active-agent is no stop and counts as right-pane", () => {
+    let onePane = true;
+    const fm = new FocusManager("active-agent", () => onePane);
+    expect(fm.current()).toBe("right-pane");
+    onePane = false;
+    expect(fm.current()).toBe("active-agent");
+    onePane = true;
+    fm.cycle(1);
+    expect(fm.current()).toBe("agent-tree");
+    fm.cycle(-1);
+    expect(fm.current()).toBe("right-pane");
+    fm.cycle(-1);
+    expect(fm.current()).toBe("info");
+  });
+
   test("skipTargets can skip multiple targets", () => {
     const fm = new FocusManager("agent-tree");
     fm.skipTargets.delete("repo-coordinator");

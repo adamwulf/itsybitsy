@@ -3,6 +3,7 @@
  * one row per unique tool call, path or domain, with the approvals each row
  * offers. Pure: the pane renders it, agent-permissions.ts applies approvals.
  */
+import { dirname } from "node:path";
 import type { DenialEntry } from "./agents";
 import { toolMatchesPattern } from "./hooks/agent-path";
 import { agyPolicyToolName } from "./hooks/agy-tools";
@@ -118,15 +119,19 @@ function parseTool(invoked: string, command: string | undefined): Parsed {
   return { key, label, subject, approvals, ...(approvals.length === 0 && { blocked: "no approval offered here matches this command" }) };
 }
 
+/** Whether approving `path` opens the whole home folder, as everything below it. */
+export function opensHome(path: string): boolean {
+  // As the grant is stored: a refresh resolves symlinks and letter case.
+  const canonical = canonicalizeSandboxPath(path);
+  return canonical === "/" || `${canonicalizeSandboxPath(userHome())}/`.startsWith(`${canonical}/`);
+}
+
 /** Why `path` cannot be approved, or undefined. An approval covers everything below the path. */
 function pathBlocked(path: string): string | undefined {
   if (/[*?]/.test(path)) return "the path has a wildcard character in it";
   try {
     compileSandboxPath(path);
-    // As the grant is stored: a refresh resolves symlinks and letter case.
-    const canonical = canonicalizeSandboxPath(path);
-    const opensHome = canonical === "/" || `${canonicalizeSandboxPath(userHome())}/`.startsWith(`${canonical}/`);
-    return opensHome ? "this would open your whole home folder" : undefined;
+    return opensHome(path) ? "this would open your whole home folder" : undefined;
   } catch (err) {
     return err instanceof Error ? err.message : String(err);
   }
@@ -230,4 +235,17 @@ export function withApprovals(approvals: readonly Approval[], policy: AgentPolic
     access: withGrantedPaths(policy.access, { allowRead: paths("read"), allowWrite: paths("write") }),
     domains: [...policy.domains, ...approvals.flatMap(a => a.kind === "domain" ? [a.domain] : [])],
   };
+}
+
+/**
+ * `approval` for the nearest folder above its path, down to a path of one
+ * element, whose grant would let the group's denied path through; undefined
+ * when there is none.
+ */
+export function widerPath(group: DenialGroup, approval: Approval & { kind: "path" }, policy: AgentPolicy): Approval | undefined {
+  for (let path = dirname(approval.path); path !== "/"; path = dirname(path)) {
+    const wider = { ...approval, path };
+    if (isApproved(group, withApprovals([wider], policy))) return wider;
+  }
+  return undefined;
 }

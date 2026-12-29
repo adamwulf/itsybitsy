@@ -9735,10 +9735,14 @@ export async function diffAgent(agent: Agent, opts?: DiffStatusOptions & { stat?
 export async function diffCwd(opts?: { stat?: boolean }): Promise<IbCommandResult> {
   const cwd = process.cwd();
 
-  // The setting wins over origin's default branch. The repo is registered by
-  // its main checkout, which a linked worktree is not in.
-  const repoRoot = await resolveGitRoot(cwd);
-  let baseBranch = repoRoot === null ? null : await configuredMergeBase(repoRoot);
+  // The setting wins over origin's default branch: this checkout's own when it
+  // is registered, else, in a linked worktree, its main checkout's.
+  const topLevel = await diffStatusSpawnCtx.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"]);
+  let baseBranch = topLevel.exitCode === 0 && topLevel.stdout ? await configuredMergeBase(topLevel.stdout) : null;
+  if (baseBranch === null) {
+    const mainCheckout = await resolveGitRoot(cwd);
+    if (mainCheckout !== null) baseBranch = await configuredMergeBase(mainCheckout);
+  }
   if (baseBranch === null) {
     const symbolicRef = await diffStatusSpawnCtx.run(["git", "-C", cwd, "symbolic-ref", "refs/remotes/origin/HEAD"]);
     baseBranch = (symbolicRef.exitCode === 0 && symbolicRef.stdout.replace("refs/remotes/origin/", "")) || DEFAULT_MERGE_BASE;

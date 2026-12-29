@@ -19655,6 +19655,11 @@ describe("Merge Base field (§3.8)", () => {
     await waitFor(() => (dashboard.notice ?? "").includes("Cannot read repo registry"), { message: "the notice" });
     expect(dashboard.infoPanel.repoMergeBase).toBe("main");
     expect(await Bun.file(registry()).text()).toBe("{");
+
+    // The failure does not hold up the saves after it.
+    await Bun.write(registry(), JSON.stringify({ repos: [{ path: PATH, name: "test" }] }));
+    await choose("muse");
+    await waitFor(async () => await saved() === "muse", { message: "muse to be saved" });
   });
 
   test("notes saved on the way out and a reset right after are both kept", async () => {

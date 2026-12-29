@@ -211,14 +211,19 @@ test("ib diff outside an agent, the o key and a paired machine's o diff from the
   await commit(repo, "topic.txt");
   const linked = join(root, "linked");
   await git(repo, "worktree", "add", "-q", "--detach", linked, "topic");
-  for (const dir of [repo, linked]) {
+  const diffIn = async (dir: string) => {
     const cwd = spyOn(process, "cwd").mockReturnValue(dir);
     try {
-      expect((await diffCwd({ stat: true })).stdout).toContain("1 file changed");
+      return (await diffCwd({ stat: true })).stdout;
     } finally {
       cwd.mockRestore();
     }
-  }
+  };
+  expect(await diffIn(repo)).toContain("1 file changed");
+  expect(await diffIn(linked)).toContain("1 file changed");
+  // A linked worktree can be the registered checkout itself.
+  await saveRegistry({ repos: [{ path: linked, name: "linked", mergeBase: "muse" }] });
+  expect(await diffIn(linked)).toContain("1 file changed");
 });
 
 test("an agent's instructions name the branch set as its parent, and its manager's branch when it has one", async () => {

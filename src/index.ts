@@ -625,10 +625,11 @@ const COMMAND_HELP: Record<string, string> = {
   merge:
     "Usage: ib merge <agent-id> [--force] [--keep]\n" +
     "  For a paired machine use <machine>/<agent> or <machine>/<repo>/<agent>.\n" +
-    "  Merge an agent's branch into the branch checked out here and close the\n" +
-    "  agent. When that is the repo's merge base branch (the one set in ib\n" +
-    "  watch's Info panel, else main or master) and the repo has remotes, it is\n" +
-    "  first pulled as `ib pull` does; a failed pull stops the merge.\n" +
+    "  Merge an agent's branch into the branch checked out here (for a paired\n" +
+    "  machine, in its own checkout of the repo) and close the agent. When that\n" +
+    "  is the repo's merge base branch (the one set in ib watch's Info panel,\n" +
+    "  else main or master) and the repo has remotes, it is first pulled as\n" +
+    "  `ib pull` does; a failed pull stops the merge.\n" +
     "  --force         Accepted for compatibility (no-op; the native merge never prompts)\n" +
     "  --keep          Merge exactly as above (same checks, rebase and merge;\n" +
     "                  fails the same way on conflict) but leave the agent running\n" +

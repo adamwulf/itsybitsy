@@ -904,9 +904,10 @@ const COMMAND_HELP: Record<string, string> = {
     "  <repo-id>       Registered repo name, nickname, or absolute path",
   pull:
     "Usage: ib pull <repo-id> [--interactive]\n" +
-    "  Fetch every configured remote and bring the repo's merge base branch (the\n" +
-    "  one set in ib watch's Info panel, else main or master), which must be\n" +
-    "  checked out, up to it: fast-forward when possible, otherwise\n" +
+    "  Fetch the remote that the repo's merge base branch (the one set in ib\n" +
+    "  watch's Info panel, else main or master) tracks, or every configured\n" +
+    "  remote when it tracks none, and bring the branch, which must be checked\n" +
+    "  out, up to it: fast-forward when possible, otherwise\n" +
     "  git rebase --rebase-merges, which keeps merge commits. Never forces, and\n" +
     "  never rebases away commits another remote's branch already has.\n" +
     "  Does nothing if the working tree has uncommitted changes. A rebase that\n" +

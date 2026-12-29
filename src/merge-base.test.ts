@@ -170,6 +170,27 @@ test("a merge into the branch set pulls it first and pushes it after, and leaves
   expect(await git(origin, "rev-parse", "main")).toBe(main);
 });
 
+test("in a fork, a merge pulls and pushes only the remote the branch tracks", async () => {
+  await setUpRepo();
+  await addOrigin();
+  // The project the fork was made from has no muse, so pulling it there fails.
+  const upstream = join(root, "upstream.git");
+  await git(root, "init", "-q", "--bare", "-b", "main", upstream);
+  await git(repo, "remote", "add", "upstream", upstream);
+  await git(repo, "push", "-q", "upstream", "main");
+  await git(repo, "branch", "-q", "--set-upstream-to=origin/muse", "muse");
+  await Bun.write(join(root, "home", ".itsybitsy", "config.json"), JSON.stringify({ merge: { pushAfterMerge: true } }));
+
+  const result = await mergeAgent(agent(), repo, { keep: true });
+
+  expect(result).toMatchObject({ ok: true });
+  expect(result.pushFailure).toBeUndefined();
+  expect(result.stdout).toContain("✓ origin: pulled muse");
+  expect(result.stdout).toContain("✓ origin: pushed muse");
+  expect(result.stdout).not.toContain("upstream:");
+  expect(await git(upstream, "branch", "--format=%(refname:short)")).toBe("main");
+});
+
 test("with muse set, a checkout on main still merges into main, without pulling or pushing it", async () => {
   await setUpRepo();
   await addOrigin();

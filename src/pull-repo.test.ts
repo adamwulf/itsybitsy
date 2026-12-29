@@ -38,6 +38,12 @@ let origin: string;
 let local: string;
 let other: string;
 
+/** Give "local" one more remote, and a main that tracks none, so a pull goes to every remote. */
+async function addUntrackedRemote(name: string, url: string): Promise<void> {
+  await git(local, "remote", "add", name, url);
+  await git(local, "branch", "--unset-upstream", "main");
+}
+
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "ib-pull-"));
   identity = await makeGitIdentity(root);
@@ -197,7 +203,7 @@ describe("pullRepo", () => {
     await git(other, "push", "-q", "origin", "main");
     const mine = await commitFile(local, "a.txt", "mine\n", "mine");
     // Sorts after "origin", so it would be attempted next.
-    await git(local, "remote", "add", "upstream", origin);
+    await addUntrackedRemote("upstream", origin);
 
     const result = await pullRepo(local, true);
 
@@ -246,7 +252,7 @@ describe("pullRepo", () => {
     // origin is the user's fork, upstream the project it was forked from.
     const upstreamRepo = join(root, "upstream.git");
     await git(root, "clone", "-q", "--bare", origin, upstreamRepo);
-    await git(local, "remote", "add", "upstream", upstreamRepo);
+    await addUntrackedRemote("upstream", upstreamRepo);
     await commitFile(local, "c.txt", "mine\n", "mine");
     await git(other, "remote", "add", "upstream", upstreamRepo);
     const theirs = await commitFile(other, "b.txt", "theirs\n", "theirs");
@@ -259,6 +265,28 @@ describe("pullRepo", () => {
     expect(statusLines).toEqual(["✓ origin: pulled main", "✓ upstream: rebased main onto upstream/main"]);
     expect(await git(local, "rev-parse", "main~1")).toBe(theirs);
     expect(await git(local, "log", "-1", "--format=%s", "main")).toBe("mine");
+  });
+
+  test("a main that tracks a remote is pulled from that remote alone", async () => {
+    // Neither other remote could be pulled: one has no main, one is not there.
+    await git(root, "init", "-q", "--bare", "-b", "main", join(root, "empty.git"));
+    await git(local, "remote", "add", "empty", join(root, "empty.git"));
+    await git(local, "remote", "add", "broken", join(root, "missing.git"));
+    const theirs = await commitFile(other, "b.txt", "theirs\n", "theirs");
+    await git(other, "push", "-q", "origin", "main");
+
+    const result = await pullRepo(local);
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.split("\n").filter((line) => !line.startsWith("  "))).toEqual(["✓ origin: pulled main"]);
+    expect(await git(local, "rev-parse", "main")).toBe(theirs);
+
+    // The tracked remote is the one that counts, not the one named origin.
+    await git(local, "config", "branch.main.remote", "broken");
+    const broken = await pullRepo(local);
+    expect(broken.exitCode).toBe(1);
+    expect(broken.stdout).toStartWith("✗ broken: ");
+    expect(broken.stdout).not.toContain("origin:");
   });
 
   test("a remote branch that merely ends in /main does not count as a remote's main", async () => {
@@ -275,7 +303,7 @@ describe("pullRepo", () => {
 
   test("a remote with no main is reported with git's own error, not as an aborted rebase", async () => {
     await git(root, "init", "-q", "--bare", "-b", "main", join(root, "empty.git"));
-    await git(local, "remote", "add", "empty", join(root, "empty.git"));
+    await addUntrackedRemote("empty", join(root, "empty.git"));
     await commitFile(local, "c.txt", "mine\n", "mine");
 
     const result = await pullRepo(local);
@@ -290,7 +318,7 @@ describe("pullRepo", () => {
     // origin is the user's fork, upstream the project it was forked from.
     const upstreamRepo = join(root, "upstream.git");
     await git(root, "clone", "-q", "--bare", origin, upstreamRepo);
-    await git(local, "remote", "add", "upstream", upstreamRepo);
+    await addUntrackedRemote("upstream", upstreamRepo);
     const mine = await commitFile(local, "c.txt", "mine\n", "mine");
     await git(local, "push", "-q", "origin", "main");
     await git(other, "remote", "add", "upstream", upstreamRepo);
@@ -339,7 +367,7 @@ describe("pullRepo", () => {
   test("every remote gets its own line and is attempted independently", async () => {
     const upstream = await commitFile(other, "a.txt", "two\n", "second");
     await git(other, "push", "-q", "origin", "main");
-    await git(local, "remote", "add", "broken", join(root, "missing.git"));
+    await addUntrackedRemote("broken", join(root, "missing.git"));
 
     const result = await pullRepo(local);
 
@@ -428,7 +456,7 @@ describe("pullRepo", () => {
       const stalledSsh = join(root, "stalled-ssh");
       await Bun.write(stalledSsh, `#!/bin/sh\ntrap '' TERM\necho $$ > ${JSON.stringify(pidFile)}\nexec sleep ${SSH_SLEEP_S}\n`);
       await chmod(stalledSsh, 0o755);
-      await git(local, "remote", "add", "stalled", "ssh://example.invalid/repo.git");
+      await addUntrackedRemote("stalled", "ssh://example.invalid/repo.git");
       await git(local, "config", "core.sshCommand", stalledSsh);
       // The background env's GIT_SSH_COMMAND comes from the checkout's
       // core.sshCommand, unless the developer's own GIT_SSH_COMMAND is set.
@@ -529,7 +557,7 @@ describe("pullRepo", () => {
     await commitFile(other, "a.txt", "two\n", "second");
     await git(other, "push", "-q", "origin", "main");
     // A second remote, after origin, that the pull must not go on to.
-    await git(local, "remote", "add", "upstream", origin);
+    await addUntrackedRemote("upstream", origin);
     const before = await git(local, "rev-parse", "main");
     const fetched: string[] = [];
     const spawn = identity.spawn;
@@ -557,7 +585,7 @@ describe("pullRepo", () => {
     await git(other, "push", "-q", "origin", "main");
     const mine = await commitFile(local, "c.txt", "mine\n", "mine");
     // A second remote, after origin, that the pull must not go on to.
-    await git(local, "remote", "add", "upstream", origin);
+    await addUntrackedRemote("upstream", origin);
     const fetched: string[] = [];
     const revLists: string[][] = [];
     const spawn = identity.spawn;

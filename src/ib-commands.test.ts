@@ -7098,7 +7098,7 @@ describe("mergeAgent (native)", () => {
   });
 
   // SPEC.md §3.4 step 4: with merge.pushAfterMerge on, a merge that lands a
-  // commit on a checked-out main/master pushes it to every remote. Every git
+  // commit on a checked-out main/master pushes it where it pulled from. Every git
   // call here, `push` included, goes to the stubbed runner: nothing is pushed.
   describe("push after merge (merge.pushAfterMerge)", () => {
     const PUSHED = "To /remotes/origin.git\n   1111111..2222222  main -> main";

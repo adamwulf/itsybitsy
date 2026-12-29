@@ -4124,8 +4124,8 @@ async function rebaseInProgress(worktreePath: string): Promise<boolean> {
 }
 
 /**
- * Before a merge into `targetBranch`: pull it from every remote the way
- * `ib pull` does, when it is the repo's merge base branch
+ * Before a merge into `targetBranch`: pull it the way `ib pull` does (from
+ * its {@link remotesToPull}), when it is the repo's merge base branch
  * (src/merge-base.ts: the one set, else `main` or `master`), is checked out in
  * `targetDir`, and the repo has remotes (SPEC.md §3.4). Any other target —
  * a manager's `agent/<id>` branch, a detached HEAD, a repo with no remotes —
@@ -4152,7 +4152,7 @@ async function pullBeforeMerge(
   if (!listed.ok) {
     return { ok: false, stderr: `Could not list remotes to pull ${targetBranch} before merging: ${listed.stderr}` };
   }
-  const remotes = listed.remotes;
+  const remotes = await remotesToPull(mergeSpawnCtx, targetDir, targetBranch, listed.remotes);
   if (remotes.length === 0) return { ok: true, report: null, remotes };
   // A sandboxed caller that merges directly into main — a per-repo
   // coordinator (worktree:false, so its merge is not brokered) — cannot reach
@@ -10790,6 +10790,18 @@ async function listRemotes(
 }
 
 /**
+ * Which of `remotes` (from {@link listRemotes}) to pull `branch` from: only
+ * the one it tracks (`branch.<branch>.remote`), so a remote without that
+ * branch, such as the project a fork was made from, cannot fail the pull. A
+ * branch that tracks none of them is pulled from every one.
+ */
+async function remotesToPull(ctx: SpawnContext, repoPath: string, branch: string, remotes: string[]): Promise<string[]> {
+  if (remotes.length < 2) return remotes;
+  const tracked = await ctx.run(["git", "-C", repoPath, "config", "--get", `branch.${branch}.remote`]);
+  return tracked.exitCode === 0 && remotes.includes(tracked.stdout) ? [tracked.stdout] : remotes;
+}
+
+/**
  * Push the repo's merge base branch to every remote it has. A remote is "writable"
  * iff `git push` succeeds against it; we attempt every remote independently
  * and report per-remote success/failure rather than aborting on the first
@@ -10855,8 +10867,9 @@ async function pushBranchToRemotes(
 export const pullSpawnCtx = new SpawnContext();
 
 /**
- * Fetch every remote the repo has and bring its checked-out main branch up to
- * `<remote>/main`: a fast-forward when possible (`git merge --ff-only`),
+ * Fetch the remote that the repo's checked-out main branch tracks, or every
+ * remote when it tracks none ({@link remotesToPull}), and bring the branch up
+ * to `<remote>/main`: a fast-forward when possible (`git merge --ff-only`),
  * otherwise `git rebase --rebase-merges`, which replays local commits —
  * merge commits included — on top. Never creates a merge commit of its own,
  * never flattens merges, never forces, and never rebases away a commit that
@@ -10900,8 +10913,9 @@ export async function pullRepo(
     fetchTimeoutMs,
     fetchStopGraceMs,
   } : undefined;
+  const remotes = await remotesToPull(pullSpawnCtx, repoPath, target.branch, target.remotes);
   const run = withRepoSync(repoPath, "pull", () =>
-    pullBranchFromRemotes(pullSpawnCtx, repoPath, target.branch, target.remotes, interactive, quiet));
+    pullBranchFromRemotes(pullSpawnCtx, repoPath, target.branch, remotes, interactive, quiet));
   if (!quiet) return run;
   runningPulls.add(run);
   try {

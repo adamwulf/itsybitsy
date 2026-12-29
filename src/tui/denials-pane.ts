@@ -1,8 +1,9 @@
 /**
  * The DENIALS pane's list (SPEC §8.10): one row per unique tool call, path or
- * domain, with its count and one of three states: denied, approved (the agent's
- * current policy allows it) or selected for the next sandbox refresh. The right
- * pane owns loading and scrolling; this holds the cursor and the selection.
+ * domain, with its count, in sections: still denied, approved since (the
+ * agent's current policy allows it), and what cannot be approved here. A row
+ * selected for the next sandbox refresh is marked in the first. The right pane
+ * owns loading and scrolling; this holds the cursor and the selection.
  */
 import { approvalLabel, coverage, groupDenials, isApproved, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
 import type { Agent, DenialEntry } from "../agents";
@@ -12,10 +13,23 @@ import { wordWrapLines, wrapLines } from "./wrap";
 export interface DenialsView {
   /** Pinned above the list. */
   header: string[];
+  /** Without the cursor, which shownRows draws. */
   rows: string[];
-  /** Where each entry's rows start. */
-  starts: number[];
+  entries: DenialsViewEntry[];
 }
+
+interface DenialsViewEntry {
+  /** The entry's rows, `end` exclusive; `top` is its section's heading when it is the first in it. */
+  top: number;
+  start: number;
+  end: number;
+  /** Its state mark, 3 columns wide. */
+  mark: string;
+}
+
+const SECTIONS = ["Still denied", "Approved since denied", "Cannot be approved here"] as const;
+
+const CURSOR = ` ${BOLD}${CYAN}▸${RESET} `;
 
 /** The agent's policy, or why nothing can be approved for it here: no row then shows as approved. */
 export type DenialsPolicy = { policy: AgentPolicy; refusal: null } | { policy: null; refusal: string };
@@ -42,8 +56,7 @@ export class DenialsPane {
   /** Each agent's selection, by group key, so that looking at another agent keeps it. */
   private readonly selections = new Map<string, Map<string, Approval>>();
   private cache: { key: string; view: DenialsView } | null = null;
-  /** Each entry's wrapped rows, so that moving the cursor wraps nothing again. */
-  private wrapped = new Map<string, { line: string; width: number; rows: string[] }>();
+  /** Counts the changes to what the rows show; the cursor is not one. */
   private version = 0;
 
   /** Show nothing until the selected agent's denials are read: the keys must not act on the last agent's. */
@@ -62,13 +75,22 @@ export class DenialsPane {
     this.entries = entries;
     this.policy = policy;
     this.groups = groupDenials(entries);
-    this.wrapped.clear();
     const current = policy.policy;
     this.approved = new Set(current ? this.groups.filter(group => isApproved(group, current)).map(group => group.key) : []);
-    if (current) this.groups = this.groups.map(group => this.approved.has(group.key) ? group : approvable(group, current));
+    if (current) {
+      const groups = this.groups.map(group => this.approved.has(group.key) ? group : approvable(group, current));
+      this.groups = SECTIONS.flatMap((_, section) => groups.filter(group => this.section(group) === section));
+    }
+    // Enter must approve nothing that no row shows as selected.
+    const selectable = new Set(this.groups.filter(group => !this.approved.has(group.key) && group.approvals.length > 0).map(group => group.key));
     const selection = this.selections.get(agentKey);
-    for (const group of this.groups) if (this.approved.has(group.key) || group.approvals.length === 0) selection?.delete(group.key);
+    for (const key of selection?.keys() ?? []) if (!selectable.has(key)) selection!.delete(key);
     this.version++;
+  }
+
+  /** Index in SECTIONS. */
+  private section(group: DenialGroup): number {
+    return this.approved.has(group.key) ? 1 : group.approvals.length > 0 ? 0 : 2;
   }
 
   private get selection(): Map<string, Approval> {
@@ -86,24 +108,33 @@ export class DenialsPane {
   move(delta: 1 | -1): boolean {
     if (this.groups.length === 0) return false;
     this.cursorKey = this.groups[Math.min(this.groups.length - 1, Math.max(0, this.cursorIndex + delta))]!.key;
-    this.version++;
     return true;
   }
 
-  /** The rows of the cursor's entry in `view`, end exclusive, or null when there is none. */
-  cursorRows({ rows, starts }: DenialsView): { start: number; end: number } | null {
-    const i = this.cursorIndex;
-    return i < starts.length ? { start: starts[i]!, end: starts[i + 1] ?? rows.length } : null;
+  /** The cursor's entry in `view`, or null when there is none. */
+  cursorEntry({ entries }: DenialsView): DenialsViewEntry | null {
+    return entries[this.cursorIndex] ?? null;
   }
 
   /** After a scroll: bring a cursor that is out of the rows `from`..`to` (exclusive) to the nearest entry in them. */
   followScroll(view: DenialsView, from: number, to: number): void {
-    const at = this.cursorRows(view);
-    if (!at || (at.end > from && at.start < to)) return;
-    const shows = (start: number, i: number) => (view.starts[i + 1] ?? view.rows.length) > from && start < to;
-    const index = at.end <= from ? view.starts.findIndex(shows) : view.starts.findLastIndex(shows);
+    const shows = ({ start, end }: DenialsViewEntry) => end > from && start < to;
+    const at = this.cursorEntry(view);
+    if (!at || shows(at)) return;
+    const index = at.end <= from ? view.entries.findIndex(shows) : view.entries.findLastIndex(shows);
     this.cursorKey = this.groups[index]?.key ?? this.cursorKey;
-    this.version++;
+  }
+
+  /** The rows `from`..`to` (exclusive), the cursor on the first one of its entry: a long entry may start above them. */
+  shownRows(view: DenialsView, from: number, to: number): string[] {
+    const shown = view.rows.slice(from, to);
+    const at = this.focused ? this.cursorEntry(view) : null;
+    if (at && at.end > from && at.start < to) {
+      const row = Math.max(at.start - from, 0);
+      // Every entry's first row has 3 blank columns before its mark, the others 7.
+      shown[row] = at.start < from ? `${CURSOR}${at.mark} ${shown[row]!.slice(7)}` : CURSOR + shown[row]!.slice(3);
+    }
+    return shown;
   }
 
   /**
@@ -156,15 +187,20 @@ export class DenialsPane {
     const wrap = (line: string, indent: string, wrapper = wordWrapLines) =>
       wrapper(line, Math.max(1, width - 1 - indent.length)).map((row, i) => (i === 0 ? " " : ` ${indent}`) + row);
     const selected = this.selectedFor(this.agentKey ?? "");
+    // The counts are of log lines, and one line can stand for several denials.
+    const repeats = this.groups.reduce((sum, group) => sum + group.count, 0) - (this.entries?.length ?? 0);
     const summary = [
-      `${total - alerts} denial(s)${alerts ? `, ${alerts} collector alert(s)` : ""}`,
+      `${total - alerts + repeats} denial(s)${alerts ? `, ${alerts} collector alert(s)` : ""}`,
       `${this.groups.length} unique`,
-      ...(this.policy.policy ? [`${this.approved.size} approved`] : []),
-      ...(this.policy.refusal ? [] : [`${selected.length} selected`]),
+      ...(this.policy.policy ? [
+        `${this.groups.filter(group => this.section(group) === 0).length} still denied`,
+        `${this.approved.size} approved since`,
+        `${selected.length} selected for the next refresh`,
+      ] : []),
     ].join(" · ");
     const header = wrap(`${DIM}${summary}${RESET}`, "");
-    if ((this.entries?.length ?? 0) < total) header.push(...wrap(`${DIM}Showing the newest ${this.entries!.length} of ${total}${RESET}`, ""));
-    if (this.groups.length === 0) return { header: [...header, ...wrap(`${DIM}No denials found${RESET}`, "")], rows: [], starts: [] };
+    if ((this.entries?.length ?? 0) < total) header.push(...wrap(`${DIM}Showing the newest ${this.entries!.length} of ${total} log lines${RESET}`, ""));
+    if (this.groups.length === 0) return { header: [...header, ...wrap(`${DIM}No denials found${RESET}`, "")], rows: [], entries: [] };
     if (this.policy.refusal) header.push(...wrap(`${DIM}${this.policy.refusal}${RESET}`, ""));
     else {
       const button = `[ Confirm ${selected.length} & refresh sandbox ]`;
@@ -176,25 +212,25 @@ export class DenialsPane {
     const countWidth = this.groups.reduce((widest, group) => Math.max(widest, String(group.count).length), 1);
     const { policy } = this.policy;
     const covers = policy ? selected.map(approval => ({ approval, covers: coverage(approval, policy) })) : [];
-    const cursorIndex = this.focused ? this.cursorIndex : -1;
     const rows: string[] = [];
-    const starts: number[] = [];
-    this.groups.forEach((group, i) => {
+    const entries: DenialsViewEntry[] = [];
+    let section = -1;
+    for (const group of this.groups) {
+      const top = rows.length;
+      if (policy && this.section(group) !== section) {
+        section = this.section(group);
+        rows.push(` ${BOLD}${SECTIONS[section]}${RESET}`);
+      }
       const { mark, label } = this.describe(group, covers);
       const when = group.timestamp.slice(5, 16).replace("T", " ");
       const line = `${mark} ${String(group.count).padStart(countWidth)}× ${DIM}${when}${RESET} ${label}`;
-      let entry = this.wrapped.get(group.key);
-      if (entry?.line !== line || entry.width !== width) {
-        // Spaces in a command can matter; word-wrapping drops them at a row's end.
-        const wrapper = group.subject.kind === "tool" ? wrapLines : wordWrapLines;
-        entry = { line, width, rows: wrapper(line, Math.max(1, width - 7)) };
-        this.wrapped.set(group.key, entry);
-      }
-      starts.push(rows.length);
-      const pointer = i === cursorIndex ? ` ${BOLD}${CYAN}▸${RESET} ` : "   ";
-      entry.rows.forEach((row, n) => rows.push((n === 0 ? pointer : "       ") + row));
-    });
-    return { header, rows, starts };
+      // Spaces in a command can matter; word-wrapping drops them at a row's end.
+      const wrapper = group.subject.kind === "tool" ? wrapLines : wordWrapLines;
+      const start = rows.length;
+      wrapper(line, Math.max(1, width - 7)).forEach((row, n) => rows.push((n === 0 ? "   " : "       ") + row));
+      entries.push({ top, start, end: rows.length, mark });
+    }
+    return { header, rows, entries };
   }
 
   private describe(

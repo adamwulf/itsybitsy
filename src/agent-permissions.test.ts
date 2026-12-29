@@ -79,18 +79,6 @@ test("approveDenials says which approvals are saved when the refresh fails", asy
   expect(await allowList()).toEqual(["Bash(git push:*)"]);
 });
 
-test("approveDenials refuses, for codex only, a path that codex's permission profile cannot name", async () => {
-  const metaPath = join(agentsDir(repo), "worker", "meta.json");
-  const approvals = [{ kind: "tool", pattern: "Read" }, { kind: "path", op: "read", path: "/opt/Client's Assets" }] as const;
-  const attempt = async (model: string) => {
-    await Bun.write(metaPath, JSON.stringify({ ...agent.meta, model, agentType: "no-such-type" }));
-    return (await approveDenials(agent, approvals)).stderr;
-  };
-  expect(await attempt("codex:gpt-5")).toBe("Could not approve read /opt/Client's Assets: Codex takes no path with a quote or backslash in it");
-  expect(await Bun.file(agentSettingsLocalPath(agent)).exists()).toBe(false);
-  expect(await attempt("claude:sonnet")).not.toContain("Codex");
-});
-
 test("readAgentPolicy reads what each CLI's hook does: the built-in defaults count for codex and agy", async () => {
   await Bun.write(agentSettingsLocalPath(agent), JSON.stringify({ permissions: { allow: ["Bash(make:*)"], deny: ["Bash(rm:*)"] } }));
   for (const model of ["claude:sonnet", "codex:gpt-5", "agy:default"]) {

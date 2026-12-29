@@ -7315,6 +7315,16 @@ describe("input field integration", () => {
       });
     });
 
+    test("j and k stay in the pane while its list is loading or empty", () => {
+      const dashboard = denialsDashboard();
+      for (const content of [null, []]) {
+        dashboard.rightPane.denialsContent = content;
+        dashboard.rightPane.updateContent();
+        dashboard.handleInput("j");
+        expect(dashboard.selectedAgent?.id).toBe("agent-a");
+      }
+    });
+
     test("Space selects, and Enter lists the approvals, then approves them for the agent once confirmed", async () => {
       const dashboard = denialsDashboard();
       const approve = spyOn(agentPermissions, "approveDenials").mockResolvedValue({ ok: false, exitCode: 1, stdout: "", stderr: "resume failed" });

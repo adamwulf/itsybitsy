@@ -4378,7 +4378,9 @@ export class DashboardComponent implements Component {
       this.tui?.requestRender();
       return;
     }
-    if (this.denialsFocused && this.rightPane.moveDenialCursor(delta)) {
+    // Also while the list is loading or empty: j must not leave the agent the user is waiting on.
+    if (this.denialsFocused) {
+      this.rightPane.moveDenialCursor(delta);
       this.tui?.requestRender();
       return;
     }

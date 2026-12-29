@@ -3227,6 +3227,12 @@ export async function refreshAgentSandbox(
   let newPolicy: { sandbox: SandboxConfig; paths: PathsConfig };
   try {
     newPolicy = hasGrants ? policyWithGrants(derived, grants, agent.repoPath) : derived;
+    // Without the kernel sandbox codex enforces the paths itself: one it cannot
+    // name would leave the agent stopped, so refuse it before the pause.
+    if (hasGrants && !newPolicy.sandbox.enabled && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
+      const { assertCodexProfilePaths } = await import("./codex-config");
+      assertCodexProfilePaths(await resolveAgentCodexPathGrants(newPolicy.paths));
+    }
   } catch (err) {
     const msg = `sandbox refresh: could not apply the approved grants: ${err instanceof Error ? err.message : String(err)}`;
     await logAgent(agentDir, `[sandbox refresh] ${msg}`);

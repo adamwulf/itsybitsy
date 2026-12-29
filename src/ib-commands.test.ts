@@ -10921,6 +10921,36 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(await Bun.file(join(agentsDir, id, "resume.sh")).exists()).toBe(false);
   });
 
+  test("a refresh refuses a grant that codex's own permission profile cannot name, before it stops the agent", async () => {
+    const id = "codex-grant";
+    const metaPath = join(agentsDir, id, "meta.json");
+    const attempt = async (enabled: boolean, model: string, path: string) => {
+      await writeSandboxType(id, { enabled });
+      const meta = { id, agentType: id, state: "running", model, tmux_session: "", paths: { allowRead: [], allowWrite: [], deny: [] } };
+      await Bun.write(metaPath, JSON.stringify(meta));
+      let paused = false;
+      setSandboxRefreshPauseForTesting(async () => { paused = true; return { ok: false, exitCode: 1, stdout: "", stderr: "stop here" }; });
+      try {
+        const result = await refreshAgentSandbox(makeAgent(id, tempDir, "running", meta as unknown as AgentMeta), {
+          grants: { allowRead: [path], allowWrite: [], domains: [] },
+        });
+        expect((await Bun.file(metaPath).json()).grants).toBeUndefined();
+        return { paused, stderr: result.stderr };
+      } finally {
+        setSandboxRefreshPauseForTesting(null);
+      }
+    };
+    for (const path of ["/opt/Client's Assets", "/opt/Client [Draft]"]) {
+      const refused = await attempt(false, "codex:gpt-5", path);
+      expect(refused.paused).toBe(false);
+      expect(refused.stderr).toContain("could not apply the approved grants");
+      expect(refused.stderr).toContain(path);
+      // Claude's hooks, and the kernel sandbox, take any path.
+      expect((await attempt(false, "claude:sonnet", path)).paused).toBe(true);
+      expect((await attempt(true, "codex:gpt-5", path)).paused).toBe(true);
+    }
+  });
+
   test("sandbox refresh refuses an entry under the agents dir added after spawn", async () => {
     await writeSandboxType("refresh-under-agents", { allowRead: [tempDir], allowWrite: [tempDir], deny: ["**/.env"] });
     setSandboxPortAllocatorForTesting(() => 43186);

@@ -8,7 +8,6 @@ import { join } from "node:path";
 import { metadataCliOrClaude } from "./agent-cli";
 import { agentStorageDir, agentWorktreePath, readAgentMeta, type Agent } from "./agents";
 import { loadAgentType } from "./agent-types";
-import { isCodexSafeBinaryPath } from "./codex-config";
 import { isCoordinatorType, REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { approvalLabel, type AgentPolicy, type Approval } from "./denial-groups";
 import { loadAgyEffectivePermissions } from "./hooks/agy-pre-tool-use";
@@ -239,11 +238,6 @@ export async function approveDenials(agent: Agent, approvals: readonly Approval[
   const agentDir = agentStorageDir(agent);
   const { meta } = await readAgentMeta(agentDir);
   if (!meta) return failed(`Agent '${agent.id}' not found`);
-  const cli = metadataCliOrClaude(meta.model);
-  // Codex's own permission profile cannot name such a path: the agent could not resume.
-  const unsafe = cli === "claude" || cli === "agy" ? undefined
-    : approvals.find(approval => approval.kind === "path" && !isCodexSafeBinaryPath(approval.path));
-  if (unsafe) return failed(`Could not approve ${approvalLabel(unsafe)}: Codex takes no path with a quote or backslash in it`);
   for (const approval of approvals) {
     if (approval.kind !== "tool") continue;
     const result = await addPermissionToSettings(agentSettingsLocalPath(agent), approval.pattern);

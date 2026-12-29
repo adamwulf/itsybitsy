@@ -1137,12 +1137,15 @@ export function prepareAccessTable(
   };
 }
 
-/** `prepared` with the paths of `grants` allowed too. */
+/** `prepared` with the paths of `grants` allowed too, canonicalized as canonicalizePathsConfig does it. */
 export function withGrantedPaths(
   prepared: PreparedAccessTable,
   grants: Pick<PathsConfig, "allowRead" | "allowWrite">,
 ): PreparedAccessTable {
-  const added = sortedAllowEntries({ ...grants, deny: [], runtimeRoots: [], runtimeDenyRoots: [] });
+  const added = sortedAllowEntries({
+    allowRead: grants.allowRead.map(canonicalizeSandboxPath), allowWrite: grants.allowWrite.map(canonicalizeSandboxPath),
+    deny: [], runtimeRoots: [], runtimeDenyRoots: [],
+  });
   return { ...prepared, allow: [...prepared.allow, ...added].sort(compareOrderedPathEntries) };
 }
 

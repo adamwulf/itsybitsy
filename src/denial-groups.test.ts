@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -88,6 +88,19 @@ describe("groupDenials", () => {
     expect(group("[PermissionRequest] Tool denied: Bash")[0]!.approvals).toEqual([]);
   });
 
+  test("a deny-list hit is the same call's row, whatever the hook that logged it", () => {
+    const groups = group(
+      bash("git push"),
+      formatDenialLog("Bash", { command: "git push", description: "Push, then \"wait\"" }, "Tool in deny list"),
+      formatDenialLog("Bash", { command: "git push" }, "tool denied by agent-type deny list"),
+      formatDenialLog("run_command", { Cwd: "/x", CommandLine: "git push" }, "tool denied by agent-type deny list"),
+      formatDenialLog("Edit", { file_path: "/x/y.ts" }, "Tool in deny list"),
+      formatDenialLog("WebFetch", {}, "Tool in deny list"),
+    );
+    expect(groups.map(g => [g.label, g.count])).toEqual([["WebFetch", 1], ["Edit", 1], ["Bash(git push)", 4]]);
+    expect(isApproved(groups[2]!, policy({ allow: ["Bash(git:*)"] }))).toBe(true);
+  });
+
   test("agy's tool names become the names its allow list uses", () => {
     const [row] = group(formatDenialLog("view_file", { AbsolutePath: "/x" }, allowListDenialReason("view_file")));
     expect(row!.approvals).toEqual([{ kind: "tool", pattern: "Read" }]);
@@ -158,6 +171,12 @@ describe("approvals", () => {
     const readOnly = coverage(parent, policy({ access: table({ allowRead: [join(home, "d/a")] }) }));
     expect([read!, write!].map(readOnly)).toEqual([true, false]);
     expect(coverage({ kind: "tool", pattern: "Bash(git:*)" }, policy({ deny: ["Bash(git push:*)"] }))(push!)).toBe(false);
+  });
+
+  test("an approval covers the denied path whatever letter case the agent typed", async () => {
+    await mkdir(join(home, "Client Assets"));
+    const [read] = group(kernel("file-read-data", join(home, "client assets")));
+    expect(coverage(read!.approvals[0]!, policy())(read!)).toBe(true);
   });
 
   test("codex's apply_patch goes by Write and Edit, and agy's own tool names deny", () => {

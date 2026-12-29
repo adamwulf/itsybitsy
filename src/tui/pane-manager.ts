@@ -848,7 +848,7 @@ export class RightPaneComponent implements Component {
     const entries = this.denialsContent;
     if (!entries || (!this.agent && !this.remoteAgent)) {
       const rows = this.content.flatMap(line => wordWrapLines(line, Math.max(1, width - 1))).map(row => ` ${row}`);
-      return { header: [], rows, starts: [] };
+      return { header: [], rows, entries: [] };
     }
     // The header counts the whole log: a remote reply's counts, else this list's.
     return this.denials.view(width, this.denialsCounts
@@ -859,12 +859,11 @@ export class RightPaneComponent implements Component {
     return Math.max(1, this.displayHeight - view.header.length);
   }
 
-  /** j/k in a focused DENIALS: false when the list has no row to move to. */
-  moveDenialCursor(delta: 1 | -1): boolean {
-    if (!this.denials.move(delta)) return false;
+  /** j/k in a focused DENIALS. */
+  moveDenialCursor(delta: 1 | -1): void {
+    if (!this.denials.move(delta)) return;
     this.scrollIntent = null;
     this.denialsNext = "reveal";
-    return true;
   }
 
   private wrappedRows(page: string[], innerWidth: number, fromEnd: boolean): string[] {
@@ -902,22 +901,19 @@ export class RightPaneComponent implements Component {
 
     if (this.mode === "DENIALS") {
       // The list scrolls in physical rows under its pinned header.
-      let view = this.denialsView(width);
+      const view = this.denialsView(width);
       const available = this.denialsListHeight(view);
       let offset = this.resolveScrollOffset(Math.max(0, view.rows.length - available));
-      if (this.denialsNext === "follow") {
-        this.denials.followScroll(view, offset, offset + available);
-        view = this.denialsView(width);
-      }
+      if (this.denialsNext === "follow") this.denials.followScroll(view, offset, offset + available);
       // Space acts on the cursor's row, so a focused list always shows it: new denials and resizes move it too.
-      const cursor = this.denials.cursorRows(view);
+      const cursor = this.denials.cursorEntry(view);
       const hidden = cursor && (cursor.end <= offset || cursor.start >= offset + available);
       if (cursor && (this.denialsNext === "reveal" || (hidden && this.denials.focused))) {
-        offset = Math.min(cursor.start, Math.max(offset, cursor.end - available));
+        offset = Math.min(cursor.top, Math.max(offset, cursor.end - available));
       }
       this.denialsNext = null;
       this.scrollOffset = offset;
-      const lines = [...view.header, ...view.rows.slice(offset, offset + available)]
+      const lines = [...view.header, ...this.denials.shownRows(view, offset, offset + available)]
         .map(row => closeOsc8(truncateToWidth(row, Math.max(1, width), ""))).slice(0, this.displayHeight);
       while (lines.length < this.displayHeight) lines.push(" ");
       return lines;

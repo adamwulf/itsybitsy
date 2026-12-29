@@ -54,6 +54,8 @@ type Parsed = Pick<DenialGroup, "key" | "label" | "subject" | "approvals" | "blo
 
 const JSON_STRING = '"(?:[^"\\\\]|\\\\.)*"';
 const TOOL_CALL = new RegExp(`(?: — Tool not in allow list|^\\[PermissionRequest\\] Tool denied): ([^\\s("]+)(?:\\((${JSON_STRING})\\))?$`);
+/** A deny-list hit: the command, if any, is an argument preview, written in full (formatDenialLog). */
+const DENY_LISTED = new RegExp(`^\\[PreToolUse\\] Permission denied: ([^\\s(]+)(?: \\((?:[^"]*, )?(?:(?:command|CommandLine)=(${JSON_STRING}))?.*\\))? — (?:Tool in deny list|tool denied by agent-type deny list)$`);
 /** After ` — `, or after `apply_patch target rejected (<target>): ` for codex. */
 const PATH_DENIAL = /^\[PreToolUse\] .*(?: — |\): )Access denied: (read|write) (\/.*) (?:is not in paths\.allowRead\/allowWrite|matches a paths\.deny entry.*)$/;
 const KERNEL_DENIAL = new RegExp(`^\\[Sandbox\\] ([a-z][a-z0-9*-]*) process=(${JSON_STRING}).*? target=(${JSON_STRING}|null)(?: .*?(?:duplicates=(\\d+))?)?$`);
@@ -144,7 +146,7 @@ function parseTarget(target: string): Parsed {
 function parseDenial(body: string): Parsed {
   const path = PATH_DENIAL.exec(body);
   if (path) return parsePath(path[1] as PathOperation, path[2]!);
-  const tool = TOOL_CALL.exec(body);
+  const tool = TOOL_CALL.exec(body) ?? DENY_LISTED.exec(body);
   if (tool) {
     const command = tool[2] === undefined ? undefined : parseJsonString(tool[2]);
     if (command !== null) return parseTool(tool[1]!, command);
@@ -162,7 +164,7 @@ function parseDenial(body: string): Parsed {
     const label = oneLine(`${operation} ${on ?? ""} (${parseJsonString(kernel[2]!) ?? "?"})`);
     return { key: `kernel:${label}`, label, subject: { kind: "other" }, approvals: [], blocked: "not a tool, path or domain", count };
   }
-  // A structural rule, a deny-list hit, or a collector alert.
+  // A structural rule or a collector alert.
   const alert = body.startsWith("[SandboxCollector]");
   const label = oneLine(alert ? body.replace(/ launch=\S+/, "") : body.replace(/^\[PreToolUse\] Permission denied: /, ""));
   return { key: `other:${label}`, label, subject: { kind: "other" }, approvals: [], blocked: alert ? "collector alert" : "no approval lifts this rule" };

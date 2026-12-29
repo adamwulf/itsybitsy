@@ -17,6 +17,9 @@ import { closeOsc8, OSC8_OPEN, OSC8_CLOSE } from "../hyperlinks";
 import { stripAnsi } from "../parse-state";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import { parseDenials } from "../agents";
+import { approvalLabel } from "../denial-groups";
+import { prepareAccessTable } from "../sandbox";
+import { localDenialsKey, REMOTE_DENIALS_POLICY, type DenialsPolicy } from "./denials-pane";
 import { CYAN, YELLOW, RESET } from "./colors";
 import { localAgentKey } from "./row-keys";
 import { FOREST_REPO, FOREST_ROWS, managerForest } from "./test-manager-forest";
@@ -589,125 +592,232 @@ describe("RightPaneComponent", () => {
     });
   }
 
-  test("DENIALS word-wraps with a 2-space hanging indent (first row flush, tails hang +2)", () => {
-    // The DENIALS pane routes through the same word-wrap path as AGENT LOG, plus a
-    // 2-space hanging indent (like QUESTIONS / team chat): each denial's first row
-    // is flush-left and its wrapped continuation rows hang in two more spaces. A
-    // long line must WRAP (every word survives on some row) instead of truncating,
-    // and no rendered row can exceed the pane width.
-    const words = [
-      "reflow", "keeps", "whole", "words", "intact", "across",
-      "boundaries", "reliably", "everywhere", "always", "still", "here",
-    ];
-    const rp = new RightPaneComponent();
-    rp.displayHeight = 20;
-    rp.agent = makeAgent({ id: "agent-denial-wrap" });
-    rp.denialsLoading = false;
-    rp.denialsContent = [
-      {
-        timestamp: "2026-09-05 23:01:34",
-        epoch: 1,
-        line: `[2026-09-05 23:01:34] [PreToolUse] Permission denied: ${words.join(" ")}`,
-      },
-    ];
-    rp.setMode("DENIALS"); // setMode runs updateContent() to build this.content
-    const width = 30;
-    const rows = rp.render(width).map(stripAnsi);
-    const contentRows = rows.filter((r) => r.trim().length > 0);
-
-    // Row 0 is the "N denial(s)" header; the denial's own rows follow it.
-    const headerIdx = contentRows.findIndex((r) => r.includes("denial(s)"));
-    expect(headerIdx).toBe(0);
-    const denialRows = contentRows.slice(headerIdx + 1);
-
-    // (a) The long denial WRAPPED across multiple rows (truncation would give 1).
-    expect(denialRows.length).toBeGreaterThan(1);
-    // Every word survives whole on some row — word-wrap, not character-wrap.
-    for (const word of words) {
-      expect(denialRows.some((r) => r.includes(word))).toBe(true);
-    }
-
-    // (b) Hanging indent: the FIRST denial row is flush (one leading space, not
-    // three); every CONTINUATION row hangs in two more spaces (three leading).
-    expect(denialRows[0]!).toMatch(/^ \S/);
-    expect(denialRows[0]!.startsWith("   ")).toBe(false);
-    for (const cont of denialRows.slice(1)) {
-      expect(cont).toMatch(/^   \S/);
-    }
-
-    // No rendered row exceeds the pane width.
-    for (const r of rows) {
-      expect(visibleWidth(r)).toBeLessThanOrEqual(width);
-    }
+  const allowing = ({ allow = [], deny = [], denyPaths = [] }: { allow?: string[]; deny?: string[]; denyPaths?: string[] }): DenialsPolicy => ({
+    policy: {
+      allow, deny, sandboxed: true, domains: [], agentsDir: "/repo/.itsybitsy/agents",
+      access: prepareAccessTable({ allowRead: [], allowWrite: [], deny: denyPaths, runtimeRoots: [], runtimeDenyRoots: [] }),
+    },
+    refusal: null,
   });
-
-  test("DENIALS preserves spaces inside shell arguments across wrapped rows", () => {
-    const command = `printf 'a${" ".repeat(24)}b ❤️'`;
-    const line = `[2026-09-05 23:01:34] [PreToolUse] Permission denied: Bash — Tool not in allow list: Bash(${JSON.stringify(command)})`;
+  const selected = (rp: RightPaneComponent) => rp.denials.selectedFor(localDenialsKey(rp.agent!)).map(approvalLabel);
+  /** DENIALS over `lines`, with an agent whose policy allows only Bash(ls:*). */
+  function denialsPane(lines: string[], policy?: DenialsPolicy): RightPaneComponent {
     const rp = new RightPaneComponent();
-    rp.agent = makeAgent({ id: "agent-denial-wrap" });
-    rp.denialsContent = parseDenials([line]);
+    rp.agent = makeAgent({ id: "agent-denials" });
     rp.displayHeight = 20;
+    rp.denialsPolicy = policy ?? allowing({ allow: ["Bash(ls:*)"] });
+    rp.denialsContent = parseDenials(lines);
+    rp.denials.focused = true;
     rp.setMode("DENIALS");
-    for (let width = 24; width <= 64; width++) {
-      const rows = rp.render(width).map(stripAnsi).slice(1).filter(row => row !== " ");
-      expect(rows.map((row, i) => row.slice(i === 0 ? 1 : 3)).join("")).toBe(line);
-    }
+    return rp;
+  }
+  const bashDenial = (command: string, second = 0) =>
+    `[2026-12-28 16:00:${String(second).padStart(2, "0")}] [PreToolUse] Permission denied: Bash — Tool not in allow list: Bash(${JSON.stringify(command)})`;
+  const proxyDenial = (host: string, second = 0) =>
+    `[2026-12-28 16:00:${String(second).padStart(2, "0")}] [SandboxProxy] denied network-outbound target="${host}:443"`;
+  const shown = (rp: RightPaneComponent, width = 120) => rp.render(width).map(stripAnsi).map(row => row.trimEnd());
+
+  test("DENIALS lists each unique denial once with its count: still denied, approved since, then what cannot be approved", () => {
+    const rp = denialsPane([
+      bashDenial("ls -la", 1), bashDenial("git push", 2), proxyDenial("a.example", 3), bashDenial("git push", 4),
+      '[2026-12-28 16:00:05] [Sandbox] mach-lookup process="x" pid=1 target="com.apple.y" launch=l boot=b mach=1',
+      "[2026-12-28 16:00:06] [SandboxCollector] ERROR: launch=sandbox-log.ABC collector unavailable",
+    ]);
+    expect(shown(rp).filter(Boolean)).toEqual([
+      " 5 denial(s), 1 collector alert(s) · 5 unique · 2 still denied · 1 approved since · 2 cannot be approved here · 0",
+      " selected for the next refresh",
+      " [ Confirm 0 approval(s) & refresh sandbox ]  j/k: move · Space: select, again to widen · Enter: confirm",
+      " Still denied",
+      " ▸ [ ] 2× 12-28 16:00 Bash(git push)",
+      "   [ ] 1× 12-28 16:00 a.example",
+      " Approved since denied",
+      "    ✓  1× 12-28 16:00 Bash(ls -la)",
+      " Cannot be approved here",
+      "    –  1× 12-28 16:00 [SandboxCollector] ERROR: collector unavailable (collector alert)",
+      "    –  1× 12-28 16:00 mach-lookup com.apple.y (x) (not a tool, path or domain)",
+    ]);
+    // Selected for the next refresh, and then approved by it: the row changes section.
+    rp.denials.cycle();
+    expect(shown(rp, 160)[0]).toContain("2 still denied · 1 approved since · 2 cannot be approved here · 1 selected for the next refresh");
+    expect(shown(rp)).toContain(" ▸ [x] 2× 12-28 16:00 Bash(git push)");
+    rp.denialsPolicy = allowing({ allow: ["Bash(ls:*)", "Bash(git push)"] });
+    rp.updateContent();
+    expect(shown(rp, 160)[0]).toContain("1 still denied · 2 approved since · 2 cannot be approved here · 0 selected for the next refresh");
+    const rows = shown(rp);
+    expect(rows.indexOf(" ▸  ✓  2× 12-28 16:00 Bash(git push)")).toBe(rows.indexOf(" Approved since denied") + 1);
   });
 
-  test("DENIALS shows the newest proxy denial after wrapped sandbox entries and scrolls by rows", () => {
-    const rp = new RightPaneComponent();
-    rp.agent = makeAgent({ id: "agent-denial-scroll" });
+  test("DENIALS: the header counts denials as the rows do, duplicate reports included", () => {
+    const line = '[2026-12-28 16:00:05] [Sandbox] file-read-data process="x" pid=1 target="/opt/x" launch=l boot=b mach=1';
+    const rows = shown(denialsPane([line, `${line} duplicates=29`]));
+    expect(rows[0]).toContain("30 denial(s) · 1 unique");
+    expect(rows.join("\n")).toContain("[ ] 30× 12-28 16:00 read /opt/x");
+  });
+
+  test("DENIALS: Space steps a command from exact to its program, then off, and a wide approval marks the rows it covers", () => {
+    const rp = denialsPane([bashDenial("git pull", 1), bashDenial("git push origin main", 2)]);
+    const row = (text: string) => shown(rp).find(line => line.includes(text));
+    const steps = Array.from({ length: 4 }, () => {
+      expect(rp.denials.cycle()).toBeNull();
+      return selected(rp);
+    });
+    expect(steps).toEqual([["Bash(git push origin main)"], ["Bash(git push:*)"], ["Bash(git:*)"], []]);
+    for (let i = 0; i < 3; i++) rp.denials.cycle();
+    expect(row("Bash(git push origin main)")).toContain("[x] 1× 12-28 16:00 Bash(git push origin main) → Bash(git:*)");
+    expect(row("Bash(git pull)")).toContain("[+] 1× 12-28 16:00 Bash(git pull) → Bash(git:*)");
+    // Two rows with the same approval: both are selected, and one is approved.
+    rp.moveDenialCursor(1);
+    for (let i = 0; i < 3; i++) rp.denials.cycle();
+    expect(shown(rp)[0]).toContain("2 selected for the next refresh");
+    expect(shown(rp)[1]).toContain("[ Confirm 1 approval(s) & refresh sandbox ]");
+  });
+
+  test("DENIALS: two commands whose labels look alike are two approvals", () => {
+    const rp = denialsPane([bashDenial('printf "a\tb"', 1), bashDenial('printf "a\\tb"', 2)]);
+    rp.denials.cycle();
+    rp.moveDenialCursor(1);
+    rp.denials.cycle();
+    expect(rp.denials.selectedFor(localDenialsKey(rp.agent!))).toHaveLength(2);
+  });
+
+  test("DENIALS: a row with no approval of its own is marked when another row's approval covers it", () => {
+    const read = (path: string, second: number) => `[2026-12-28 16:00:0${second}] [Sandbox] file-read-data process="x" pid=1 target="${path}" launch=l boot=b mach=1`;
+    const rp = denialsPane([read("/opt/x/Notes?.md", 1), read("/opt/x", 2)]);
+    const notes = () => shown(rp).find(row => row.includes("Notes"));
+    expect(notes()).toStartWith("    –  ");
+    rp.denials.cycle();
+    expect(notes()).toBe("   [+] 1× 12-28 16:00 read /opt/x/Notes?.md → read /opt/x");
+  });
+
+  test("DENIALS: the selection survives new log lines and another agent's view, and drops once approved", () => {
+    const lines = [bashDenial("git push", 1)];
+    const rp = denialsPane(lines);
+    rp.denials.cycle();
+    rp.denialsContent = parseDenials([...lines, bashDenial("make", 2)]);
+    rp.updateContent();
+    expect(selected(rp)).toEqual(["Bash(git push)"]);
+    const [first, content] = [rp.agent, rp.denialsContent];
+    rp.agent = makeAgent({ id: "agent-other" });
+    rp.updateContent();
+    expect(selected(rp)).toEqual([]);
+    rp.agent = first;
+    rp.denialsContent = content;
+    rp.updateContent();
+    expect(selected(rp)).toHaveLength(1);
+    // No row shows it any more, so Enter must not approve it.
+    rp.denialsContent = parseDenials([bashDenial("make", 2)]);
+    rp.updateContent();
+    expect(selected(rp)).toEqual([]);
+    rp.denialsContent = content;
+    rp.updateContent();
+    rp.denials.cycle();
+    expect(selected(rp)).toHaveLength(1);
+    rp.denialsPolicy = allowing({ allow: ["Bash(make)"] });
+    rp.updateContent();
+    expect(selected(rp)).toEqual([]);
+    expect(shown(rp).find(line => line.includes("make"))).toContain("✓");
+  });
+
+  test("DENIALS: rows that cannot be selected say why", () => {
+    expect(denialsPane([bashDenial("ls")]).denials.cycle()).toBe("Already approved for this agent");
+    expect(denialsPane(['[2026-12-28 16:00:05] [Sandbox] mach-lookup process="x" pid=1 target="y" launch=l boot=b mach=1']).denials.cycle())
+      .toBe("Cannot be approved here: not a tool, path or domain");
+    // What the policy denies now decides, not what the log says denied it then.
+    const path = "[2026-12-28 16:00:05] [PreToolUse] Permission denied: Read — Access denied: read /opt/x/a matches a paths.deny entry \"/opt/x\"";
+    expect(denialsPane([path], allowing({ denyPaths: ["/opt/x"] })).denials.cycle()).toBe("Cannot be approved here: a deny rule covers it");
+    expect(denialsPane([path]).denials.cycle()).toBeNull();
+    expect(denialsPane([bashDenial("git push")], allowing({ deny: ["Bash(git:*)"] })).denials.cycle()).toBe("Cannot be approved here: a deny rule covers it");
+    const remote = denialsPane([bashDenial("make")], REMOTE_DENIALS_POLICY);
+    expect(remote.denials.cycle()).toBe("Approve a remote agent's denials on its own machine");
+    expect(shown(remote).join("\n")).not.toContain("Confirm");
+    expect(shown(remote)[1]).toBe(" Approve a remote agent's denials on its own machine");
+  });
+
+  test("DENIALS: the cursor scrolls into view under the pinned header, and ; and l take it along", () => {
+    const rp = denialsPane(Array.from({ length: 30 }, (_, i) => proxyDenial(`host-${i}.example`, i)));
     rp.displayHeight = 8;
-    rp.denialsContent = parseDenials([
-      ...Array.from({ length: 12 }, (_, i) => `[2026-09-06 16:58:14.229856-0500] [Sandbox] ipc-posix-shm-read-data process="security" pid=${i} birth=1788731892:812790 target="apple.cfprefs.daemonv1" launch=sandbox-log.s6ppThmj boot=4b6eeaea-892f-42ef-9b91-9c5a90948f32 mach=330810290809`),
-      '[2026-09-06T21:58:15.485Z] [SandboxProxy] denied network-outbound target="registry.npmjs.org:443"',
-      '[2026-09-06T21:58:22.791Z] [SandboxProxy] denied network-outbound target="downloads.claude.ai:443"',
-    ]);
-    rp.setMode("DENIALS");
-    const bottom = rp.render(120).map(stripAnsi);
-    expect(bottom.join("\n")).toContain('target="downloads.claude.ai:443"');
-    expect(bottom.join("\n")).toContain('target="registry.npmjs.org:443"');
-    rp.scrollOffset = 1;
-    const previous = rp.render(120).map(stripAnsi);
-    expect(previous.slice(1)).toEqual(bottom.slice(0, -1));
-    rp.scrollOffset = 10000;
-    expect(rp.render(120).map(stripAnsi)[0]).toContain("14 denial(s)");
-    rp.scrollOffset = 0;
-    expect(rp.render(80).map(stripAnsi).join("\n")).toContain('target="downloads.claude.ai:443"');
+    const hosts = () => shown(rp).flatMap(row => /host-(\d+)/.exec(row)?.[1] ?? []).map(Number);
+    const heading = () => shown(rp).includes(" Still denied");
+    expect(hosts()).toEqual([29, 28, 27, 26]);
+    for (let i = 0; i < 6; i++) rp.moveDenialCursor(1);
+    expect(heading()).toBe(false);
+    expect(hosts()).toEqual([27, 26, 25, 24, 23]);
+    expect(shown(rp).at(-1)).toContain("▸");
+    rp.scrollBy(10);
+    expect(hosts()).toEqual([17, 16, 15, 14, 13]);
+    expect(shown(rp)[0]).toContain("30 denial(s)");
+    // The cursor came along, so Space acts on a row that shows.
+    const cursor = () => shown(rp).find(row => row.includes("▸"));
+    expect(cursor()).toContain("host-17.");
+    rp.moveDenialCursor(1);
+    expect(cursor()).toContain("host-16.");
+    expect(hosts()).toEqual([17, 16, 15, 14, 13]);
+    // Back at the top, the section's heading shows again.
+    for (let i = 0; i < 13; i++) rp.moveDenialCursor(-1);
+    expect(hosts()).toEqual([29, 28, 27, 26]);
+    expect(heading()).toBe(true);
   });
 
-  test("DENIALS colors sandbox labels separately from operations", () => {
-    const rp = new RightPaneComponent();
-    rp.agent = makeAgent({ id: "agent-denial-colors" });
-    rp.denialsContent = parseDenials([
-      '[2026-09-06 16:58:14.229856-0500] [Sandbox] forbidden-exec-sugid process="security" target="/usr/bin/security"',
-      '[2026-09-06 16:58:14.229856-0500] [Sandbox] ipc-posix-shm-read-data process="security" target="apple.cfprefs.daemonv1"',
-      '[2026-09-06T21:58:15.485Z] [SandboxProxy] denied network-outbound target="registry.npmjs.org:443"',
-    ]);
-    rp.setMode("DENIALS");
-    const rendered = rp.render(500).join("\n");
-    expect(rendered).toContain(`${CYAN}[Sandbox]${RESET} ${YELLOW}forbidden-exec-sugid${RESET}`);
-    expect(rendered).toContain(`${CYAN}[Sandbox]${RESET} ${YELLOW}ipc-posix-shm-read-data${RESET}`);
-    expect(rendered).toContain(`${CYAN}[SandboxProxy]${RESET} ${YELLOW}denied network-outbound${RESET}`);
+  test("DENIALS: a command longer than the pane keeps its cursor and state on the first row that shows", () => {
+    const rp = denialsPane([bashDenial(`echo ${"x".repeat(3000)}`)]);
+    rp.displayHeight = 8;
+    rp.denials.cycle();
+    expect(shown(rp)[4]).toStartWith(" ▸ [x] 1×");
+    rp.scrollBy(10);
+    const rows = shown(rp);
+    expect(rows[3]).toStartWith(" ▸ [x] xxx");
+    expect(rows.slice(4).every(row => row.startsWith("       xxx"))).toBe(true);
+    for (const row of rp.render(120)) expect(visibleWidth(row)).toBeLessThanOrEqual(120);
+    // Without the cursor the state still shows.
+    rp.denials.focused = false;
+    expect(shown(rp)[3]).toStartWith("   [x] xxx");
   });
 
-  test("DENIALS shows every line's source tag, [PreToolUse] included", () => {
-    const rp = new RightPaneComponent();
-    rp.agent = makeAgent({ id: "agent-denial-tags" });
-    rp.denialsContent = parseDenials([
-      "[2026-10-08 13:09:31] [PreToolUse] Permission denied: Bash (command: ls)",
-      '[2026-10-08 13:09:32] [Sandbox] file-read-data process="cat" pid=42 target="/private/tmp/denied" launch=sandbox-log.ABC boot=B mach=1',
-      '[2026-10-08 13:09:33] [SandboxProxy] denied network-outbound target="denied.example:443"',
-      "[2026-10-08 13:09:34] [SandboxCollector] ERROR: launch=sandbox-log.ABC collector unavailable",
-    ]);
-    rp.setMode("DENIALS");
-    const shown = rp.render(500).map(stripAnsi).join("\n");
-    expect(shown).toContain("3 denial(s), 1 collector alert(s)");
-    expect(shown).toContain("[2026-10-08 13:09:31] [PreToolUse] Permission denied: Bash (command: ls)");
-    expect(shown).toContain('[2026-10-08 13:09:32] [Sandbox] file-read process="cat" path="/private/tmp/denied"');
-    expect(shown).toContain('[2026-10-08 13:09:33] [SandboxProxy] denied network-outbound target="denied.example:443"');
-    expect(shown).toContain("[2026-10-08 13:09:34] [SandboxCollector] ERROR: launch=sandbox-log.ABC collector unavailable");
+  test("DENIALS: after a jump to the end, a row that changes section takes the view along for good", async () => {
+    const rp = denialsPane(Array.from({ length: 45 }, (_, i) => proxyDenial(`host-${i}.example`, i)));
+    rp.displayHeight = 10;
+    const cursor = () => shown(rp).find(row => row.includes("▸"));
+    await rp.jumpToEdge({} as PaneCtx, false, 120);
+    expect(cursor()).toContain("host-44.");
+    const { policy } = allowing({});
+    rp.denialsPolicy = { policy: { ...policy!, domains: ["host-44.example"] }, refusal: null };
+    rp.updateContent();
+    expect(cursor()).toContain("✓");
+    // One row up from there, not from the old edge.
+    rp.scrollBy(-1);
+    expect(cursor()).toContain("host-0.");
+  });
+
+  test("DENIALS: a list cut short counts log lines, since the lines left out may stand for several denials", () => {
+    const rp = denialsPane([proxyDenial("a.example")]);
+    rp.denialsCounts = { total: 7, alerts: 0 };
+    expect(shown(rp)[0]).toContain("7 denial log line(s) · 1 unique");
+    expect(shown(rp)).toContain(" Showing the newest 1 of 7 log lines");
+  });
+
+  test("DENIALS: a focused cursor stays on its row, and on screen, as denials arrive and the pane shrinks", () => {
+    const lines = Array.from({ length: 10 }, (_, i) => proxyDenial(`host-${i}.example`, i));
+    const rp = denialsPane(lines);
+    rp.displayHeight = 8;
+    const cursor = () => shown(rp).find(row => row.includes("▸"));
+    expect(cursor()).toContain("host-9.");
+    rp.denialsContent = parseDenials([...lines, ...Array.from({ length: 10 }, (_, i) => proxyDenial(`new-${i}.example`, 20 + i))]);
+    rp.updateContent();
+    expect(cursor()).toContain("host-9.");
+    rp.displayHeight = 5;
+    expect(cursor()).toContain("host-9.");
+  });
+
+  test("DENIALS keeps a command's spaces across wrapped rows, and no row exceeds the pane", () => {
+    const command = `printf 'a${" ".repeat(24)}b ❤️'`;
+    const rp = denialsPane([bashDenial(command)]);
+    for (let width = 34; width <= 64; width++) {
+      const rows = rp.render(width).map(stripAnsi);
+      for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+      const first = rows.findIndex(row => row.includes("▸"));
+      const text = rows.slice(first).filter(row => row !== " ").map((row, i) => row.slice(i === 0 ? 1 : 7)).join("");
+      expect(text).toContain(`Bash(${command})`);
+    }
   });
 
   test("filteredQuestions returns all when no agent", () => {
@@ -1895,10 +2005,10 @@ describe("loadDenials (lazy)", () => {
     ctx.rightPane.mode = "DENIALS";
     ctx.rightPane.updateContent();
     const displayed = ctx.rightPane.render(500).map(stripAnsi).join("\n");
-    expect(displayed).toContain('[Sandbox] file-read process="cat" path="/private/tmp/denied"');
+    expect(displayed).toContain("read /private/tmp/denied");
     expect(displayed).toContain("[SandboxCollector] ERROR:");
     expect(displayed).toContain("3 denial(s), 1 collector alert(s)");
-    expect(displayed.match(/23:01:34\.988314-0500/g)?.length).toBe(1);
+    expect(displayed).toContain("09-05 23:01");
   });
 
   test("refreshes growing denial logs while retaining cached content between reads", async () => {
@@ -1923,13 +2033,13 @@ describe("loadDenials (lazy)", () => {
     triggerAsyncLoadIfNeeded(ctx);
     expect(ctx.rightPane.denialsLoading).toBe(true);
     ctx.rightPane.updateContent();
-    expect(ctx.rightPane.render(500).map(stripAnsi).join("\n")).toContain('file-read process="security" path="/Users/adamwulf"');
+    expect(ctx.rightPane.render(500).map(stripAnsi).join("\n")).toContain("read /Users/adamwulf");
     for (let i = 0; i < 50 && ctx.rightPane.denialsLoading; i++) {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
     expect(ctx.rightPane.denialsLoading).toBe(false);
     expect(ctx.rightPane.denialsContent).toHaveLength(2);
-    expect(ctx.rightPane.render(500).map(stripAnsi).join("\n")).toContain('target="registry.npmjs.org:443"');
+    expect(ctx.rightPane.render(500).map(stripAnsi).join("\n")).toContain("registry.npmjs.org");
   });
 
   test("triggerAsyncLoadIfNeeded triggers loadDenials when DENIALS mode is active", async () => {

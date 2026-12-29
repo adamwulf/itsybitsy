@@ -397,6 +397,17 @@ export function isCodexSafeBinaryPath(path: string): boolean {
   return true;
 }
 
+/** Throw if the codex permission profile cannot name one of the paths. */
+export function assertCodexProfilePaths(pathGrants: Record<string, unknown>): void {
+  for (const target of Object.keys(pathGrants)) {
+    if (!target.startsWith("/") || !isCodexSafeBinaryPath(target)) {
+      throw new Error(
+        `Unsafe path for the codex permission profile: ${JSON.stringify(target)} must be absolute and contain no quotes, backslashes, or control characters.`,
+      );
+    }
+  }
+}
+
 /**
  * Render a single inline `-c hooks.<event>=[...]` flag payload (without the
  * leading `-c` token). Splitting this out lets the tests parse-and-inspect
@@ -495,12 +506,8 @@ export function renderCodexPermissionProfileOverrides(
       );
     }
   }
+  assertCodexProfilePaths(pathGrants);
   for (const [target, access] of Object.entries(pathGrants)) {
-    if (!target.startsWith("/") || !isCodexSafeBinaryPath(target)) {
-      throw new Error(
-        `Unsafe path for the codex permission profile: ${JSON.stringify(target)} must be absolute and contain no quotes, backslashes, or control characters.`,
-      );
-    }
     if (access !== "read" && access !== "write" && access !== "deny") {
       throw new Error(`Invalid codex path permission for ${JSON.stringify(target)}: ${JSON.stringify(access)}`);
     }

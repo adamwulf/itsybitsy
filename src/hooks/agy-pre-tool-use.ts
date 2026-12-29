@@ -176,7 +176,7 @@ export async function captureAgyConversationId(
  * defaults, plus any dynamic grants added to `.claude/settings.local.json`
  * (the `ib watch` 'b' dialog writes there).
  */
-async function loadAgyEffectivePermissions(
+export async function loadAgyEffectivePermissions(
   agentType: string | undefined,
   worktreePath: string,
 ): Promise<{ allow: string[]; deny: string[] }> {

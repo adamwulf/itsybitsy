@@ -5,20 +5,30 @@
  * "Remote permissions"). Both run in the unsandboxed `ib watch`.
  */
 import { join } from "node:path";
-import type { Agent } from "./agents";
+import { metadataCliOrClaude } from "./agent-cli";
+import { agentStorageDir, agentWorktreePath, readAgentMeta, type Agent } from "./agents";
 import { loadAgentType } from "./agent-types";
-import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
-import { sealAgentRecord, sendMessage, writeMetaJsonAtomic } from "./ib-commands";
+import { isCoordinatorType, REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
+import { approvalLabel, type AgentPolicy, type Approval } from "./denial-groups";
+import { loadAgyEffectivePermissions } from "./hooks/agy-pre-tool-use";
+import { loadCodexEffectivePermissions } from "./hooks/codex-pre-tool-use";
+import { buildAgentAccessTable } from "./hooks/paths-table";
+import { refreshAgentSandbox, sealAgentRecord, sendMessage, writeMetaJsonAtomic, type IbCommandResult } from "./ib-commands";
+import { suggestedAddress } from "./resolve-target";
 import * as runtimeNames from "./runtime-names";
+import { canonicalizeSandboxPath, metaKernelSandboxed } from "./sandbox";
 import { isValidToolList } from "./validation";
 
 export const INVALID_PERMISSION_ENTRY = "Invalid permission entry — disallowed characters";
 
 /** Resolve the settings.local.json path for an agent.
- * Coordinator agents use <agentDir>/.claude/; everyone else uses <agentDir>/repo/.claude/. */
+ * Coordinators and Claude agents without a worktree use <agentDir>/.claude/, as
+ * the PreToolUse hook does; everyone else uses <agentDir>/repo/.claude/. */
 export function agentSettingsLocalPath(agent: Agent): string {
   const agentDir = agentDirFor(agent);
-  const base = agent.meta.agentType === REPO_COORDINATOR_TYPE ? agentDir : join(agentDir, "repo");
+  const isolated = agent.meta.agentType === REPO_COORDINATOR_TYPE
+    || (agent.meta.worktree === false && metadataCliOrClaude(agent.meta.model) === "claude");
+  const base = isolated ? agentDir : join(agentDir, "repo");
   return join(base, ".claude", "settings.local.json");
 }
 
@@ -173,4 +183,87 @@ export async function setAgentSpawnCapability(agent: Agent, next: boolean): Prom
   } catch (err) {
     return { ok: false, error: `Failed: ${(err as Error).message}` };
   }
+}
+
+/** The tool lists the agent's PreToolUse hook reads on every call. */
+async function readToolLists(agent: Agent, agentDir: string): Promise<{ allow: string[]; deny: string[] }> {
+  const cli = metadataCliOrClaude(agent.meta.model);
+  const { agentType } = agent.meta;
+  const worktreePath = join(agentDir, "repo");
+  if (cli === "agy") return loadAgyEffectivePermissions(agentType, worktreePath);
+  if (cli !== "claude") return loadCodexEffectivePermissions({ agentDir, agentType, worktreePath }, false);
+  const settings = await Bun.file(agentSettingsLocalPath(agent)).json().catch(() => null) as
+    { permissions?: { allow?: unknown; deny?: unknown } } | null;
+  const list = (value: unknown): string[] => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+  return { allow: list(settings?.permissions?.allow), deny: list(settings?.permissions?.deny) };
+}
+
+/**
+ * The policy a local agent (not a coordinator) runs under now, read fresh from
+ * its files: the DENIALS pane tells approved rows from denied ones by it.
+ */
+export async function readAgentPolicy(agent: Agent): Promise<AgentPolicy> {
+  const agentDir = agentStorageDir(agent);
+  const meta = (await readAgentMeta(agentDir)).meta ?? agent.meta;
+  const access = await buildAgentAccessTable({
+    meta: meta as unknown as Record<string, unknown>,
+    agentDir, worktreePath: agentWorktreePath(agent), agentsDir: runtimeNames.agentsDir(agent.repoPath), rootRepo: agent.repoPath,
+    kernelSandboxed: false,
+  });
+  const { allow, deny } = await readToolLists({ ...agent, meta }, agentDir);
+  return {
+    allow,
+    deny,
+    // Checks a denied path without opening it.
+    access: { ...access, kernelSandboxed: true },
+    sandboxed: metaKernelSandboxed(meta as unknown as Record<string, unknown>),
+    domains: meta.sandbox?.domains ?? [],
+    agentsDir: canonicalizeSandboxPath(runtimeNames.agentsDir(agent.repoPath)),
+  };
+}
+
+/** Why an agent's denials cannot be approved from the DENIALS pane, or null. */
+export function approvalRefusal(agent: Agent): string | null {
+  if (agent.archived) return "The agent is archived";
+  if (isCoordinatorType(agent.meta.agentType)) return "A coordinator's permissions come from its type file: edit it, then reset the coordinator with R";
+  return null;
+}
+
+/**
+ * Approve denials for one agent, then refresh its sandbox, which restarts it.
+ * Tools join its settings.local.json allow list; paths and domains join its
+ * `meta.grants`, which every later refresh keeps.
+ */
+export async function approveDenials(agent: Agent, approvals: readonly Approval[]): Promise<IbCommandResult> {
+  const failed = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
+  const refusal = approvalRefusal(agent);
+  if (refusal) return failed(refusal);
+  // The agent may be gone, or have new grants, since the dashboard last read it.
+  const agentDir = agentStorageDir(agent);
+  const { meta } = await readAgentMeta(agentDir);
+  if (!meta) return failed(`Agent '${agent.id}' not found`);
+  for (const approval of approvals) {
+    if (approval.kind !== "tool") continue;
+    const result = await addPermissionToSettings(agentSettingsLocalPath(agent), approval.pattern);
+    if (!result.added && result.reason === "error") return failed(`Could not approve ${approvalLabel(approval)}: ${result.message}`);
+  }
+  const paths = (op: "read" | "write") => approvals.flatMap(a => a.kind === "path" && a.op === op ? [a.path] : []);
+  const result = await refreshAgentSandbox({ ...agent, meta }, {
+    grants: { allowRead: paths("read"), allowWrite: paths("write"), domains: approvals.flatMap(a => a.kind === "domain" ? [a.domain] : []) },
+    resumeNotice: `Your sandbox permissions have been updated. The user approved: ${approvals.map(approvalLabel).join(", ")}. You may retry what was denied.`,
+    // Such as a full disk after the grants were saved: say what was saved then too.
+  }).catch((err): IbCommandResult => failed(err instanceof Error ? err.message : String(err)));
+  if (result.ok) return result;
+  // A refresh saves the grants before it resumes the agent.
+  const stored = (await readAgentMeta(agentDir)).meta?.grants;
+  const saved = approvals.filter(approval => approval.kind === "tool" ||
+    (approval.kind === "domain" ? stored?.domains : approval.op === "read" ? stored?.allowRead : stored?.allowWrite)
+      ?.includes(approval.kind === "domain" ? approval.domain : approval.path));
+  if (saved.length === 0) return result;
+  if (saved.length < approvals.length) {
+    return { ...result, stderr: `Saved only ${saved.map(approvalLabel).join(", ")}, but the refresh failed: ${result.stderr}` };
+  }
+  // No row is left to select, so Enter cannot try again. A bare id could name another repo's agent.
+  const address = suggestedAddress(`@${agent.repoRegistryName}/${agent.id}`);
+  return { ...result, stderr: `The approvals are saved, but the refresh failed: ${result.stderr}. Fix the cause, then run: ib sandbox refresh ${address}` };
 }

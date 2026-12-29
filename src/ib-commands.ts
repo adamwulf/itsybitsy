@@ -191,11 +191,13 @@ import {
   SEAL_HELPER_RESULT_ROOT,
   canonicalizePathsConfig,
   canonicalizeSandboxPath,
+  mergeGrants,
   resolvePathsConfig,
   resolveSandboxConfig,
   resolveTmuxSocketDir,
   sandboxProfileParameterValues,
   type PathsConfig,
+  type PolicyGrants,
   type SandboxConfig,
   type SandboxConfigInput,
   type SandboxProfileParams,
@@ -3148,7 +3150,35 @@ export async function deriveTypePolicy(typeName: string, repoPath: string):
   return { sandbox: merged.sandbox, paths, warnings: containment.warnings };
 }
 
-export async function refreshAgentSandbox(agent: Agent): Promise<IbCommandResult> {
+/**
+ * `policy` with an agent's grants added. A deny entry still wins over a grant.
+ * Throws when a grant is not a usable path or names another agent's files.
+ */
+function policyWithGrants(
+  policy: { sandbox: SandboxConfig; paths: PathsConfig },
+  grants: PolicyGrants,
+  repoRoot: string,
+): { sandbox: SandboxConfig; paths: PathsConfig } {
+  const union = (list: string[], added: string[]) => [...new Set([...list, ...added])];
+  const paths = canonicalizePathsConfig({
+    allowRead: union(policy.paths.allowRead, grants.allowRead),
+    allowWrite: union(policy.paths.allowWrite, grants.allowWrite),
+    deny: policy.paths.deny,
+  }, userHome());
+  const { error } = checkPathsRepoContainment(paths, repoRoot);
+  if (error) throw new Error(error);
+  return { sandbox: { ...policy.sandbox, domains: union(policy.sandbox.domains, grants.domains) }, paths };
+}
+
+/**
+ * `opts.grants` is what the user just approved for this agent (DENIALS pane):
+ * it joins the agent's stored grants, which every refresh merges into the
+ * derived policy. `opts.resumeNotice` replaces what the agent is told.
+ */
+export async function refreshAgentSandbox(
+  agent: Agent,
+  opts: { grants?: PolicyGrants; resumeNotice?: string } = {},
+): Promise<IbCommandResult> {
   const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
   const dirExists = await Bun.file(join(agentDir, "meta.json")).exists().catch(() => false);
   if (!dirExists) {
@@ -3192,7 +3222,23 @@ export async function refreshAgentSandbox(agent: Agent): Promise<IbCommandResult
     await logAgent(agentDir, `[sandbox refresh] ${msg}`);
     return { ok: false, exitCode: 1, stdout: "", stderr: msg };
   }
-  const { sandbox: newSandbox, paths: newPaths } = derived;
+  const grants = mergeGrants(agent.meta.grants, opts.grants);
+  const hasGrants = Object.values(grants).some(list => list.length > 0);
+  let newPolicy: { sandbox: SandboxConfig; paths: PathsConfig };
+  try {
+    newPolicy = hasGrants ? policyWithGrants(derived, grants, agent.repoPath) : derived;
+    // Without the kernel sandbox codex enforces the paths itself: one it cannot
+    // name would leave the agent stopped, so refuse it before the pause.
+    if (hasGrants && !newPolicy.sandbox.enabled && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
+      const { assertCodexProfilePaths } = await import("./codex-config");
+      assertCodexProfilePaths(await resolveAgentCodexPathGrants(newPolicy.paths));
+    }
+  } catch (err) {
+    const msg = `sandbox refresh: could not apply the approved grants: ${err instanceof Error ? err.message : String(err)}`;
+    await logAgent(agentDir, `[sandbox refresh] ${msg}`);
+    return { ok: false, exitCode: 1, stdout: "", stderr: msg };
+  }
+  const { sandbox: newSandbox, paths: newPaths } = newPolicy;
   for (const warning of derived.warnings) {
     await logAgent(agentDir, `[sandbox refresh] warning: ${warning}`);
   }
@@ -3247,6 +3293,7 @@ export async function refreshAgentSandbox(agent: Agent): Promise<IbCommandResult
     ...(agent.meta as unknown as Record<string, unknown>),
     sandbox: newSandbox,
     paths: newPaths,
+    ...(hasGrants && { grants }),
   };
   if (newSandbox.enabled) {
     try {
@@ -3283,6 +3330,7 @@ export async function refreshAgentSandbox(agent: Agent): Promise<IbCommandResult
   const metaUpdated = await (sandboxRefreshMetaMutateOverride ?? mutateAgentMeta)(agentDir, (meta) => {
     meta.sandbox = newSandbox;
     meta.paths = newPaths;
+    if (hasGrants) meta.grants = grants;
     if (!newSandbox.enabled) {
       delete meta.sandbox_proxy_port;
       delete meta.sandbox_proxy_pid;
@@ -3322,6 +3370,7 @@ export async function refreshAgentSandbox(agent: Agent): Promise<IbCommandResult
   // block (resume reads agent.meta.sandbox / agent.meta.paths directly).
   agent.meta.sandbox = newSandbox;
   agent.meta.paths = newPaths;
+  if (hasGrants) agent.meta.grants = grants;
   if (!newSandbox.enabled) {
     await stopSandboxProxyForAgent(agentDir, agent.meta);
     delete agent.meta.sandbox_proxy_port;
@@ -3331,7 +3380,7 @@ export async function refreshAgentSandbox(agent: Agent): Promise<IbCommandResult
     if (!removedOldSeal) await deleteAgentSealChecked(agent.repoPath, agent.id, agentDir);
   }
 
-  const resumeResult = await resumeAgent(agent, { resumeNotice: "Your sandbox permissions have been updated." });
+  const resumeResult = await resumeAgent(agent, { resumeNotice: opts.resumeNotice ?? "Your sandbox permissions have been updated." });
   if (!resumeResult.ok) {
     await logAgent(agentDir, `[sandbox refresh] resume failed: ${resumeResult.stderr}`);
     return { ok: false, exitCode: 1, stdout: "", stderr: `sandbox refresh: resume failed: ${resumeResult.stderr}` };

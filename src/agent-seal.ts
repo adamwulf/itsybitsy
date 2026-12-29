@@ -8,6 +8,7 @@ import {
   resolvePathsConfig,
   resolveSandboxConfig,
   type PathsConfig,
+  type PolicyGrants,
   type SandboxConfig,
 } from "./sandbox";
 
@@ -24,6 +25,8 @@ export interface SealInputs {
   canSpawnChildren: boolean;
   paths: PathsConfig;
   sandbox: SandboxConfig;
+  /** The user's approvals (`meta.grants`), which a refresh merges into the policy; absent without any. */
+  grants?: PolicyGrants;
 }
 
 /** The on-disk sealed record: the canonical inputs plus a sha256 over them. */
@@ -212,6 +215,7 @@ export async function computeSealInputs(meta: Record<string, unknown>): Promise<
     canSpawnChildren: await metaCanSpawnChildren(meta),
     paths: resolvePathsConfig(meta.paths as PathsConfig | undefined),
     sandbox: resolveSandboxConfig({ sandbox: meta.sandbox as SandboxConfig | undefined }),
+    ...(meta.grants !== undefined && { grants: meta.grants as PolicyGrants }),
   };
 }
 
@@ -366,7 +370,7 @@ export async function verifyMetaAgainstSealRecord(
   }
 
   const current = await computeSealInputs(meta);
-  const fields: Array<keyof SealInputs> = ["agentType", "canSpawnChildren", "paths", "sandbox"];
+  const fields: Array<keyof SealInputs> = ["agentType", "canSpawnChildren", "paths", "sandbox", "grants"];
   for (const field of fields) {
     if (canonicalSealJson(current[field]) !== canonicalSealJson(record.inputs[field])) {
       return { ok: false, field, reason: `${field} does not match the sealed record` };

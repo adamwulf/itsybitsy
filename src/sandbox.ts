@@ -24,6 +24,18 @@ export interface PathsConfig {
 export type PathOperation = "read" | "write";
 
 /**
+ * What the user approved for one agent from its DENIALS pane, beyond its type's
+ * policy (`meta.grants`). Every `ib sandbox refresh` merges it into the policy
+ * it derives, so an approval outlives the next refresh. Paths are canonical.
+ * Approved tools are not here: they live in the agent's settings.local.json.
+ */
+export interface PolicyGrants {
+  allowRead: string[];
+  allowWrite: string[];
+  domains: string[];
+}
+
+/**
  * Result directories used by the privileged seal helper. They are direct
  * children of the OS-owned /private/tmp directory, so there is no
  * caller-writable ancestor that can be swapped while a result is in flight.
@@ -255,6 +267,12 @@ export function resolvePathsConfig(paths?: PathsConfig): PathsConfig {
     allowWrite: [...(paths?.allowWrite ?? [])],
     deny: [...(paths?.deny ?? [])],
   };
+}
+
+/** An agent's stored grants plus `added`, without duplicates. */
+export function mergeGrants(stored: PolicyGrants | undefined, added?: PolicyGrants): PolicyGrants {
+  const union = (key: keyof PolicyGrants) => [...new Set([...(stored?.[key] ?? []), ...(added?.[key] ?? [])])];
+  return { allowRead: union("allowRead"), allowWrite: union("allowWrite"), domains: union("domains") };
 }
 
 function sandboxHome(explicitHome?: string): string {
@@ -1117,6 +1135,18 @@ export function prepareAccessTable(
     deny: sortedDenyEntries(table, denyRoots),
     transferStagingRoots: transferStagingPaths(),
   };
+}
+
+/** `prepared` with the paths of `grants` allowed too, canonicalized as canonicalizePathsConfig does it. */
+export function withGrantedPaths(
+  prepared: PreparedAccessTable,
+  grants: Pick<PathsConfig, "allowRead" | "allowWrite">,
+): PreparedAccessTable {
+  const added = sortedAllowEntries({
+    allowRead: grants.allowRead.map(canonicalizeSandboxPath), allowWrite: grants.allowWrite.map(canonicalizeSandboxPath),
+    deny: [], runtimeRoots: [], runtimeDenyRoots: [],
+  });
+  return { ...prepared, allow: [...prepared.allow, ...added].sort(compareOrderedPathEntries) };
 }
 
 /** orderedEntryMatches, ignoring letter case. */

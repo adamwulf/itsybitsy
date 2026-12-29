@@ -14,7 +14,7 @@ import { addRepo, listRepos, renameRepo, removeRepo, repoDisplayName } from "../
 import { canonicalizeSandboxPath } from "../sandbox";
 import { createRepo } from "../create-repo";
 import { checkCloneUrl, cloneDestination, cloneRepo, resolveCloneRoot } from "../clone-repo";
-import { visibleWidth } from "@mariozechner/pi-tui";
+import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import {
   nukeAllAgents, resumeAgent,
   newAgent,
@@ -23,7 +23,10 @@ import {
   installInterceptHook, uninstallInterceptHook,
   teamCreate, teamAdd, teamDelete, teamRemove, teamRemoveStoredMember,
 } from "../ib-commands";
-import { INVALID_PERMISSION_ENTRY, type PermissionChangeResult } from "../agent-permissions";
+import { approveDenials, INVALID_PERMISSION_ENTRY, type PermissionChangeResult } from "../agent-permissions";
+import { approvalLabel } from "../denial-groups";
+import { singleLine } from "../peers/single-line";
+import { localDenialsKey, type DenialsPane } from "./denials-pane";
 import { repoNameFromFolder, sanitizeAgentNameInput } from "../validation";
 import type { NewAgentOptions, IbCommandResult } from "../ib-commands";
 import { killTmuxSession } from "../tmux-poller";
@@ -54,7 +57,7 @@ import { remoteSendDenial } from "../peers/remote-start-caller";
 import { readConfig, writeConfig, CONFIG_KEYS, defaultUserConfigPath } from "../config";
 import { attachmentSettingKey, TRANSFER_SETTING_BOUNDS } from "../peers/transfer-limits";
 import type { ConfigResult } from "../config";
-import { PEERS_TAB, SCHEDULED_TAB, syncNewAgentMachine, fuzzyFilterIndices, dialogTitleMaxWidth, elideLeft } from "./dialog-handler";
+import { DIALOG_WIDTH, PEERS_TAB, SCHEDULED_TAB, syncNewAgentMachine, fuzzyFilterIndices, dialogTitleMaxWidth, elideLeft } from "./dialog-handler";
 import { openScheduledTab, type ScheduledTabOptions } from "./scheduled-dialog";
 import { displayState, computeStateColWidth, remoteRowFields, AGE_COL_WIDTH } from "./agent-tree";
 import type { RemoteMessageEntry } from "./peer-repos";
@@ -299,6 +302,8 @@ export interface ActionCtx {
   ) => Promise<TeamSendResult>;
   rightPane: {
     mode: PaneMode;
+    agent: Agent | null;
+    denials: Pick<DenialsPane, "cycle" | "refusal" | "selectedFor" | "deselect" | "applying">;
     repoCoordinatorAgent: Agent | null;
     filteredQuestions: PendingQuestion[];
     questionsSelectedIndex: number;
@@ -2353,6 +2358,58 @@ export function handleFuzzyAgent(ctx: ActionCtx) {
         ctx.jumpToMode("AGENT LOG");
         ctx.tui?.requestRender();
       }
+    },
+  });
+}
+
+/** Space in DENIALS: step the row's approval, or say why it has none. */
+export function handleSelectDenial(ctx: ActionCtx) {
+  const refusal = ctx.rightPane.denials.cycle();
+  if (refusal) ctx.setNotice(refusal, "error");
+  ctx.tui?.requestRender();
+}
+
+/** The confirm dialog lists this many approvals, one row each, so that its buttons fit the smallest terminal. */
+const MAX_LISTED_APPROVALS = 10;
+
+/** Enter in DENIALS: approve the selected denials for the agent, then refresh its sandbox. */
+export function handleConfirmDenials(ctx: ActionCtx) {
+  const { agent, denials } = ctx.rightPane;
+  // Asked for by agent: the list on screen may still be the last selected agent's.
+  const key = agent ? localDenialsKey(agent) : "";
+  const approvals = denials.selectedFor(key);
+  if (!agent || denials.refusal || approvals.length === 0) {
+    ctx.setNotice(denials.refusal ?? "Select a denial with Space first", "error");
+    return;
+  }
+  if (denials.applying.has(key)) {
+    ctx.setNotice(`Still refreshing the sandbox of ${agent.id}`, "error");
+    return;
+  }
+  const listed = approvals.slice(0, MAX_LISTED_APPROVALS).map(approval => truncateToWidth(`  ${approvalLabel(approval)}`, dialogTitleMaxWidth(DIALOG_WIDTH), "…"));
+  if (approvals.length > listed.length) listed.push(`  and ${approvals.length - listed.length} more, marked [x] in the pane`);
+  ctx.showDialog({
+    type: "confirm",
+    prompt: `Approve for ${agent.id}, then refresh its sandbox? The agent restarts and resumes its conversation.\n\n${listed.join("\n")}`,
+    confirmLabel: "Confirm",
+    // As in every other dialog. It also keeps a held Enter from approving what it opened.
+    focusedButton: "cancel",
+    onYes: () => {
+      ctx.closeDialog();
+      ctx.setNotice(`Refreshing the sandbox of ${agent.id}…`, "info");
+      denials.applying.add(key);
+      ctx.executeAndRefresh(async () => {
+        const result = await approveDenials(agent, approvals).finally(() => denials.applying.delete(key));
+        if (!result.ok) {
+          const error = result.stderr || result.stdout;
+          ctx.setNotice(error, "error");
+          // The notice is one row and goes away; the agent may be left stopped.
+          ctx.addError?.(singleLine(`Approving denials for ${agent.id}: ${error}`));
+          return;
+        }
+        denials.deselect(key, approvals);
+        ctx.setNotice(`Approved ${approvals.length} for ${agent.id}; sandbox refreshed`, "info");
+      });
     },
   });
 }

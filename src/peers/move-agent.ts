@@ -818,6 +818,8 @@ async function importAgent(packFile: string, request: MoveImportRequest, deps: M
       paths: derived.paths,
       transcript: { sessionId, path: transcript },
     };
+    // Approved paths name the other machine's files; the policy above starts from the type alone.
+    delete rewritten.grants;
     delete rewritten.spawned_by;
     delete rewritten.shared_checkout_manager;
     delete rewritten.sandbox_proxy_port;

@@ -111,6 +111,14 @@ describe("hookPermissionDenied", () => {
     expect(JSON.parse(output).hookSpecificOutput.decision.behavior).toBe("deny");
   });
 
+  test("logs a command only for the tools that run one", async () => {
+    for (const tool_name of ["Bash", "Monitor", "mcp__shell__run"]) {
+      await hookPermissionDenied("agent-test123", JSON.stringify({ tool_name, tool_input: { command: "ls -la" } }), { write: () => {} });
+    }
+    const logged = (await readFile(join(agentDir, "agent.log"), "utf-8")).trimEnd().split("\n").slice(-3);
+    expect(logged.map(line => line.slice(line.indexOf("denied: ") + 8))).toEqual(['Bash("ls -la")', 'Monitor("ls -la")', "mcp__shell__run"]);
+  });
+
   test("nested no-worktree cwd routes the diagnostic to the validated agent", async () => {
     const nested = join(tempDir, "packages", "app", "src");
     await mkdir(nested, { recursive: true });

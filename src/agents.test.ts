@@ -7642,6 +7642,7 @@ describe("readAgentMeta mtime cache", () => {
       spawned_by: true,
       paths: true,
       sandbox: true,
+      grants: true,
       toolsIgnoringPaths: true,
       repo_codex_startup: true,
     };
@@ -7664,6 +7665,7 @@ describe("readAgentMeta mtime cache", () => {
         rawAllow: ["(allow process*)"],
         domains: ["example.com"],
       },
+      grants: { allowRead: ["/granted/read"], allowWrite: ["/granted/write"], domains: ["granted.example"] },
       toolsIgnoringPaths: ["mcp__sosumi__*"],
     }));
 
@@ -7699,6 +7701,7 @@ describe("readAgentMeta mtime cache", () => {
       first.meta.sandbox.rawAllow.push("(allow default)");
       first.meta.sandbox.domains.push("evil.example");
     }
+    if (first.meta?.grants) for (const list of Object.values(first.meta.grants)) list.push("/polluted");
     first.meta?.toolsIgnoringPaths?.push("mcp__polluted__*");
 
     // A fresh read must see the original canonical values — no leak.
@@ -7716,6 +7719,7 @@ describe("readAgentMeta mtime cache", () => {
       allowWrite: ["/original/write"],
       deny: ["**/.env"],
     });
+    expect(second.meta?.grants).toEqual({ allowRead: ["/granted/read"], allowWrite: ["/granted/write"], domains: ["granted.example"] });
     expect(second.meta?.toolsIgnoringPaths).toEqual(["mcp__sosumi__*"]);
   });
 

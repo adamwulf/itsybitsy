@@ -108,6 +108,7 @@ import {
   loadAgentLog, loadTailLogFrom, isTailLogMode, loadAgentPrompt, localPaneReader,
 } from "./pane-manager";
 import type { PaneMode, PaneReader, TailLogMode } from "./pane-manager";
+import { REMOTE_DENIALS_POLICY } from "./denials-pane";
 import { INFO_PANEL, RemotePaneReaders } from "./remote-pane-reader";
 import * as agentActions from "./agent-actions";
 import { RESET, BOLD, DIM, RED, GREEN, YELLOW, DIM_GRAY, REVERSE } from "./colors";
@@ -3459,6 +3460,7 @@ export class DashboardComponent implements Component {
       this.rightPane.promptContent = null;
       this.rightPane.denialsContent = null;
       this.rightPane.denialsCounts = null;
+      this.rightPane.denialsPolicy = REMOTE_DENIALS_POLICY;
       this.rightPane.denialsError = null;
       this.rightPane.loadedDenialsLog = null;
       this.rightPane.denialsLoading = false;
@@ -4376,6 +4378,12 @@ export class DashboardComponent implements Component {
       this.tui?.requestRender();
       return;
     }
+    // Also while the list is loading or empty: j must not leave the agent the user is waiting on.
+    if (this.denialsFocused) {
+      this.rightPane.moveDenialCursor(delta);
+      this.tui?.requestRender();
+      return;
+    }
     const navigatesTeams = this.visibleNavigationTree === "teams-tree";
     if (navigatesTeams) {
       this.teamsTree.navigate(delta);
@@ -4446,6 +4454,11 @@ export class DashboardComponent implements Component {
       default:
         return false;
     }
+  }
+
+  /** DENIALS is on screen and focused: j/k move in its list, Space selects and Enter confirms. */
+  get denialsFocused(): boolean {
+    return this.rightPane.mode === "DENIALS" && this.focus === "right-pane" && this.rightPaneVisible;
   }
 
   private get scheduledMessagesFocused(): boolean {
@@ -4663,6 +4676,7 @@ export class DashboardComponent implements Component {
     const repoSchedule = this.rightPane.mode === "SCHEDULED MESSAGES" && this.rightPane.selectedRepo !== null;
     const isFullWidth = remoteCoordinator !== null || (!remoteView && (isCoordinatorView || repoSchedule || FULL_WIDTH_MODES.has(this.rightPane.mode)));
     this.rightPane.scheduledFocused = this.scheduledMessagesFocused;
+    this.rightPane.denials.focused = this.denialsFocused;
 
     // Header. Its alert shows a remote diff's pull (leadingPending), the
     // transient notice, then each peer transfer in flight (SPEC §20.5), then

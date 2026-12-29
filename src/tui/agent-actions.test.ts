@@ -239,6 +239,8 @@ function makeMockCtx(overrides?: {
       }),
     rightPane: {
       mode: overrides?.mode ?? "AGENT LOG",
+      agent: null,
+      denials: { cycle: () => null, refusal: null, selectedFor: () => [], deselect: () => {}, applying: new Set<string>() },
       repoCoordinatorAgent: null,
       filteredQuestions: overrides?.questions ?? [],
       questionsSelectedIndex: 0,
@@ -1409,6 +1411,7 @@ describe("handleHelp", () => {
       row("p / n / ←→", "cycle pane left/right"),
       row("[ / ]", "resize tmux/right split"),
       row("d / g / e / q", "diff / status / errors / questions"),
+      row("Space / Enter", "in DENIALS: select a denial / approve and refresh"),
       "",
       header("Scroll"),
       row(";", "scroll up"),
@@ -1928,6 +1931,11 @@ describe("agentSettingsLocalPath", () => {
     expect(agentSettingsLocalPath(agent)).toBe(
       "/tmp/myrepo/.itsybitsy/agents/coord-1/.claude/settings.local.json",
     );
+  });
+
+  test("a Claude agent without a worktree uses the file its hook reads, <agentDir>/.claude", () => {
+    const agent = makeAgent({ id: "agent-1", repoPath: "/tmp/myrepo", meta: { worktree: false, model: "claude:sonnet" } as any });
+    expect(agentSettingsLocalPath(agent)).toBe("/tmp/myrepo/.itsybitsy/agents/agent-1/.claude/settings.local.json");
   });
 
   test("archived non-coordinator uses archive/<id>/repo", () => {

@@ -200,8 +200,8 @@ export async function captureCodexSessionId(
  * (codex sends MCP tools as `mcp__<server>__<tool>`, the same name Claude uses,
  * so one entry covers both CLIs).
  */
-async function loadCodexEffectivePermissions(
-  context: ResolvedAgentContext,
+export async function loadCodexEffectivePermissions(
+  context: Pick<ResolvedAgentContext, "agentDir" | "agentType" | "worktreePath">,
   sharedCoordinator: boolean,
 ): Promise<{ allow: string[]; deny: string[]; toolsIgnoringPaths: string[] }> {
   const permissions = await loadMergedAgentTypePermissions(context.agentType);

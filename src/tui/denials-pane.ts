@@ -5,7 +5,7 @@
  * selected for the next sandbox refresh is marked in the first. The right pane
  * owns loading and scrolling; this holds the cursor and the selection.
  */
-import { approvalLabel, coverage, groupDenials, isApproved, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
+import { approvalLabel, groupDenials, isApproved, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
 import type { Agent, DenialEntry } from "../agents";
 import { BOLD, CYAN, DIM, GREEN, RESET, YELLOW } from "./colors";
 import { wordWrapLines, wrapLines } from "./wrap";
@@ -125,14 +125,16 @@ export class DenialsPane {
     this.cursorKey = this.groups[index]?.key ?? this.cursorKey;
   }
 
-  /** The rows `from`..`to` (exclusive), the cursor on the first one of its entry: a long entry may start above them. */
+  /** The rows `from`..`to` (exclusive), with the cursor. An entry that starts above them has its mark on its first row here. */
   shownRows(view: DenialsView, from: number, to: number): string[] {
     const shown = view.rows.slice(from, to);
+    // An entry's first row has 3 blank columns before its mark, the others 7.
+    const cut = view.entries.find(({ start, end }) => start < from && end > from);
+    if (cut && shown.length > 0) shown[0] = `   ${cut.mark} ${shown[0]!.slice(7)}`;
     const at = this.focused ? this.cursorEntry(view) : null;
     if (at && at.end > from && at.start < to) {
       const row = Math.max(at.start - from, 0);
-      // Every entry's first row has 3 blank columns before its mark, the others 7.
-      shown[row] = at.start < from ? `${CURSOR}${at.mark} ${shown[row]!.slice(7)}` : CURSOR + shown[row]!.slice(3);
+      shown[row] = CURSOR + shown[row]!.slice(3);
     }
     return shown;
   }
@@ -187,23 +189,25 @@ export class DenialsPane {
     const wrap = (line: string, indent: string, wrapper = wordWrapLines) =>
       wrapper(line, Math.max(1, width - 1 - indent.length)).map((row, i) => (i === 0 ? " " : ` ${indent}`) + row);
     const selected = this.selectedFor(this.agentKey ?? "");
-    // The counts are of log lines, and one line can stand for several denials.
-    const repeats = this.groups.reduce((sum, group) => sum + group.count, 0) - (this.entries?.length ?? 0);
+    // The counts are of log lines, and one line can stand for several denials:
+    // how many is known only for the lines listed here.
+    const listed = this.entries?.length ?? 0;
+    const repeats = this.groups.reduce((sum, group) => sum + group.count, 0) - listed;
     const summary = [
-      `${total - alerts + repeats} denial(s)${alerts ? `, ${alerts} collector alert(s)` : ""}`,
+      `${listed < total ? `${total - alerts} denial log line(s)` : `${total - alerts + repeats} denial(s)`}${alerts ? `, ${alerts} collector alert(s)` : ""}`,
       `${this.groups.length} unique`,
       ...(this.policy.policy ? [
         `${this.groups.filter(group => this.section(group) === 0).length} still denied`,
         `${this.approved.size} approved since`,
-        `${selected.length} selected for the next refresh`,
+        `${this.selection.size} selected for the next refresh`,
       ] : []),
     ].join(" · ");
     const header = wrap(`${DIM}${summary}${RESET}`, "");
-    if ((this.entries?.length ?? 0) < total) header.push(...wrap(`${DIM}Showing the newest ${this.entries!.length} of ${total} log lines${RESET}`, ""));
+    if (listed < total) header.push(...wrap(`${DIM}Showing the newest ${listed} of ${total} log lines${RESET}`, ""));
     if (this.groups.length === 0) return { header: [...header, ...wrap(`${DIM}No denials found${RESET}`, "")], rows: [], entries: [] };
     if (this.policy.refusal) header.push(...wrap(`${DIM}${this.policy.refusal}${RESET}`, ""));
     else {
-      const button = `[ Confirm ${selected.length} & refresh sandbox ]`;
+      const button = `[ Confirm ${selected.length} approval(s) & refresh sandbox ]`;
       const hint = this.focused ? "j/k: move · Space: select, again to widen · Enter: confirm" : "Tab here to select";
       header.push(...wrap(`${selected.length > 0 ? `${BOLD}${GREEN}${button}${RESET}` : `${DIM}${button}${RESET}`}  ${DIM}${hint}${RESET}`, ""));
     }
@@ -211,7 +215,11 @@ export class DenialsPane {
 
     const countWidth = this.groups.reduce((widest, group) => Math.max(widest, String(group.count).length), 1);
     const { policy } = this.policy;
-    const covers = policy ? selected.map(approval => ({ approval, covers: coverage(approval, policy) })) : [];
+    // All of them together: a more specific read-only path beats a wider one for writing.
+    const refreshed = policy && withApprovals(selected, policy);
+    const alone = policy ? selected.map(approval => ({ approval, policy: withApprovals([approval], policy) })) : [];
+    const coveredBy = (group: DenialGroup) => refreshed && isApproved(group, refreshed)
+      ? alone.find(({ policy }) => isApproved(group, policy))?.approval : undefined;
     const rows: string[] = [];
     const entries: DenialsViewEntry[] = [];
     let section = -1;
@@ -221,7 +229,7 @@ export class DenialsPane {
         section = this.section(group);
         rows.push(` ${BOLD}${SECTIONS[section]}${RESET}`);
       }
-      const { mark, label } = this.describe(group, covers);
+      const { mark, label } = this.describe(group, coveredBy);
       const when = group.timestamp.slice(5, 16).replace("T", " ");
       const line = `${mark} ${String(group.count).padStart(countWidth)}× ${DIM}${when}${RESET} ${label}`;
       // Spaces in a command can matter; word-wrapping drops them at a row's end.
@@ -233,15 +241,13 @@ export class DenialsPane {
     return { header, rows, entries };
   }
 
-  private describe(
-    group: DenialGroup,
-    selected: readonly { approval: Approval; covers: (group: DenialGroup) => boolean }[],
-  ): { mark: string; label: string } {
+  /** `coveredBy` finds the selected approval that lets a row not yet approved through. */
+  private describe(group: DenialGroup, coveredBy: (group: DenialGroup) => Approval | undefined): { mark: string; label: string } {
     if (this.approved.has(group.key)) return { mark: `${GREEN} ✓ ${RESET}`, label: `${GREEN}${group.label}${RESET}` };
     if (this.policy.refusal) return { mark: " · ", label: group.label };
     if (group.blocked) return { mark: `${DIM} – ${RESET}`, label: `${DIM}${group.label} (${group.blocked})${RESET}` };
     const own = this.selection.get(group.key);
-    const approval = own ?? selected.find(({ covers }) => covers(group))?.approval;
+    const approval = own ?? coveredBy(group);
     if (!approval) return { mark: "[ ]", label: group.label };
     const wider = approvalLabel(approval) === group.label ? "" : ` → ${BOLD}${approvalLabel(approval)}${RESET}`;
     return { mark: `${YELLOW}[${own ? "x" : "+"}]${RESET}`, label: `${YELLOW}${group.label}${RESET}${wider}` };
@@ -251,6 +257,6 @@ export class DenialsPane {
 /** `group` with only the approvals that would work under `policy`: a deny rule wins over any approval. */
 function approvable(group: DenialGroup, policy: AgentPolicy): DenialGroup {
   if (group.approvals.length === 0) return group;
-  const approvals = group.approvals.filter(approval => coverage(approval, policy)(group));
+  const approvals = group.approvals.filter(approval => isApproved(group, withApprovals([approval], policy)));
   return approvals.length > 0 ? { ...group, approvals } : { ...group, approvals, blocked: "a deny rule covers it" };
 }

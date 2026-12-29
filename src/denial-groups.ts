@@ -7,7 +7,7 @@ import type { DenialEntry } from "./agents";
 import { toolMatchesPattern } from "./hooks/agent-path";
 import { agyPolicyToolName } from "./hooks/agy-tools";
 import { userHome } from "./home";
-import { compileSandboxPath, resolvePreparedAccess, withGrantedPaths, type PathOperation, type PreparedAccessTable } from "./sandbox";
+import { canonicalizeSandboxPath, compileSandboxPath, resolvePreparedAccess, withGrantedPaths, type PathOperation, type PreparedAccessTable } from "./sandbox";
 import { isSandboxDomainAllowed, normalizeHostname } from "./sandbox-proxy";
 
 /** One thing the user can approve for an agent. */
@@ -54,8 +54,8 @@ type Parsed = Pick<DenialGroup, "key" | "label" | "subject" | "approvals" | "blo
 
 const JSON_STRING = '"(?:[^"\\\\]|\\\\.)*"';
 const TOOL_CALL = new RegExp(`(?: — Tool not in allow list|^\\[PermissionRequest\\] Tool denied): ([^\\s("]+)(?:\\((${JSON_STRING})\\))?$`);
-/** A deny-list hit: the command, if any, is an argument preview, written in full (formatDenialLog). */
-const DENY_LISTED = new RegExp(`^\\[PreToolUse\\] Permission denied: ([^\\s(]+)(?: \\((?:[^"]*, )?(?:(?:command|CommandLine)=(${JSON_STRING}))?.*\\))? — (?:Tool in deny list|tool denied by agent-type deny list)$`);
+/** A deny-list hit: the command, if any, is an argument written in full, after others whose quotes are escaped (formatDenialLog). */
+const DENY_LISTED = new RegExp(`^\\[PreToolUse\\] Permission denied: ([^\\s(]+)(?: \\((?:(?:.*?, )?(?:command|CommandLine)=(${JSON_STRING}))?.*\\))? — (?:Tool in deny list|tool denied by agent-type deny list)$`);
 /** After ` — `, or after `apply_patch target rejected (<target>): ` for codex. */
 const PATH_DENIAL = /^\[PreToolUse\] .*(?: — |\): )Access denied: (read|write) (\/.*) (?:is not in paths\.allowRead\/allowWrite|matches a paths\.deny entry.*)$/;
 const KERNEL_DENIAL = new RegExp(`^\\[Sandbox\\] ([a-z][a-z0-9*-]*) process=(${JSON_STRING}).*? target=(${JSON_STRING}|null)(?: .*?(?:duplicates=(\\d+))?)?$`);
@@ -113,22 +113,21 @@ function parseTool(invoked: string, command: string | undefined): Parsed {
 /** Why `path` cannot be approved, or undefined. An approval covers everything below the path. */
 function pathBlocked(path: string): string | undefined {
   if (/[*?]/.test(path)) return "the path has a wildcard character in it";
-  const home = userHome();
-  if (path === "/" || path === home || home.startsWith(`${path}/`)) return "this would open your whole home folder";
   try {
     compileSandboxPath(path);
+    // As the grant is stored: a refresh resolves symlinks and letter case.
+    const canonical = canonicalizeSandboxPath(path);
+    const opensHome = canonical === "/" || `${canonicalizeSandboxPath(userHome())}/`.startsWith(`${canonical}/`);
+    return opensHome ? "this would open your whole home folder" : undefined;
   } catch (err) {
     return err instanceof Error ? err.message : String(err);
   }
-  return undefined;
 }
 
+/** Without `blocked`, which groupDenials looks up on disk once per path. */
 function parsePath(op: PathOperation, path: string): Parsed {
-  const blocked = pathBlocked(path);
-  return {
-    key: `path:${op}:${path}`, label: `${op} ${oneLine(path)}`, subject: { kind: "path", op, path },
-    approvals: blocked ? [] : [{ kind: "path", op, path }], ...(blocked && { blocked }),
-  };
+  const subject = { kind: "path" as const, op, path };
+  return { key: `path:${op}:${path}`, label: `${op} ${oneLine(path)}`, subject, approvals: [subject] };
 }
 
 function parseTarget(target: string): Parsed {
@@ -176,8 +175,10 @@ export function groupDenials(entries: readonly DenialEntry[]): DenialGroup[] {
   entries.forEach(({ line, timestamp, epoch }, last) => {
     const { count = 1, ...parsed } = parseDenial(line.replace(/^\[[^\]]*\] /, ""));
     const group = groups.get(parsed.key);
-    if (!group) groups.set(parsed.key, { ...parsed, count, timestamp, epoch, last });
-    else {
+    if (!group) {
+      const blocked = parsed.subject.kind === "path" ? pathBlocked(parsed.subject.path) : undefined;
+      groups.set(parsed.key, { ...parsed, ...(blocked && { approvals: [], blocked }), count, timestamp, epoch, last });
+    } else {
       group.count += count;
       if (epoch >= group.epoch) Object.assign(group, { epoch, timestamp, last });
     }
@@ -201,24 +202,13 @@ export function isApproved({ subject }: DenialGroup, policy: AgentPolicy): boole
   }
 }
 
-/** Whether `approval` is about the group's subject at all, deny rules aside. */
-function concerns(approval: Approval, { subject }: DenialGroup): boolean {
-  if (approval.kind !== "path") return approval.kind === subject.kind;
-  return subject.kind === "path" && (approval.op === "write" || subject.op === "read")
-    && (subject.path === approval.path || subject.path.startsWith(`${approval.path}/`));
-}
-
-/**
- * Which groups the agent would be allowed with `approval` added to its policy:
- * one approval can cover several rows, and a deny rule can still block one.
- */
-export function coverage(approval: Approval, policy: AgentPolicy): (group: DenialGroup) => boolean {
-  const after = { ...policy };
-  if (approval.kind === "tool") after.allow = [...policy.allow, approval.pattern];
-  else if (approval.kind === "domain") after.domains = [...policy.domains, approval.domain];
-  else {
-    const [allowRead, allowWrite] = approval.op === "read" ? [[approval.path], []] : [[], [approval.path]];
-    after.access = withGrantedPaths(policy.access, { allowRead, allowWrite });
-  }
-  return group => concerns(approval, group) && isApproved(group, after);
+/** `policy` as it is once a refresh has added `approvals` to it. */
+export function withApprovals(approvals: readonly Approval[], policy: AgentPolicy): AgentPolicy {
+  const paths = (op: PathOperation) => approvals.flatMap(a => a.kind === "path" && a.op === op ? [a.path] : []);
+  return {
+    allow: [...policy.allow, ...approvals.flatMap(a => a.kind === "tool" ? [a.pattern] : [])],
+    deny: policy.deny,
+    access: withGrantedPaths(policy.access, { allowRead: paths("read"), allowWrite: paths("write") }),
+    domains: [...policy.domains, ...approvals.flatMap(a => a.kind === "domain" ? [a.domain] : [])],
+  };
 }

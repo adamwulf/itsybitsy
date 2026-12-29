@@ -13947,7 +13947,7 @@ describe("Unified peer repos in the Agents tree", () => {
       service.fetchAgentDenials.mockImplementation(async () => ({ total: 5000, alerts: 3, denials: [denial(1), denial(2, true)] }));
       await settle();
       dashboard.jumpToMode("DENIALS");
-      await waitFor(() => screen(dashboard).includes("4997 denial(s), 3 collector alert(s)"));
+      await waitFor(() => screen(dashboard).includes("4997 denial log line(s), 3 collector alert(s)"));
       const text = screen(dashboard);
       expect(text).toContain("Showing the newest 2 of 5000");
       expect(text).toMatch(/1× 11-27 10:00 tool 1/);

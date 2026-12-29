@@ -91,3 +91,10 @@ test("readAgentPolicy reads what each CLI's hook does: the built-in defaults cou
     expect(REGULAR_AGENT_DEFAULT_DENY.every(entry => deny.includes(entry))).toBe(defaults);
   }
 });
+
+test.if(process.platform === "darwin")("readAgentPolicy allows every domain when the sandbox, and so the proxy, is off", async () => {
+  for (const [enabled, domains] of [[true, ["a.example"]], [false, ["*"]]] as const) {
+    await Bun.write(join(agentsDir(repo), "worker", "meta.json"), JSON.stringify({ ...agent.meta, sandbox: { enabled, rawAllow: [], domains: ["a.example"] } }));
+    expect((await readAgentPolicy(agent)).domains).toEqual([...domains]);
+  }
+});

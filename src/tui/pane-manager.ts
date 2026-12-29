@@ -909,7 +909,10 @@ export class RightPaneComponent implements Component {
       const cursor = this.denials.cursorEntry(view);
       const hidden = cursor && (cursor.end <= offset || cursor.start >= offset + available);
       if (cursor && (this.denialsNext === "reveal" || (hidden && this.denials.focused))) {
-        offset = Math.min(cursor.top, Math.max(offset, cursor.end - available));
+        const shown = Math.min(cursor.top, Math.max(offset, cursor.end - available));
+        // A jump to an edge ends here, or the next ; or l would start from that edge.
+        if (shown !== offset) this.scrollIntent = null;
+        offset = shown;
       }
       this.denialsNext = null;
       this.scrollOffset = offset;

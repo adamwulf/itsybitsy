@@ -625,7 +625,7 @@ describe("RightPaneComponent", () => {
     ]);
     expect(shown(rp).filter(Boolean)).toEqual([
       " 5 denial(s), 1 collector alert(s) · 5 unique · 2 still denied · 1 approved since · 0 selected for the next refresh",
-      " [ Confirm 0 & refresh sandbox ]  j/k: move · Space: select, again to widen · Enter: confirm",
+      " [ Confirm 0 approval(s) & refresh sandbox ]  j/k: move · Space: select, again to widen · Enter: confirm",
       " Still denied",
       " ▸ [ ] 2× 12-28 16:00 Bash(git push)",
       "   [ ] 1× 12-28 16:00 a.example",
@@ -664,7 +664,11 @@ describe("RightPaneComponent", () => {
     for (let i = 0; i < 3; i++) rp.denials.cycle();
     expect(row("Bash(git push origin main)")).toContain("[x] 1× 12-28 16:00 Bash(git push origin main) → Bash(git:*)");
     expect(row("Bash(git pull)")).toContain("[+] 1× 12-28 16:00 Bash(git pull) → Bash(git:*)");
-    expect(shown(rp)[1]).toContain("[ Confirm 1 & refresh sandbox ]");
+    // Two rows with the same approval: both are selected, and one is approved.
+    rp.moveDenialCursor(1);
+    for (let i = 0; i < 3; i++) rp.denials.cycle();
+    expect(shown(rp)[0]).toContain("2 selected for the next refresh");
+    expect(shown(rp)[1]).toContain("[ Confirm 1 approval(s) & refresh sandbox ]");
   });
 
   test("DENIALS: the selection survives new log lines and another agent's view, and drops once approved", () => {
@@ -746,6 +750,31 @@ describe("RightPaneComponent", () => {
     expect(rows[3]).toStartWith(" ▸ [x] xxx");
     expect(rows.slice(4).every(row => row.startsWith("       xxx"))).toBe(true);
     for (const row of rp.render(120)) expect(visibleWidth(row)).toBeLessThanOrEqual(120);
+    // Without the cursor the state still shows.
+    rp.denials.focused = false;
+    expect(shown(rp)[3]).toStartWith("   [x] xxx");
+  });
+
+  test("DENIALS: after a jump to the end, a row that changes section takes the view along for good", async () => {
+    const rp = denialsPane(Array.from({ length: 45 }, (_, i) => proxyDenial(`host-${i}.example`, i)));
+    rp.displayHeight = 10;
+    const cursor = () => shown(rp).find(row => row.includes("▸"));
+    await rp.jumpToEdge({} as PaneCtx, false, 120);
+    expect(cursor()).toContain("host-44.");
+    const { policy } = allowing({});
+    rp.denialsPolicy = { policy: { ...policy!, domains: ["host-44.example"] }, refusal: null };
+    rp.updateContent();
+    expect(cursor()).toContain("✓");
+    // One row up from there, not from the old edge.
+    rp.scrollBy(-1);
+    expect(cursor()).toContain("host-0.");
+  });
+
+  test("DENIALS: a list cut short counts log lines, since the lines left out may stand for several denials", () => {
+    const rp = denialsPane([proxyDenial("a.example")]);
+    rp.denialsCounts = { total: 7, alerts: 0 };
+    expect(shown(rp)[0]).toContain("7 denial log line(s) · 1 unique");
+    expect(shown(rp)).toContain(" Showing the newest 1 of 7 log lines");
   });
 
   test("DENIALS: a focused cursor stays on its row, and on screen, as denials arrive and the pane shrinks", () => {

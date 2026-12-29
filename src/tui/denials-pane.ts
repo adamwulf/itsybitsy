@@ -1,11 +1,11 @@
 /**
  * The DENIALS pane's list (SPEC §8.10): one row per unique tool call, path or
- * domain, with its count, in sections: still denied, approved since (the
- * agent's current policy allows it), and what cannot be approved here. A row
- * selected for the next sandbox refresh is marked in the first. The right pane
+ * domain, with its count, in a section for each kind. A row's mark says whether
+ * it is still denied, selected for the next sandbox refresh, approved since (the
+ * agent's current policy allows it), or cannot be approved here. The right pane
  * owns loading and scrolling; this holds the cursor and the selection.
  */
-import { approvalLabel, approvalRefused, covers, groupDenials, isApproved, mergedApprovals, widerPath, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
+import { approvalLabel, approvalRefused, covers, groupDenials, isApproved, mergedApprovals, widerPath, withApprovals, type AgentPolicy, type Approval, type DenialGroup, type DenialSection } from "../denial-groups";
 import type { Agent, DenialEntry } from "../agents";
 import { BOLD, CYAN, DIM, GREEN, RESET, YELLOW } from "./colors";
 import { wordWrapLines, wrapLines } from "./wrap";
@@ -26,8 +26,6 @@ interface DenialsViewEntry {
   /** Its state mark, 3 columns wide. */
   mark: string;
 }
-
-const SECTIONS = ["Still denied", "Approved since denied", "Cannot be approved here"] as const;
 
 const CURSOR = ` ${BOLD}${CYAN}▸${RESET} `;
 
@@ -80,10 +78,7 @@ export class DenialsPane {
     this.groups = groupDenials(entries);
     const current = policy.policy;
     this.approved = new Set(current ? this.groups.filter(group => isApproved(group, current)).map(group => group.key) : []);
-    if (current) {
-      const groups = this.groups.map(group => this.approved.has(group.key) ? group : approvable(group, current));
-      this.groups = SECTIONS.flatMap((_, section) => groups.filter(group => this.section(group) === section));
-    }
+    if (current) this.groups = this.groups.map(group => this.approved.has(group.key) ? group : approvable(group, current));
     // Enter must approve nothing that no row shows as selected, or that no longer opens its row.
     const selectable = new Map(this.groups.filter(group => !this.approved.has(group.key) && group.approvals.length > 0).map(group => [group.key, group]));
     const selection = this.selections.get(agentKey);
@@ -92,11 +87,6 @@ export class DenialsPane {
       if (!group || (current && !isApproved(group, withApprovals([approval], current)))) selection!.delete(key);
     }
     this.version++;
-  }
-
-  /** Index in SECTIONS. */
-  private section(group: DenialGroup): number {
-    return this.approved.has(group.key) ? 1 : group.approvals.length > 0 ? 0 : 2;
   }
 
   private get selection(): Map<string, Approval> {
@@ -198,12 +188,13 @@ export class DenialsPane {
     // how many is known only for the lines listed here.
     const listed = this.entries?.length ?? 0;
     const repeats = this.groups.reduce((sum, group) => sum + group.count, 0) - listed;
-    const refused = this.groups.filter(group => this.section(group) === 2).length;
+    const denied = this.groups.filter(group => !this.approved.has(group.key));
+    const refused = denied.filter(group => group.approvals.length === 0).length;
     const summary = [
       `${listed < total ? `${total - alerts} denial log line(s)` : `${total - alerts + repeats} denial(s)`}${alerts ? `, ${alerts} collector alert(s)` : ""}`,
       `${this.groups.length} unique`,
       ...(this.policy.policy ? [
-        `${this.groups.filter(group => this.section(group) === 0).length} still denied`,
+        `${denied.length - refused} still denied`,
         `${this.approved.size} approved since`,
         ...(refused > 0 ? [`${refused} cannot be approved here`] : []),
         `${this.selection.size} selected for the next refresh`,
@@ -233,12 +224,12 @@ export class DenialsPane {
     };
     const rows: string[] = [];
     const entries: DenialsViewEntry[] = [];
-    let section = -1;
+    let section: DenialSection | null = null;
     for (const group of this.groups) {
       const top = rows.length;
-      if (policy && this.section(group) !== section) {
-        section = this.section(group);
-        rows.push(` ${BOLD}${SECTIONS[section]}${RESET}`);
+      if (group.section !== section) {
+        section = group.section;
+        rows.push(` ${BOLD}${section}${RESET}`);
       }
       const { mark, label } = this.describe(group, approvalFor);
       const when = group.timestamp.slice(5, 16).replace("T", " ");

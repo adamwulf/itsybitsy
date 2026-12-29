@@ -196,12 +196,14 @@ export class DenialsPane {
     // how many is known only for the lines listed here.
     const listed = this.entries?.length ?? 0;
     const repeats = this.groups.reduce((sum, group) => sum + group.count, 0) - listed;
+    const refused = this.groups.filter(group => this.section(group) === 2).length;
     const summary = [
       `${listed < total ? `${total - alerts} denial log line(s)` : `${total - alerts + repeats} denial(s)`}${alerts ? `, ${alerts} collector alert(s)` : ""}`,
       `${this.groups.length} unique`,
       ...(this.policy.policy ? [
         `${this.groups.filter(group => this.section(group) === 0).length} still denied`,
         `${this.approved.size} approved since`,
+        ...(refused > 0 ? [`${refused} cannot be approved here`] : []),
         `${this.selection.size} selected for the next refresh`,
       ] : []),
     ].join(" · ");

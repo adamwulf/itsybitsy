@@ -624,7 +624,8 @@ describe("RightPaneComponent", () => {
       "[2026-12-28 16:00:06] [SandboxCollector] ERROR: launch=sandbox-log.ABC collector unavailable",
     ]);
     expect(shown(rp).filter(Boolean)).toEqual([
-      " 5 denial(s), 1 collector alert(s) · 5 unique · 2 still denied · 1 approved since · 0 selected for the next refresh",
+      " 5 denial(s), 1 collector alert(s) · 5 unique · 2 still denied · 1 approved since · 2 cannot be approved here · 0",
+      " selected for the next refresh",
       " [ Confirm 0 approval(s) & refresh sandbox ]  j/k: move · Space: select, again to widen · Enter: confirm",
       " Still denied",
       " ▸ [ ] 2× 12-28 16:00 Bash(git push)",
@@ -637,11 +638,11 @@ describe("RightPaneComponent", () => {
     ]);
     // Selected for the next refresh, and then approved by it: the row changes section.
     rp.denials.cycle();
-    expect(shown(rp)[0]).toContain("2 still denied · 1 approved since · 1 selected for the next refresh");
+    expect(shown(rp, 160)[0]).toContain("2 still denied · 1 approved since · 2 cannot be approved here · 1 selected for the next refresh");
     expect(shown(rp)).toContain(" ▸ [x] 2× 12-28 16:00 Bash(git push)");
     rp.denialsPolicy = allowing({ allow: ["Bash(ls:*)", "Bash(git push)"] });
     rp.updateContent();
-    expect(shown(rp)[0]).toContain("1 still denied · 2 approved since · 0 selected for the next refresh");
+    expect(shown(rp, 160)[0]).toContain("1 still denied · 2 approved since · 2 cannot be approved here · 0 selected for the next refresh");
     const rows = shown(rp);
     expect(rows.indexOf(" ▸  ✓  2× 12-28 16:00 Bash(git push)")).toBe(rows.indexOf(" Approved since denied") + 1);
   });

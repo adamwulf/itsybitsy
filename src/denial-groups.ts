@@ -76,8 +76,10 @@ function parseJsonString(value: string): string | null {
   }
 }
 
-/** Text from a log as one safe line. */
-const oneLine = (text: string): string => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, c => JSON.stringify(c).slice(1, -1));
+/** Text from a log as one safe line. A control character shows as its symbol (␉, ␊), so that a tab and a typed `\t` look different. */
+const oneLine = (text: string): string => text
+  .replace(/[\x00-\x1f]/g, c => String.fromCharCode(0x2400 + c.charCodeAt(0)))
+  .replace(/[\x7f-\x9f\u2028\u2029]/g, "\ufffd");
 
 export function approvalLabel(approval: Approval): string {
   switch (approval.kind) {

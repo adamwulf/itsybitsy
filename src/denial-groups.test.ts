@@ -133,7 +133,8 @@ describe("groupDenials", () => {
   });
 
   test("a label is one line without control characters", () => {
-    expect(group(bash("printf 'a\nb\x1b[31m'"))[0]!.label).toBe("Bash(printf 'a\\nb\\u001b[31m')");
+    expect(group(bash("printf 'a\nb\x1b[31m'"))[0]!.label).toBe("Bash(printf 'a␊b␛[31m')");
+    expect(group(bash('printf "a\\tb"'), bash('printf "a\tb"')).map(row => row.label)).toEqual(['Bash(printf "a␉b")', 'Bash(printf "a\\tb")']);
   });
 });
 

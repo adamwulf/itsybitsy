@@ -16423,8 +16423,10 @@ describe("Unified peer repos in the Agents tree", () => {
         expect(dashboard.notice).toBe("Diff tool is already launching");
       } finally {
         gate.resolve();
-        await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
-        pull.mockRestore();
+        // Restored even when the wait fails: the next test would wrap a spy left here around itself, and never end.
+        try {
+          await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
+        } finally { pull.mockRestore(); }
       }
       expect(dashboard.notice).toBe(`Opened diff vs merge-base with main in ${tool}`);
       expect(stripAnsi(dashboard.render(WIDTH)[0]!)).not.toContain("pulling itsybitsy…");
@@ -16455,8 +16457,10 @@ describe("Unified peer repos in the Agents tree", () => {
         agentActions.stopDiffTools();
       } finally {
         gate.resolve();
-        await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
-        pull.mockRestore();
+        // Restored even when the wait fails: the next test would wrap a spy left here around itself, and never end.
+        try {
+          await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
+        } finally { pull.mockRestore(); }
       }
       expect(await head(local)).toBe(base);
       expect(agentActions.getActiveDiffProc()).toBeNull();

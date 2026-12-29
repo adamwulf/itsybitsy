@@ -5,7 +5,7 @@
  * selected for the next sandbox refresh is marked in the first. The right pane
  * owns loading and scrolling; this holds the cursor and the selection.
  */
-import { approvalLabel, groupDenials, isApproved, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
+import { approvalLabel, approvalRefused, groupDenials, isApproved, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "../denial-groups";
 import type { Agent, DenialEntry } from "../agents";
 import { BOLD, CYAN, DIM, GREEN, RESET, YELLOW } from "./colors";
 import { wordWrapLines, wrapLines } from "./wrap";
@@ -39,6 +39,9 @@ export const REMOTE_DENIALS_POLICY: DenialsPolicy = { policy: null, refusal: "Ap
 
 /** The key a local agent's selection is held under. */
 export const localDenialsKey = (agent: Agent): string => `${agent.repoPath}\0${agent.id}`;
+
+/** Tells approvals apart; two labels can look the same. */
+const approvalKey = (approval: Approval): string => JSON.stringify(approval);
 
 const LOADING: DenialsPolicy = { policy: null, refusal: "The denials are still loading" };
 
@@ -150,9 +153,9 @@ export class DenialsPane {
     this.cursorKey = group.key;
     if (this.approved.has(group.key)) return "Already approved for this agent";
     if (group.approvals.length === 0) return `Cannot be approved here: ${group.blocked}`;
-    // By label: a reload parses the approvals anew.
+    // By key: a reload parses the approvals anew.
     const current = this.selection.get(group.key);
-    const index = current ? group.approvals.findIndex(approval => approvalLabel(approval) === approvalLabel(current)) : -1;
+    const index = current ? group.approvals.findIndex(approval => approvalKey(approval) === approvalKey(current)) : -1;
     const next = group.approvals[index + 1];
     if (next) this.selection.set(group.key, next);
     else this.selection.delete(group.key);
@@ -168,14 +171,14 @@ export class DenialsPane {
   /** What Confirm approves for an agent, without repeats. */
   selectedFor(agentKey: string): Approval[] {
     const selection = this.selections.get(agentKey)?.values() ?? [];
-    return [...new Map([...selection].map(approval => [approvalLabel(approval), approval])).values()];
+    return [...new Map([...selection].map(approval => [approvalKey(approval), approval])).values()];
   }
 
   /** Drop approvals that were made from an agent's selection, whichever agent shows now. */
   deselect(agentKey: string, approvals: readonly Approval[]): void {
-    const done = new Set(approvals.map(approvalLabel));
+    const done = new Set(approvals.map(approvalKey));
     const selection = this.selections.get(agentKey);
-    for (const [key, approval] of selection ?? []) if (done.has(approvalLabel(approval))) selection!.delete(key);
+    for (const [key, approval] of selection ?? []) if (done.has(approvalKey(approval))) selection!.delete(key);
     this.version++;
   }
 
@@ -245,18 +248,19 @@ export class DenialsPane {
   private describe(group: DenialGroup, coveredBy: (group: DenialGroup) => Approval | undefined): { mark: string; label: string } {
     if (this.approved.has(group.key)) return { mark: `${GREEN} ✓ ${RESET}`, label: `${GREEN}${group.label}${RESET}` };
     if (this.policy.refusal) return { mark: " · ", label: group.label };
-    if (group.blocked) return { mark: `${DIM} – ${RESET}`, label: `${DIM}${group.label} (${group.blocked})${RESET}` };
     const own = this.selection.get(group.key);
+    // Another row's approval can cover one that has none of its own.
     const approval = own ?? coveredBy(group);
+    if (!approval && group.blocked) return { mark: `${DIM} – ${RESET}`, label: `${DIM}${group.label} (${group.blocked})${RESET}` };
     if (!approval) return { mark: "[ ]", label: group.label };
     const wider = approvalLabel(approval) === group.label ? "" : ` → ${BOLD}${approvalLabel(approval)}${RESET}`;
     return { mark: `${YELLOW}[${own ? "x" : "+"}]${RESET}`, label: `${YELLOW}${group.label}${RESET}${wider}` };
   }
 }
 
-/** `group` with only the approvals that would work under `policy`: a deny rule wins over any approval. */
+/** `group` with only the approvals that would work under `policy`. */
 function approvable(group: DenialGroup, policy: AgentPolicy): DenialGroup {
   if (group.approvals.length === 0) return group;
   const approvals = group.approvals.filter(approval => isApproved(group, withApprovals([approval], policy)));
-  return approvals.length > 0 ? { ...group, approvals } : { ...group, approvals, blocked: "a deny rule covers it" };
+  return approvals.length > 0 ? { ...group, approvals } : { ...group, approvals, blocked: approvalRefused(group, policy) };
 }

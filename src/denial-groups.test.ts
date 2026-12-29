@@ -4,7 +4,7 @@ import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseDenials } from "./agents";
-import { approvalLabel, commandPatterns, groupDenials, isApproved, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "./denial-groups";
+import { approvalLabel, approvalRefused, commandPatterns, groupDenials, isApproved, withApprovals, type AgentPolicy, type Approval, type DenialGroup } from "./denial-groups";
 import { resetUserHome, setUserHome } from "./home";
 import { allowListDenialReason, formatDenialLog } from "./hooks/shared";
 import { prepareAccessTable } from "./sandbox";
@@ -28,7 +28,9 @@ const proxied = (host: string) => `[SandboxProxy] denied network-outbound target
 const group = (...bodies: string[]) => groupDenials(parseDenials(bodies.map((body, i) => at(i, body))));
 const table = (paths: { allowRead?: string[]; allowWrite?: string[]; deny?: string[] } = {}) =>
   prepareAccessTable({ allowRead: [], allowWrite: [], deny: [], runtimeRoots: [], runtimeDenyRoots: [], ...paths });
-const policy = (over: Partial<AgentPolicy> = {}): AgentPolicy => ({ allow: [], deny: [], domains: [], access: table(), ...over });
+const policy = (over: Partial<AgentPolicy> = {}): AgentPolicy => ({
+  allow: [], deny: [], sandboxed: true, domains: [], access: table(), agentsDir: "/repo/.itsybitsy/agents", ...over,
+});
 /** Whether each row is allowed once `approvals` join `current`. */
 const covered = (approvals: Approval[], rows: (DenialGroup | undefined)[], current = policy()) =>
   rows.map(row => isApproved(row!, withApprovals(approvals, current)));
@@ -187,6 +189,24 @@ describe("approvals", () => {
     expect(covered(typed!.approvals, [typed])).toEqual([true]);
     expect(covered([{ kind: "path", op: "read", path: join(home, "Client Assets") }], [linked])).toEqual([true]);
     expect(covered([{ kind: "path", op: "read", path: join(home, "link") }], [linked])).toEqual([true]);
+  });
+
+  test("with the sandbox off, what only it blocks is no longer denied", () => {
+    const rows = group(proxied("a.example"), '[SandboxProxy] denied network-outbound target="a.example:8443"', kernel("mach-lookup", "com.apple.x"),
+      kernel("file-read-data", join(home, "a")), formatDenialLog("Bash", { command: "cat x" }, "Access denied: bash command references main repo"));
+    const approved = (current: AgentPolicy) => rows.filter(row => isApproved(row, current)).map(row => row.label);
+    expect(approved(policy())).toEqual([]);
+    expect(approved(policy({ sandboxed: false }))).toEqual(["mach-lookup com.apple.x (cat)", "a.example:8443", "a.example"]);
+  });
+
+  test("a path in the agents directory cannot be granted, and says so unless a deny rule covers it", async () => {
+    const agentsDir = join(home, "agents");
+    const [sibling] = group(kernel("file-write-create", join(agentsDir, "other/repo/a")));
+    const current = policy({ agentsDir });
+    expect(covered(sibling!.approvals, [sibling], current)).toEqual([false]);
+    expect(approvalRefused(sibling!, current)).toBe("no grant opens the agents directory");
+    expect(approvalRefused(sibling!, policy({ agentsDir, access: table({ deny: [join(agentsDir, "other")] }) }))).toBe("a deny rule covers it");
+    expect(covered(sibling!.approvals, [sibling])).toEqual([true]);
   });
 
   test("codex's apply_patch goes by Write and Edit, and agy's own tool names deny", () => {

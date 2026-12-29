@@ -7255,7 +7255,7 @@ describe("input field integration", () => {
       dashboard.jumpToMode("DENIALS");
       dashboard.rightPane.denialsContent = parseDenials([denial("make", 1), denial("git push origin", 2), denial("git pull", 3)]);
       const access = prepareAccessTable({ allowRead: [], allowWrite: [], deny: [], runtimeRoots: [], runtimeDenyRoots: [] });
-      dashboard.rightPane.denialsPolicy = { policy: { allow: [], deny: [], domains: [], access }, refusal: null };
+      dashboard.rightPane.denialsPolicy = { policy: { allow: [], deny: [], sandboxed: true, domains: [], access, agentsDir: "/repo/.itsybitsy/agents" }, refusal: null };
       dashboard.rightPane.updateContent();
       dashboard.focusManager.setFocus("right-pane");
       return dashboard;

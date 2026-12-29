@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -92,9 +93,9 @@ test("readAgentPolicy reads what each CLI's hook does: the built-in defaults cou
   }
 });
 
-test.if(process.platform === "darwin")("readAgentPolicy allows every domain when the sandbox, and so the proxy, is off", async () => {
-  for (const [enabled, domains] of [[true, ["a.example"]], [false, ["*"]]] as const) {
+test.if(process.platform === "darwin")("readAgentPolicy says whether the sandbox is on", async () => {
+  for (const enabled of [true, false]) {
     await Bun.write(join(agentsDir(repo), "worker", "meta.json"), JSON.stringify({ ...agent.meta, sandbox: { enabled, rawAllow: [], domains: ["a.example"] } }));
-    expect((await readAgentPolicy(agent)).domains).toEqual([...domains]);
+    expect(await readAgentPolicy(agent)).toMatchObject({ sandboxed: enabled, domains: ["a.example"], agentsDir: realpathSync(agentsDir(repo)) });
   }
 });

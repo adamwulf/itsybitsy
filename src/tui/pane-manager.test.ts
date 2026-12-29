@@ -594,7 +594,7 @@ describe("RightPaneComponent", () => {
 
   const allowing = ({ allow = [], deny = [], denyPaths = [] }: { allow?: string[]; deny?: string[]; denyPaths?: string[] }): DenialsPolicy => ({
     policy: {
-      allow, deny, domains: [],
+      allow, deny, sandboxed: true, domains: [], agentsDir: "/repo/.itsybitsy/agents",
       access: prepareAccessTable({ allowRead: [], allowWrite: [], deny: denyPaths, runtimeRoots: [], runtimeDenyRoots: [] }),
     },
     refusal: null,
@@ -669,6 +669,23 @@ describe("RightPaneComponent", () => {
     for (let i = 0; i < 3; i++) rp.denials.cycle();
     expect(shown(rp)[0]).toContain("2 selected for the next refresh");
     expect(shown(rp)[1]).toContain("[ Confirm 1 approval(s) & refresh sandbox ]");
+  });
+
+  test("DENIALS: two commands whose labels look alike are two approvals", () => {
+    const rp = denialsPane([bashDenial('printf "a\tb"', 1), bashDenial('printf "a\\tb"', 2)]);
+    rp.denials.cycle();
+    rp.moveDenialCursor(1);
+    rp.denials.cycle();
+    expect(rp.denials.selectedFor(localDenialsKey(rp.agent!))).toHaveLength(2);
+  });
+
+  test("DENIALS: a row with no approval of its own is marked when another row's approval covers it", () => {
+    const read = (path: string, second: number) => `[2026-12-28 16:00:0${second}] [Sandbox] file-read-data process="x" pid=1 target="${path}" launch=l boot=b mach=1`;
+    const rp = denialsPane([read("/opt/x/Notes?.md", 1), read("/opt/x", 2)]);
+    const notes = () => shown(rp).find(row => row.includes("Notes"));
+    expect(notes()).toStartWith("    –  ");
+    rp.denials.cycle();
+    expect(notes()).toBe("   [+] 1× 12-28 16:00 read /opt/x/Notes?.md → read /opt/x");
   });
 
   test("DENIALS: the selection survives new log lines and another agent's view, and drops once approved", () => {

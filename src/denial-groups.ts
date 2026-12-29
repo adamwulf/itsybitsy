@@ -22,6 +22,8 @@ export type DenialSubject =
   | { kind: "tool"; tool: string; invoked: string; command?: string }
   | { kind: "path"; op: PathOperation; path: string }
   | { kind: "domain"; domain: string }
+  /** What only the kernel sandbox or its proxy blocks, and no approval lifts. */
+  | { kind: "sandboxed" }
   | { kind: "other" };
 
 export interface DenialGroup {
@@ -44,7 +46,11 @@ export interface AgentPolicy {
   allow: string[];
   deny: string[];
   access: PreparedAccessTable;
+  /** Whether the kernel sandbox is on, and with it the proxy that `domains` is for. */
+  sandboxed: boolean;
   domains: string[];
+  /** Canonical. A refresh refuses a grant of anything in it. */
+  agentsDir: string;
 }
 
 type Parsed = Pick<DenialGroup, "key" | "label" | "subject" | "approvals" | "blocked"> & {
@@ -137,7 +143,7 @@ function parseTarget(target: string): Parsed {
   // The proxy's own rule: only names, only on these ports.
   const blocked = port !== "80" && port !== "443" ? "the proxy allows only ports 80 and 443"
     : !isSandboxDomainAllowed(domain, ["*"]) ? "the proxy allows only domain names" : undefined;
-  if (blocked) return { key: `target:${target}`, label: oneLine(target), subject: { kind: "other" }, approvals: [], blocked };
+  if (blocked) return { key: `target:${target}`, label: oneLine(target), subject: { kind: "sandboxed" }, approvals: [], blocked };
   return { key: `domain:${domain}`, label: domain, subject: { kind: "domain", domain }, approvals: [{ kind: "domain", domain }] };
 }
 
@@ -161,7 +167,7 @@ function parseDenial(body: string): Parsed {
     const op = operation.startsWith("file-read") ? "read" : operation.startsWith("file-write") ? "write" : null;
     if (op && on?.startsWith("/")) return { ...parsePath(op, on), count };
     const label = oneLine(`${operation} ${on ?? ""} (${parseJsonString(kernel[2]!) ?? "?"})`);
-    return { key: `kernel:${label}`, label, subject: { kind: "other" }, approvals: [], blocked: "not a tool, path or domain", count };
+    return { key: `kernel:${label}`, label, subject: { kind: "sandboxed" }, approvals: [], blocked: "not a tool, path or domain", count };
   }
   // A structural rule or a collector alert.
   const alert = body.startsWith("[SandboxCollector]");
@@ -197,17 +203,28 @@ export function isApproved({ subject }: DenialGroup, policy: AgentPolicy): boole
       return policy.allow.some(matches) && !policy.deny.some(pattern => matches(pattern) || pattern === subject.invoked);
     }
     case "path": return resolvePreparedAccess(policy.access, subject.path, subject.op) === "allow";
-    case "domain": return isSandboxDomainAllowed(subject.domain, policy.domains);
+    case "domain": return !policy.sandboxed || isSandboxDomainAllowed(subject.domain, policy.domains);
+    case "sandboxed": return !policy.sandboxed;
     case "other": return false;
   }
 }
 
-/** `policy` as it is once a refresh has added `approvals` to it. */
+/** Why none of the group's approvals would work under `policy`: a deny rule beats them, or a refresh refuses the path. */
+export function approvalRefused({ subject }: DenialGroup, policy: AgentPolicy): string {
+  if (subject.kind !== "path") return "a deny rule covers it";
+  const { path, op } = subject;
+  const granted = withGrantedPaths(policy.access, op === "read" ? { allowRead: [path], allowWrite: [] } : { allowRead: [], allowWrite: [path] });
+  return resolvePreparedAccess(granted, path, op) === "deny" ? "a deny rule covers it" : "no grant opens the agents directory";
+}
+
+const isAgentFile = (path: string, { agentsDir }: AgentPolicy): boolean => `${canonicalizeSandboxPath(path)}/`.startsWith(`${agentsDir}/`);
+
+/** `policy` as it is once a refresh has added `approvals` to it, without the paths it refuses. */
 export function withApprovals(approvals: readonly Approval[], policy: AgentPolicy): AgentPolicy {
-  const paths = (op: PathOperation) => approvals.flatMap(a => a.kind === "path" && a.op === op ? [a.path] : []);
+  const paths = (op: PathOperation) => approvals.flatMap(a => a.kind === "path" && a.op === op && !isAgentFile(a.path, policy) ? [a.path] : []);
   return {
+    ...policy,
     allow: [...policy.allow, ...approvals.flatMap(a => a.kind === "tool" ? [a.pattern] : [])],
-    deny: policy.deny,
     access: withGrantedPaths(policy.access, { allowRead: paths("read"), allowWrite: paths("write") }),
     domains: [...policy.domains, ...approvals.flatMap(a => a.kind === "domain" ? [a.domain] : [])],
   };

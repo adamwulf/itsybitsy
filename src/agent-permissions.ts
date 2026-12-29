@@ -15,7 +15,7 @@ import { loadCodexEffectivePermissions } from "./hooks/codex-pre-tool-use";
 import { buildAgentAccessTable } from "./hooks/paths-table";
 import { refreshAgentSandbox, sealAgentRecord, sendMessage, writeMetaJsonAtomic, type IbCommandResult } from "./ib-commands";
 import * as runtimeNames from "./runtime-names";
-import { metaKernelSandboxed } from "./sandbox";
+import { canonicalizeSandboxPath, metaKernelSandboxed } from "./sandbox";
 import { isValidToolList } from "./validation";
 
 export const INVALID_PERMISSION_ENTRY = "Invalid permission entry — disallowed characters";
@@ -215,8 +215,9 @@ export async function readAgentPolicy(agent: Agent): Promise<AgentPolicy> {
     deny,
     // Checks a denied path without opening it.
     access: { ...access, kernelSandboxed: true },
-    // Without the sandbox no proxy stops a connection.
-    domains: metaKernelSandboxed(meta as unknown as Record<string, unknown>) ? meta.sandbox?.domains ?? [] : ["*"],
+    sandboxed: metaKernelSandboxed(meta as unknown as Record<string, unknown>),
+    domains: meta.sandbox?.domains ?? [],
+    agentsDir: canonicalizeSandboxPath(runtimeNames.agentsDir(agent.repoPath)),
   };
 }
 

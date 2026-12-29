@@ -4206,7 +4206,7 @@ async function pushAfterMerge(
   const writeLog = (message: string) => log?.appendFile(`[${formatLogTimestamp()}] ${message}\n`).catch(() => {});
   try {
     if (sandboxed) {
-      const note = `Did not push ${targetBranch} after merging: this process is sandboxed and cannot reach its remotes. Run \`ib push ${repoName}\` from outside the sandbox to push ${targetBranch}.`;
+      const note = `Did not push ${targetBranch} after merging: this process is sandboxed and cannot reach its remotes. Run \`ib push ${repoName}\` from outside the sandbox to push ${targetBranch} to every remote.`;
       await writeLog(note);
       return { report: note };
     }
@@ -10873,13 +10873,13 @@ export const pullSpawnCtx = new SpawnContext();
  * otherwise `git rebase --rebase-merges`, which replays local commits —
  * merge commits included — on top. Never creates a merge commit of its own,
  * never flattens merges, never forces, and never rebases away a commit that
- * another remote's main already has. Does nothing when the working tree has
+ * another remote's main already had when last fetched. Does nothing when the working tree has
  * uncommitted changes.
  *
  * A rebase that hits conflicts is aborted, leaving main as it was. With
  * `interactive`, it is left in progress instead, for the caller to resolve,
- * and no further remote is attempted. Like `ib push`, every remote otherwise
- * gets its own attempt and status line.
+ * and no further remote is attempted. Each remote pulled otherwise gets its
+ * own attempt and status line.
  *
  * With `background` (`ib watch`'s automatic pulls), nobody can answer a
  * credential or host-key prompt, so one fails the fetch instead of waiting:

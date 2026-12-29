@@ -1189,7 +1189,7 @@ test("a merge whose push failed on the receiver returns pushFailure beside its o
   const failed = { ok: true, exitCode: 0, pushFailure };
   // mergeAgent's stdout: the push's ✗ lines, then the warning whose hint names
   // this machine (from _peerRequest). Nothing else adds a hint.
-  const report = "✗ origin: ! [rejected] main -> main (fetch first)\nWarning: merged, but the push of main failed. Run `ib push App` on Studio to push it.";
+  const report = "✗ origin: ! [rejected] main -> main (fetch first)\nWarning: merged, but the push of main failed. Run `ib push App` on Studio to push it to every remote.";
   const keptStdout = `Merged agent worker into main (1 commit(s), agent kept running)\n${report}`;
   const closedStdout = `Closed agent: worker (merged to main at abc)\n${report}`;
   try {

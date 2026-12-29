@@ -2393,7 +2393,7 @@ describe("DashboardComponent dialog and action handlers", () => {
         pushExit.resolve(1);
         await waitFor(() => dashboard.errors.length === 1, { message: "automatic push failure" });
         const label = `${agent.repoRegistryName}/agent-test`;
-        const recovery = `Merged ${label} · push failed. Run \`ib push ${agent.repoRegistryName}\` to push it.`;
+        const recovery = `Merged ${label} · push failed. Run \`ib push ${agent.repoRegistryName}\` to push it to every remote.`;
         const notice = `${recovery} · origin: ! [rejected]        main -> main (fetch first) · error: failed to push some refs to '/remotes/origin.git'`;
         expect(dashboard.notice).toBe(notice);
         expect(dashboard.render(240)[0]).toContain(`${RED}${recovery}`);
@@ -2402,7 +2402,7 @@ describe("DashboardComponent dialog and action handlers", () => {
         const log = await Bun.file(watchLog).text();
         expect(log).toContain(`[merge] Automatic push after merging ${label} (${agent.repoPath}) failed: ✗ origin: To /remotes/origin.git`);
         expect(log).toContain("hint: Updates were rejected");
-        expect(log).toContain(`Run \`ib push ${agent.repoRegistryName}\` to push it.`);
+        expect(log).toContain(`Run \`ib push ${agent.repoRegistryName}\` to push it to every remote.`);
       } finally {
         pushExit.resolve(1);
         resetWatchLogPath();
@@ -2443,7 +2443,7 @@ describe("DashboardComponent dialog and action handlers", () => {
         mergeCanReturn.resolve();
         await dashboard.flushPendingActions();
         const success = "Merged agent-test";
-        const failure = `Merged ${agent.repoRegistryName}/agent-test · push failed. Run \`ib push ${agent.repoRegistryName}\` to push it. · ${reason}`;
+        const failure = `Merged ${agent.repoRegistryName}/agent-test · push failed. Run \`ib push ${agent.repoRegistryName}\` to push it to every remote. · ${reason}`;
         expect(notices.mock.calls.slice(-2)).toEqual([[success, "info"], [failure, "error"]]);
         expect(dashboard.notice).toBe(failure);
         expect(dashboard.errors.map(stripAnsi)[0]).toEndWith(failure);
@@ -2478,7 +2478,7 @@ describe("DashboardComponent dialog and action handlers", () => {
         await dashboard.flushPendingActions();
         const label = `${agent.repoRegistryName}/agent-test`;
         const cleanupError = `${label} · Merge failed: ${cleanupFailure}`;
-        const pushError = `Merged ${label} · push failed. Run \`ib push ${agent.repoRegistryName}\` to push it. · ${pushFailure}`;
+        const pushError = `Merged ${label} · push failed. Run \`ib push ${agent.repoRegistryName}\` to push it to every remote. · ${pushFailure}`;
         expect(dashboard.notice).toBe(pushError);
         expect(dashboard.errors.map(stripAnsi)).toEqual([
           expect.stringContaining(cleanupError),
@@ -15925,7 +15925,7 @@ describe("Unified peer repos in the Agents tree", () => {
     const run = spyOn(service, "runRemoteLifecycle").mockResolvedValue({ output: "Ready to merge" });
     // git's whole error, as the peer sends it: later lines indented.
     const pushFailure = "origin: To /remotes/origin.git\n  ! [rejected] main -> main (fetch first)\n  hint: Updates were rejected";
-    const report = `✗ ${pushFailure}\nWarning: merged, but the push of main failed. Run \`ib push itsybitsy\` on Laptop B to push it.`;
+    const report = `✗ ${pushFailure}\nWarning: merged, but the push of main failed. Run \`ib push itsybitsy\` on Laptop B to push it to every remote.`;
     const warnings = "Could not remove the agent directory";
     // The peer's replies (remote-lifecycle.ts): a closing merge's output is its
     // teardown warnings plus its merge report, with the warnings also apart.
@@ -16103,7 +16103,7 @@ describe("Unified peer repos in the Agents tree", () => {
       await waitFor(() => dashboard.notice === failed, { message: "the push failure notice" });
       expect(dashboard.dialog).toBe(dialog);
       expect(dashboard.render(WIDTH)[0]).toContain(`${RED}${failed}`);
-      expect(dashboard.errors[0]).toContain(`${failed} Run \`ib push itsybitsy\` on Laptop B to push it.`);
+      expect(dashboard.errors[0]).toContain(`${failed} Run \`ib push itsybitsy\` on Laptop B to push it to every remote.`);
       expect(gitCalls).toEqual([]);
     });
 
@@ -16152,7 +16152,7 @@ describe("Unified peer repos in the Agents tree", () => {
       await waitFor(() => dashboard.notice === workerNotice);
       expect(dashboard.errors).toEqual([
         expect.stringContaining(`${managerNotice}. Check Laptop B for the push result.`),
-        expect.stringContaining(`${workerNotice} Run \`ib push itsybitsy\` on Laptop B to push it.`),
+        expect.stringContaining(`${workerNotice} Run \`ib push itsybitsy\` on Laptop B to push it to every remote.`),
       ]);
       expect(gitCalls).toEqual([]);
     });

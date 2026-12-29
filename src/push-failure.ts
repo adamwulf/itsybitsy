@@ -17,10 +17,11 @@ export function pushFailureEntry(remote: string, err: string): string {
 /**
  * The sentence that ends a failed push's report. `machine` names the machine
  * that ran the merge, for a report another machine reads: `ib push` there
- * would push its own clone.
+ * would push its own clone. It says "every remote" because the push that
+ * failed may have gone only to the one the branch tracks.
  */
 export function pushRetryHint(repoName: string, machine?: string): string {
-  return `Run \`ib push ${repoName}\`${machine ? ` on ${machine}` : ""} to push it.`;
+  return `Run \`ib push ${repoName}\`${machine ? ` on ${machine}` : ""} to push it to every remote.`;
 }
 
 /**

@@ -7444,7 +7444,7 @@ describe("mergeAgent (native)", () => {
         expect(await readSealRecord(repoId, agent.id, userHome())).not.toBeNull();
         expect((await getTeam("release"))?.members).toEqual([agent.id]);
         const failure = `origin: ${REJECTED.replace(/\n/g, "\n  ")}`;
-        const retry = `Run \`ib push ${agent.repoRegistryName}\` to push it.`;
+        const retry = `Run \`ib push ${agent.repoRegistryName}\` to push it to every remote.`;
         if (background) {
           expect(result.stderr).toBe(localError);
           expect(onBackgroundPush).toHaveBeenCalledTimes(1);
@@ -7545,7 +7545,7 @@ describe("mergeAgent (native)", () => {
       expect(result.ok).toBe(true);
       expect(result.pushFailure).toBeUndefined();
       expect(result.stdout.split("\n").at(-1)).toBe(
-        `Did not push main after merging: this process is sandboxed and cannot reach its remotes. Run \`ib push ${agent.repoRegistryName}\` from outside the sandbox to push main.`,
+        `Did not push main after merging: this process is sandboxed and cannot reach its remotes. Run \`ib push ${agent.repoRegistryName}\` from outside the sandbox to push main to every remote.`,
       );
       expect(pushCalls()).toEqual([]);
       expect(onBackgroundPush).not.toHaveBeenCalled();
@@ -7574,7 +7574,7 @@ describe("mergeAgent (native)", () => {
       expect(result.stdout).toEndWith([
         `✗ origin: ${REJECTED.replace(/\n/g, "\n  ")}`,
         `✓ upstream: pushed main\n  ${PUSHED.replace(/\n/g, "\n  ")}`,
-        `Warning: merged, but the push of main failed. Run \`ib push ${agent.repoRegistryName}\` to push it.`,
+        `Warning: merged, but the push of main failed. Run \`ib push ${agent.repoRegistryName}\` to push it to every remote.`,
       ].join("\n"));
       expect(result.stdout).toStartWith(`Closed agent: agent-abc (merged to main at ${MERGE_HEAD_SHA})`);
       expect(await Bun.file(join(agentDir, "meta.json")).exists()).toBe(false);
@@ -7658,7 +7658,7 @@ describe("mergeAgent (native)", () => {
 
       expect(result.ok).toBe(true);
       expect(result.stdout.split("\n").at(-1)).toBe(
-        `Warning: merged, but the push of main failed. Run \`ib push ${agent.repoRegistryName}\` on Studio to push it.`,
+        `Warning: merged, but the push of main failed. Run \`ib push ${agent.repoRegistryName}\` on Studio to push it to every remote.`,
       );
     });
   });

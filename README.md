@@ -370,7 +370,7 @@ The JSON report's `claudeCostEstimates` section includes the latest recorded est
 
 Run `ib usage web` and open the full URL it prints in your browser. The read-only dashboard uses the latest committed local scan and cached snapshots from paired peers, including peers that are offline. It works with `ib watch` closed. Its Tokens/Dollars toggle (or the U key) switches every total, chart and table between token counts and list-price US dollars, so models with very different token counts compare on cost; `ib usage web --unit usd` opens it in dollars. Prices come from the table in `src/usage/pricing.ts`, and the page names any model without a price.
 
-`ib pull <repo>` fast-forwards main from the remote it tracks (every remote when it tracks none), or rebases it with `--rebase-merges` when it has diverged. It never forces, never rebases away commits another remote's main already has, and does nothing with uncommitted changes. A conflicted rebase is aborted; add `--interactive` to leave it in progress, with the conflicted files and next steps printed.
+`ib pull <repo>` fast-forwards the repo's merge base branch (`main` unless you set another in the Info panel) from the remote it tracks (every remote when it tracks none), or rebases it with `--rebase-merges` when it has diverged. It never forces, never rebases away commits another remote's copy of the branch already had when last fetched, and does nothing with uncommitted changes. A conflicted rebase is aborted; add `--interactive` to leave it in progress, with the conflicted files and next steps printed.
 
 ## Hooks
 
@@ -469,7 +469,7 @@ User-wide config lives in `~/.itsybitsy/config.json`, managed with `ib config li
 | `allowAgentQuestions` | `true` | Let agents ask the user questions |
 | `externalDiffTool` | — | Enables `o`/`O` (e.g. `"code --diff"`) |
 | `createPullRequests` | `false` | Tell top-level agents to open a PR when done (needs `gh` + a remote) |
-| `merge.pushAfterMerge` | `false` | Push a merged `main` or `master` to the remote it tracks (every remote when it tracks none). In `ib watch`, the agent closes or resumes before the background push finishes. A failed push raises a red notice. |
+| `merge.pushAfterMerge` | `false` | Push a merged merge base branch (`main` unless you set another) to the remote it tracks (every remote when it tracks none). In `ib watch`, the agent closes or resumes before the background push finishes. A failed push raises a red notice. |
 | `notifications.sayOnQuestion` | `true` | Speak when an agent asks a question |
 | `tree.groupByParent` | `false` | Group repos under their parent directory |
 | `repos.cloneRoot` | `~/Developer` | Root directory for `ib clone` and the dashboard's `c` (Clone here), which mirrors the peer's folders under it |

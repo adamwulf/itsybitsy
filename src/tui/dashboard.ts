@@ -109,7 +109,7 @@ import {
   loadAgentLog, loadTailLogFrom, isTailLogMode, loadAgentPrompt, localPaneReader, systemPaneReader, SYSTEM_PANE_KEY,
 } from "./pane-manager";
 import type { PaneMode, PaneReader, TailLogMode } from "./pane-manager";
-import { REMOTE_DENIALS_POLICY } from "./denials-pane";
+import { localDenialsKey, REMOTE_DENIALS_POLICY } from "./denials-pane";
 import { INFO_PANEL, RemotePaneReaders } from "./remote-pane-reader";
 import * as agentActions from "./agent-actions";
 import { RESET, BOLD, DIM, RED, GREEN, YELLOW, DIM_GRAY, REVERSE } from "./colors";
@@ -924,7 +924,9 @@ export class DashboardComponent implements Component {
     const remote = this.remoteSelection;
     if (!remote) {
       if (this.rightPane.systemCoordinatorSelected) return this.rightPaneVisible ? systemPaneReader() : null;
-      const agent = this.agentTree.selectedAgent ?? this.rightPane.repoCoordinatorAgent;
+      const coordinator = this.rightPane.repoCoordinatorAgent;
+      if (coordinator) return localPaneReader(coordinator, localDenialsKey(coordinator));
+      const agent = this.agentTree.selectedAgent;
       return agent ? localPaneReader(agent, this.agentTree.agentKey(agent)) : null;
     }
     const readable = this.readableRemoteAgent;
@@ -2815,7 +2817,13 @@ export class DashboardComponent implements Component {
 
   scrollOutput(up: boolean): void {
     // A remote agent's full-width modes hide its capture: scroll the right pane, as for a local agent.
-    if (remoteMessageTarget(this.remoteSelection) && !this.remoteFullWidthVisible) {
+    if (this.rightPaneVisible && (this.rightPane.systemCoordinatorSelected ||
+      (this.rightPane.repoCoordinatorAgent && this.rightPane.mode !== "REPO"))) {
+      this.rightPane.scrollBy(up ? agentActions.SCROLL_STEP : -agentActions.SCROLL_STEP);
+      this.rightPane.updateContent();
+      if (isTailLogMode(this.rightPane.mode)) this.loadTailLogIfNeeded(this.rightPane.mode);
+      this.tui?.requestRender();
+    } else if (remoteMessageTarget(this.remoteSelection) && !this.remoteFullWidthVisible) {
       this.remotePane.scroll(up ? agentActions.SCROLL_STEP : -agentActions.SCROLL_STEP);
       this.remotePanePoller.setLines(this.remotePane.captureLines());
       // As on a local agent, a remote agent's right pane scrolls with the
@@ -3433,7 +3441,28 @@ export class DashboardComponent implements Component {
 
     const recipient = selected ?? this.rightPane.repoCoordinatorAgent;
     this.rightPane.scheduled.select(isCoordinator ? SYSTEM_COORDINATOR_ID : recipient ? this.agentTree.agentKey(recipient) : null);
-    const newKey = remoteDraft ?? (isCoordinator ? SYSTEM_PANE_KEY : recipient ? this.agentTree.agentKey(recipient) : null);
+    const newKey = remoteDraft ?? (isCoordinator ? SYSTEM_PANE_KEY
+      : selected ? this.agentTree.agentKey(selected) : recipient ? localDenialsKey(recipient) : null);
+    const selectionChanged = newKey !== this.currentAgentKey;
+
+    // setMode synchronously binds loaded denials to the current selection.
+    // Drop old content first so it cannot prune another session’s selections.
+    if (selectionChanged) {
+      this.rightPane.resetTailLogs();
+      this.rightPane.promptContent = null;
+      this.rightPane.denialsContent = null;
+      this.rightPane.denialsCounts = null;
+      this.rightPane.denialsPolicy = REMOTE_DENIALS_POLICY;
+      this.rightPane.denialsError = null;
+      this.rightPane.loadedDenialsLog = null;
+      this.rightPane.denialsLoading = false;
+      this.rightPane.diffContent = null;
+      this.rightPane.diffLoading = false;
+      this.rightPane.statusContent = null;
+      this.rightPane.statusLoading = false;
+      this.rightPane.scrollOffset = 0;
+      this.rightPane.questionsSelectedIndex = 0;
+    }
 
     // Keep a coordinator's chosen pane across watcher ticks. Enter each repo
     // on REPO, and keep the agent's previous mode separate from either cycle.
@@ -3444,9 +3473,9 @@ export class DashboardComponent implements Component {
     if (isCoordinator && !wasCoordinator) {
       jumpToMode(this, "AGENT LOG");
     } else if (repo && currentMode !== "TREE" &&
-      (repo.repoPath !== previousRepo?.repoPath || !this.rightPane.repoCoordinatorAgent || newKey !== this.currentAgentKey)) {
+      (repo.repoPath !== previousRepo?.repoPath || !this.rightPane.repoCoordinatorAgent || !previousRepoCoordinator)) {
       jumpToMode(this, "REPO");
-    } else if (!repo && !isCoordinator && !peerCoordinator && currentMode !== "TREE"
+    } else if (!repo && !isCoordinator && !peerCoordinator && !enteredFromTree && currentMode !== "TREE"
       && (wasCoordinator || previousRepoCoordinator || currentMode === "REPO")) {
       // Fall back to AGENT LOG if saved mode would be empty (ERRORS/QUESTIONS with no content)
       const savedMode = PANE_MODES[this.savedModeIndex]!;
@@ -3470,32 +3499,18 @@ export class DashboardComponent implements Component {
 
     // Determine the effective key for change detection: the agent's fully
     // qualified id, so the same bare id in another repo is a change too.
-    if (newKey !== this.currentAgentKey) {
+    if (selectionChanged) {
       this.currentAgentKey = newKey;
       this.setTerminalTitle(isCoordinator ? "ib: coordinator" : (selected ? `ib: ${selected.id}` : "ib"));
       this.tmuxPane.resetForAgent();
       // Drafts are kept per agent, by full id.
-      this.inputField.switchAgent(newKey);
+      this.inputField.switchAgent(repoCoordinator ? null : newKey);
       this.coordinatorInputField.switchAgent(isCoordinator ? SYSTEM_PANE_KEY : null);
-      this.rightPane.resetTailLogs();
-      this.rightPane.promptContent = null;
-      this.rightPane.denialsContent = null;
-      this.rightPane.denialsCounts = null;
-      this.rightPane.denialsPolicy = REMOTE_DENIALS_POLICY;
-      this.rightPane.denialsError = null;
-      this.rightPane.loadedDenialsLog = null;
-      this.rightPane.denialsLoading = false;
-      this.rightPane.diffContent = null;
-      this.rightPane.diffLoading = false;
-      this.rightPane.statusContent = null;
-      this.rightPane.statusLoading = false;
-      this.rightPane.scrollOffset = 0;
-      this.rightPane.questionsSelectedIndex = 0;
       if (this.rightPane.filteredQuestions.length === 0) {
         this.setQuestionsFocused(false);
       }
       if (selected) loadAgentLog(this, selected);
-      if (recipient) loadAgentPrompt(this, recipient);
+      if (recipient && newKey) loadAgentPrompt(this, recipient, newKey);
 
       // "Git Status" stoplight (§11.4): drop the previous agent's answer so the
       // light goes grey (unknown) rather than showing a stale colour for the

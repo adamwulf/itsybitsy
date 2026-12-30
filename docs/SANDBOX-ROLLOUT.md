@@ -87,7 +87,7 @@ Merging source does not replace the installed binary or change a running process
 
 1. Install the reviewed candidate `ib` onto PATH and restart `ib watch` after the configuration preflight and pilot checks. Ensure lifecycle and proxy helpers resolve to the same candidate version.
 2. Run `ib sandbox refresh --all` in each registered repository. The command covers the current repository only. It re-derives policy from the current Markdown, updates sealed records as needed, and resumes agents with the refreshed policy. Running agents are paused before policy changes.
-3. Handle every reported failure and coordinator skip. Per-repository coordinators use their reset path (`ib resume <coordinator-id>` or dashboard R). Reset can also tear down their children, so schedule it before refreshing those children.
+3. Handle every reported failure and coordinator skip. For a repo coordinator with a saved session, run `ib sandbox refresh @<repo>/<coordinator-id>` to resume with the refreshed policy. Dashboard R and `ib resume` reset the coordinator to a fresh session, discard session grants and can tear down children. Schedule any needed reset before refreshing those children.
 4. Verify each live repository agent was launched by the candidate with its resolved kernel/native protection mode. A new value in Markdown or metadata is not proof that an old process changed.
 
 Restarting the global `@system` coordinator does not sandbox it in this version. Keep that exception visible while observing the repository-agent rollout; global coordinator confinement will require its own reviewed change and migration.

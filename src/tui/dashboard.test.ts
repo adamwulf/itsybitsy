@@ -1987,6 +1987,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     coord.meta.worktree = false;
     const worker = makeAgent("worker", sendRepoDir);
     const dir = runtimeNames.agentDir(sendRepoDir, coord.id);
+    await Bun.write(join(dir, "meta.json"), JSON.stringify(coord.meta));
     await Bun.write(join(dir, "agent.log"), '[2026-12-28 16:00:01] [PermissionRequest] Tool denied: Bash("make")');
     await Bun.write(join(dir, "prompt.txt"), "Coordinator instructions");
     await Bun.write(join(dir, "watchdog.log"), "Coordinator watchdog");
@@ -1995,11 +1996,12 @@ describe("DashboardComponent dialog and action handlers", () => {
     tmuxPollerSpawnCtx.set(() => makeSpawnResult(1));
     try {
       dashboard = makeDashboard();
+      const detected = [coord, worker];
       dashboard.watcher = {
-        lastDetectedAgents: [coord, worker], lastLiveTmuxSessions: new Set(), lastTmuxPanePids: new Map(),
+        lastDetectedAgents: detected, lastLiveTmuxSessions: new Set(), lastTmuxPanePids: new Map(),
         healthReports: new Map(), repoSync: new Map(), refresh: () => {},
       } as unknown as DashboardComponent["watcher"];
-      const refresh = () => dashboard.onUpdate([coord, worker], [makeFlatRepoHeader("app", sendRepoDir), makeFlatAgent(worker)], []);
+      const refresh = () => dashboard.onUpdate(detected, [makeFlatRepoHeader("app", sendRepoDir), makeFlatAgent(worker)], []);
       const screen = () => withTerminalSize(160, 30, () => stripAnsi(dashboard.render(160).join("\n")));
       refresh();
       dashboard.agentTree.selectByRepoPath(sendRepoDir);
@@ -2014,13 +2016,31 @@ describe("DashboardComponent dialog and action handlers", () => {
       expect(dashboard.selectedAgent).toBeNull();
       dashboard.handleInput("\x1b[Z");
       expect(dashboard.denialsFocused).toBe(true);
+      dashboard.handleInput(";");
+      expect(dashboard.rightPane.repoCoordinatorView.scrollBack).toBe(0);
+      dashboard.handleInput(" ");
+      expect(dashboard.rightPane.denials.selectedFor(localDenialsKey(coord))).toHaveLength(1);
+
+      // R can replace the conversation at exactly the same path. Even a
+      // matching denial must be selected again for the new session.
+      const replacement = { ...coord, meta: { ...coord.meta, session_id: crypto.randomUUID() } };
+      detected[0] = replacement;
+      await Bun.write(join(dir, "meta.json"), JSON.stringify(replacement.meta));
+      await Bun.write(join(dir, "prompt.txt"), "Replacement prompt");
+      dashboard.syncSelectedAgent();
+      expect(dashboard.rightPane.denialsContent).toBeNull();
+      expect(dashboard.rightPane.agentLogContent).toBeNull();
+      await waitFor(() => !dashboard.rightPane.denialsLoading && dashboard.rightPane.promptContent !== null);
+      expect(dashboard.rightPane.promptContent).toContain("Replacement prompt");
+      dashboard.handleInput("\r");
+      expect(dashboard.dialog).toBeNull();
       dashboard.handleInput(" ");
       dashboard.handleInput("\r");
       const confirm = assertDialog(dashboard.dialog, "confirm");
       expect(confirm.prompt).toContain("Approve for app");
       confirm.onYes();
       await dashboard.flushPendingActions();
-      expect(approve).toHaveBeenCalledWith(coord, [{ kind: "tool", pattern: "Bash(make)" }]);
+      expect(approve).toHaveBeenCalledWith(replacement, [{ kind: "tool", pattern: "Bash(make)" }]);
       dashboard.handleInput("p");
       expect(dashboard.currentMode).toBe("TREE");
       dashboard.handleInput("p");
@@ -7428,6 +7448,24 @@ describe("input field integration", () => {
       }
     });
 
+    test("returning from @system DENIALS keeps a worker's pending selection", () => {
+      const dashboard = denialsDashboard();
+      const agent = dashboard.selectedAgent!;
+      dashboard.handleInput(" ");
+      const pending = selectedDenials(dashboard);
+      expect(pending).toHaveLength(1);
+      dashboard.onUpdate([agent], [makeFlatSystemCoordinator(), makeFlatAgent(agent)], []);
+      dashboard.agentTree.selectSystemCoordinator();
+      dashboard.syncSelectedAgent();
+      dashboard.jumpToMode("DENIALS");
+      dashboard.rightPane.denialsContent = parseDenials([denial("ib watch", 1)]);
+      dashboard.rightPane.updateContent();
+      dashboard.focusManager.setFocus("agent-tree");
+      dashboard.handleInput("j");
+      expect(dashboard.currentMode).toBe("DENIALS");
+      expect(selectedDenials(dashboard)).toEqual(pending);
+    });
+
     test("after a switch to another agent, no key acts on the first one's selection", () => {
       const dashboard = denialsDashboard();
       const approve = spyOn(agentPermissions, "approveDenials").mockResolvedValue({ ok: true, exitCode: 0, stdout: "", stderr: "" });
@@ -8305,6 +8343,8 @@ describe("coordinator view mode toggling (n/p)", () => {
       expect(screen()).toContain("ib watch");
       expect(screen()).toContain("@system has no sandbox");
       expect(screen()).not.toContain("Coordinator tmux output");
+      dashboard.handleInput(";");
+      expect(dashboard.coordinatorPane.scrollBack).toBe(0);
       dashboard.handleInput("\x1b[Z");
       expect(dashboard.denialsFocused).toBe(true);
       for (const key of [" ", "\r"]) {

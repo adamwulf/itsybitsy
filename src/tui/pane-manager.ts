@@ -4,7 +4,7 @@
  */
 
 import type { Component } from "@mariozechner/pi-tui";
-import { truncateToWidth } from "@mariozechner/pi-tui";
+import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import type { InputFieldComponent } from "./input-field";
 import type { Agent, FlatEntry, PendingQuestion, DenialEntry, RemoteEntry, LogWindow } from "../agents";
 import type { RepoHealthReport } from "../health-check";
@@ -12,6 +12,7 @@ import { getResolvableWarnings } from "../health-check";
 import { readAgentLog, readAgentFileWindow, statAgentFileSize, statAgentLogSize, readAgentPrompt, parseDenials, resolveAgentIcon, readLogTail } from "../agents";
 import { join } from "node:path";
 import { getCoordinatorHome } from "../coordinator";
+import { suggestedAddress } from "../resolve-target";
 import { diffAgent, statusAgent } from "../ib-commands";
 import { approvalRefusal, readAgentPolicy } from "../agent-permissions";
 import { DEFAULT_MERGE_BASE, mergeBaseHashLabel } from "../merge-base";
@@ -843,10 +844,13 @@ export class RightPaneComponent implements Component {
 
     if (this.repoCoordinatorHasPolled && !this.repoCoordinatorOutput) {
       // Coordinator stopped
+      const { repoRegistryName, id } = this.repoCoordinatorAgent;
+      const resume = ` ib sandbox refresh ${suggestedAddress(`@${repoRegistryName}/${id}`)}`;
       const contentLines = [
         truncateToWidth(` ${YELLOW}Coordinator stopped${RESET}`, width, ""),
-        truncateToWidth(` ${DIM}Press R to resume${RESET}`, width, ""),
+        truncateToWidth(` ${DIM}R resets to a fresh session${RESET}`, width, ""),
       ];
+      if (contentHeight >= 3 && visibleWidth(resume) <= width) contentLines.push(`${DIM}${resume}${RESET}`);
       const padLines: string[] = [];
       const padCount = Math.max(0, contentHeight - contentLines.length);
       for (let i = 0; i < padCount; i++) padLines.push(" ");
@@ -1326,8 +1330,7 @@ export async function loadDenialsFrom(ctx: PaneCtx, reader: PaneReader, forceRef
   }
 }
 
-export async function loadAgentPrompt(ctx: PaneCtx, agent: Agent) {
-  const key = ctx.agentTree.agentKey(agent);
+export async function loadAgentPrompt(ctx: PaneCtx, agent: Agent, key = ctx.agentTree.agentKey(agent)) {
   const content = await readAgentPrompt(agent);
   if (ctx.currentAgentKey === key) {
     ctx.rightPane.promptContent = content;

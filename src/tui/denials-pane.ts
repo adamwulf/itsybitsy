@@ -7,6 +7,7 @@
  */
 import { approvalLabel, approvalRefused, covers, groupDenials, isApproved, mergedApprovals, widerPath, withApprovals, type AgentPolicy, type Approval, type DenialGroup, type DenialSection } from "../denial-groups";
 import type { Agent, DenialEntry } from "../agents";
+import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { BOLD, CYAN, DIM, GREEN, RESET, YELLOW } from "./colors";
 import { wordWrapLines, wrapLines } from "./wrap";
 
@@ -35,8 +36,14 @@ export type DenialsPolicy = { policy: AgentPolicy; refusal: null } | { policy: n
 /** A remote agent's: its policy is on its own machine. */
 export const REMOTE_DENIALS_POLICY: DenialsPolicy = { policy: null, refusal: "Approve a remote agent's denials on its own machine" };
 
-/** The key a local agent's selection is held under. */
-export const localDenialsKey = (agent: Agent): string => `${agent.repoPath}\0${agent.id}`;
+/** A coordinator reset reuses the directory and id, but its new conversation
+ * must never inherit pending approvals or cached log reads. */
+export function localDenialsKey({ repoPath, id, meta }: Agent): string {
+  const key = `${repoPath}\0${id}`;
+  return meta.agentType === REPO_COORDINATOR_TYPE
+    ? `${key}\0${meta.created_epoch}\0${meta.codex_session_id ?? meta.session_id}\0${meta.transcript?.sessionId ?? ""}`
+    : key;
+}
 
 /** Tells approvals apart; two labels can look the same. */
 const approvalKey = (approval: Approval): string => JSON.stringify(approval);

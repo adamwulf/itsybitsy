@@ -1112,7 +1112,8 @@ describe("REPO mode with coordinator", () => {
     const lines = rp.renderRepoCoordinatorSection(40, 10, false);
     const text = lines.map(stripAnsi).join("\n");
     expect(text).toContain("Coordinator stopped");
-    expect(text).toContain("Press R to resume");
+    expect(text).toContain("R resets to a fresh session");
+    expect(text).toContain("ib sandbox refresh @");
   });
 
   test("renderRepoCoordinatorSection shows loading when not yet polled", () => {

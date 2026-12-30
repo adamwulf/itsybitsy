@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { Agent } from "./agents";
 import { agentsDir } from "./runtime-names";
 import { makeAgent } from "./test-utils";
+import { refreshAgentSandbox } from "./ib-commands";
 import { REGULAR_AGENT_DEFAULT_ALLOW, REGULAR_AGENT_DEFAULT_DENY } from "./settings-builder";
 import { agentSettingsLocalPath, approveDenials, grantAgentPermission, INVALID_PERMISSION_ENTRY, readAgentPolicy, setAgentSpawnCapability } from "./agent-permissions";
 
@@ -53,15 +54,32 @@ test("setAgentSpawnCapability writes the override and the in-memory record, or f
   expect(agent.meta.canSpawnChildren).toBe(true);
 });
 
-test("approveDenials refuses an archived agent and a coordinator before it changes anything", async () => {
+test("approveDenials refuses archived agents and both representations of the system coordinator", async () => {
   const approvals = [{ kind: "tool", pattern: "Bash(git push:*)" }] as const;
   const archived = { ...agent, archived: true } as Agent;
   expect(await approveDenials(archived, approvals)).toMatchObject({ ok: false, stderr: "The agent is archived" });
-  const coordinator = makeAgent({ id: "coordinator", repoPath: repo, meta: { agentType: "repo-coordinator" } as Agent["meta"] });
-  const refused = await approveDenials(coordinator, approvals);
-  expect(refused).toMatchObject({ ok: false });
-  expect(refused.stderr).toContain("coordinator");
-  for (const each of [archived, coordinator]) expect(await Bun.file(agentSettingsLocalPath(each)).exists()).toBe(false);
+  for (const system of [
+    { ...agent, meta: { ...agent.meta, agentType: "system-coordinator" } },
+    makeAgent({ id: "ib-coordinator", repoPath: repo, meta: { ...agent.meta, id: "ib-coordinator", tmux_session: "ib-coordinator" } }),
+  ]) {
+    await Bun.write(join(agentsDir(repo), system.id, "meta.json"), JSON.stringify(system.meta));
+    const refused = await approveDenials(system, approvals);
+    expect(refused.ok).toBe(false);
+    expect(refused.stderr).toContain("system coordinator");
+    expect((await refreshAgentSandbox(system)).stderr).toContain("system coordinator");
+    expect(await Bun.file(agentSettingsLocalPath(system)).exists()).toBe(false);
+  }
+  expect(await Bun.file(agentSettingsLocalPath(archived)).exists()).toBe(false);
+});
+
+test("approvals for a repo coordinator cannot follow an R reset to its replacement", async () => {
+  const selected = makeAgent({ id: "coord", repoPath: repo });
+  Object.assign(selected.meta, { agentType: "repo-coordinator", worktree: false });
+  const replacement = { ...selected.meta, session_id: crypto.randomUUID() };
+  await Bun.write(join(agentsDir(repo), selected.id, "meta.json"), JSON.stringify(replacement));
+  const result = await approveDenials(selected, [{ kind: "tool", pattern: "mcp__test__inspect" }]);
+  expect(result.stderr).toContain("session changed");
+  expect(await Bun.file(agentSettingsLocalPath(selected)).exists()).toBe(false);
 });
 
 test("approveDenials changes nothing for an agent that is gone", async () => {

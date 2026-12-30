@@ -8,12 +8,12 @@ import { join } from "node:path";
 import { metadataCliOrClaude } from "./agent-cli";
 import { agentStorageDir, agentWorktreePath, readAgentMeta, type Agent } from "./agents";
 import { loadAgentType } from "./agent-types";
-import { isCoordinatorType, REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
+import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { approvalLabel, type AgentPolicy, type Approval } from "./denial-groups";
 import { loadAgyEffectivePermissions } from "./hooks/agy-pre-tool-use";
 import { loadCodexEffectivePermissions } from "./hooks/codex-pre-tool-use";
 import { buildAgentAccessTable } from "./hooks/paths-table";
-import { refreshAgentSandbox, sealAgentRecord, sendMessage, writeMetaJsonAtomic, type IbCommandResult } from "./ib-commands";
+import { refreshAgentSandbox, sandboxRefreshRefusal, sealAgentRecord, sendMessage, writeMetaJsonAtomic, type IbCommandResult } from "./ib-commands";
 import { suggestedAddress } from "./resolve-target";
 import * as runtimeNames from "./runtime-names";
 import { canonicalizeSandboxPath, metaKernelSandboxed } from "./sandbox";
@@ -189,9 +189,9 @@ export async function setAgentSpawnCapability(agent: Agent, next: boolean): Prom
 async function readToolLists(agent: Agent, agentDir: string): Promise<{ allow: string[]; deny: string[] }> {
   const cli = metadataCliOrClaude(agent.meta.model);
   const { agentType } = agent.meta;
-  const worktreePath = join(agentDir, "repo");
+  const worktreePath = agentWorktreePath(agent);
   if (cli === "agy") return loadAgyEffectivePermissions(agentType, worktreePath);
-  if (cli !== "claude") return loadCodexEffectivePermissions({ agentDir, agentType, worktreePath }, false);
+  if (cli !== "claude") return loadCodexEffectivePermissions({ agentDir, agentType, worktreePath }, agentType === REPO_COORDINATOR_TYPE);
   const settings = await Bun.file(agentSettingsLocalPath(agent)).json().catch(() => null) as
     { permissions?: { allow?: unknown; deny?: unknown } } | null;
   const list = (value: unknown): string[] => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
@@ -199,18 +199,19 @@ async function readToolLists(agent: Agent, agentDir: string): Promise<{ allow: s
 }
 
 /**
- * The policy a local agent (not a coordinator) runs under now, read fresh from
+ * The policy a local repository agent runs under now, read fresh from
  * its files: the DENIALS pane tells approved rows from denied ones by it.
  */
 export async function readAgentPolicy(agent: Agent): Promise<AgentPolicy> {
   const agentDir = agentStorageDir(agent);
   const meta = (await readAgentMeta(agentDir)).meta ?? agent.meta;
+  const current = { ...agent, meta };
   const access = await buildAgentAccessTable({
     meta: meta as unknown as Record<string, unknown>,
-    agentDir, worktreePath: agentWorktreePath(agent), agentsDir: runtimeNames.agentsDir(agent.repoPath), rootRepo: agent.repoPath,
+    agentDir, worktreePath: agentWorktreePath(current), agentsDir: runtimeNames.agentsDir(agent.repoPath), rootRepo: agent.repoPath,
     kernelSandboxed: false,
   });
-  const { allow, deny } = await readToolLists({ ...agent, meta }, agentDir);
+  const { allow, deny } = await readToolLists(current, agentDir);
   return {
     allow,
     deny,
@@ -224,9 +225,7 @@ export async function readAgentPolicy(agent: Agent): Promise<AgentPolicy> {
 
 /** Why an agent's denials cannot be approved from the DENIALS pane, or null. */
 export function approvalRefusal(agent: Agent): string | null {
-  if (agent.archived) return "The agent is archived";
-  if (isCoordinatorType(agent.meta.agentType)) return "A coordinator's permissions come from its type file: edit it, then reset the coordinator with R";
-  return null;
+  return sandboxRefreshRefusal(agent);
 }
 
 /**
@@ -242,13 +241,31 @@ export async function approveDenials(agent: Agent, approvals: readonly Approval[
   const agentDir = agentStorageDir(agent);
   const { meta } = await readAgentMeta(agentDir);
   if (!meta) return failed(`Agent '${agent.id}' not found`);
-  for (const approval of approvals) {
-    if (approval.kind !== "tool") continue;
-    const result = await addPermissionToSettings(agentSettingsLocalPath(agent), approval.pattern);
-    if (!result.added && result.reason === "error") return failed(`Could not approve ${approvalLabel(approval)}: ${result.message}`);
+  const current = { ...agent, meta };
+  const currentRefusal = approvalRefusal(current);
+  if (currentRefusal) return failed(currentRefusal);
+  // R replaces the coordinator under the same id. Don't grant a replacement
+  // session permissions the user selected for the previous one.
+  const coordinator = meta.agentType === REPO_COORDINATOR_TYPE;
+  if ((coordinator || agent.meta.agentType === REPO_COORDINATOR_TYPE) &&
+      (agent.meta.agentType !== meta.agentType || agent.meta.session_id !== meta.session_id || agent.meta.codex_session_id !== meta.codex_session_id)) {
+    return failed("The repo coordinator session changed. Reload its denials and try again.");
+  }
+  const tools = approvals.filter(a => a.kind === "tool");
+  const savedTools = new Set<string>();
+  const saveTools = async () => {
+    for (const approval of tools) {
+      const result = await addPermissionToSettings(agentSettingsLocalPath(current), approval.pattern);
+      if (!result.added && result.reason === "error") throw new Error(`Could not approve ${approvalLabel(approval)}: ${result.message}`);
+      savedTools.add(approval.pattern);
+    }
+  };
+  if (!coordinator) {
+    try { await saveTools(); } catch (err) { return failed(err instanceof Error ? err.message : String(err)); }
   }
   const paths = (op: "read" | "write") => approvals.flatMap(a => a.kind === "path" && a.op === op ? [a.path] : []);
-  const result = await refreshAgentSandbox({ ...agent, meta }, {
+  const result = await refreshAgentSandbox(current, {
+    saveCoordinatorTools: coordinator && tools.length ? saveTools : undefined,
     grants: { allowRead: paths("read"), allowWrite: paths("write"), domains: approvals.flatMap(a => a.kind === "domain" ? [a.domain] : []) },
     resumeNotice: `Your sandbox permissions have been updated. The user approved: ${approvals.map(approvalLabel).join(", ")}. You may retry what was denied.`,
     // Such as a full disk after the grants were saved: say what was saved then too.
@@ -256,7 +273,7 @@ export async function approveDenials(agent: Agent, approvals: readonly Approval[
   if (result.ok) return result;
   // A refresh saves the grants before it resumes the agent.
   const stored = (await readAgentMeta(agentDir)).meta?.grants;
-  const saved = approvals.filter(approval => approval.kind === "tool" ||
+  const saved = approvals.filter(approval => approval.kind === "tool" ? savedTools.has(approval.pattern) :
     (approval.kind === "domain" ? stored?.domains : approval.op === "read" ? stored?.allowRead : stored?.allowWrite)
       ?.includes(approval.kind === "domain" ? approval.domain : approval.path));
   if (saved.length === 0) return result;

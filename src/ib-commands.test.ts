@@ -10729,15 +10729,119 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     }
   });
 
-  test("sandbox refresh refuses a coordinator and points at the reset path", async () => {
-    const id = "refresh-coord";
+  test.each(["claude:sonnet", "codex:gpt-5.4-mini", "lmstudio:qwen/qwen4"])("DENIALS and targeted refresh resume the same %s repo coordinator", async model => {
+    const id = basename(tempDir);
     const agentDir = join(agentsDir, id);
-    await mkdir(agentDir, { recursive: true });
-    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, state: "running", agentType: "repo-coordinator" }, null, 2));
-    const result = await refreshAgentSandbox(makeAgent(id, tempDir, "running", { agentType: "repo-coordinator" }));
-    expect(result.ok).toBe(false);
-    expect(result.stderr).toContain("is a coordinator");
-    expect(result.stderr).toContain("reset");
+    const metaFile = Bun.file(join(agentDir, "meta.json"));
+    const settings = Bun.file(join(agentDir, ".claude", "settings.local.json"));
+    const shared = Bun.file(join(tempDir, ".claude", "settings.local.json"));
+    await Bun.write(shared, '{"permissions":{"allow":["SharedOnly"]}}');
+    await writeSandboxType("_non_coordinator", { deny: ["**/worker-only"] });
+    await writeSandboxType("repo-coordinator", { deny: ["**/coord-only"] });
+    const claude = model.startsWith("claude:");
+    const session = crypto.randomUUID();
+    const agent = makeAgent(id, tempDir, "running", {
+      model, agentType: "repo-coordinator", worktree: false, claude_pid: "",
+      ...(claude ? { session_id: session } : { codex_session_id: session }),
+      sandbox: { enabled: false, rawAllow: [], domains: [] },
+      paths: { allowRead: [], allowWrite: [], deny: [] },
+    });
+    await Bun.write(metaFile, JSON.stringify(agent.meta));
+    const { agentOutboxDir, enqueueOutbox, readOutbox } = await import("./outbox");
+    const queue = agentOutboxDir(agent);
+    const scheduled = await enqueueOutbox(queue, { message: "later", fromAgent: "", raw: false, deliverAtMs: Date.now() + 3600000 });
+    const pause = mock(async () => ({ ok: true, exitCode: 0, stdout: "", stderr: "" }));
+    setSandboxRefreshPauseForTesting(pause);
+    setSandboxPortAllocatorForTesting(() => 43121);
+    setSandboxPortCheckForTesting(() => {});
+    setSendSpawnRunner(() => makeSpawnResult("", 0));
+    lmStudioSpawnCtx.set(command => ({
+      stdout: Response.json(command.at(-1)?.endsWith("/api/v1/models")
+        ? { models: [{ loaded_instances: [{ id: "qwen/qwen4", config: { context_length: 8192 } }] }] }
+        : { data: [{ id: "qwen/qwen4" }] }).body!,
+      exited: Promise.resolve(0),
+    }));
+    const pattern = "mcp__test__inspect";
+    const path = canonicalizeSandboxPath("/opt/coordinator-read");
+    try {
+      for (const initial of [true, false]) {
+        const runner = sandboxResumeRunner();
+        const pane = repoCodexPane(agentDir, (cmd, opts) => {
+          if (cmd[0] === "which" && cmd[1] === "codex") return makeSpawnResult("/opt/test/bin/codex", 0);
+          if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult("codex-cli 0.174.0", 0);
+          if (cmd.includes("app-server")) return mockCoordinatorCodexConfig(cmd, opts!.cwd!);
+          return runner(cmd);
+        });
+        setNukeResumeSpawnRunner(claude ? runner : pane.runner);
+        const result = initial ? await approveDenials(agent, [
+          { kind: "tool", pattern }, { kind: "path", path, op: "read" }, { kind: "domain", domain: "approved.example" },
+        ]) : await refreshAgentSandbox(makeAgent(id, tempDir, "stopped", await metaFile.json()));
+        expect(result.ok, result.stderr).toBe(true);
+        const meta = await metaFile.json();
+        expect(meta.model).toBe(model);
+        expect(claude ? meta.session_id : meta.codex_session_id).toBe(session);
+        expect(meta.paths.allowRead).toContain(path);
+        expect(meta.paths.deny).toContain("**/.env");
+        expect(meta.paths.deny).toContain("**/coord-only");
+        expect(meta.paths.deny).not.toContain("**/worker-only");
+        expect(meta.sandbox.domains).toContain("approved.example");
+        expect((await readSealRecord("abcd1234", id))!.inputs.grants).toEqual(meta.grants);
+        expect(await readOutbox(queue)).toContainEqual(scheduled);
+        expect(await shared.text()).toBe('{"permissions":{"allow":["SharedOnly"]}}');
+        expect(existsSync(join(agentDir, "repo"))).toBe(false);
+        const resume = await Bun.file(join(agentDir, "resume.sh")).text();
+        expect(resume).toContain(session);
+        expect(resume).toContain("sandbox-exec");
+        if (claude) {
+          expect(resume).toContain("--settings");
+          expect(JSON.stringify((await settings.json()).hooks)).toContain("hook-check-path");
+        } else {
+          expect(meta.repo_codex_startup).toMatchObject({ phase: "ready", sessionId: session });
+          if (initial) expect(pane.submitted[1]).toContain(pattern);
+        }
+        const policy = await readAgentPolicy(agent);
+        expect(policy.allow).toContain(pattern);
+        expect(policy.allow).not.toContain("SharedOnly");
+        expect(policy.deny).toContain("Write");
+        if (!claude) expect(policy.deny).toContain("apply_patch");
+      }
+      expect(pause).toHaveBeenCalledTimes(1);
+    } finally {
+      setSandboxRefreshPauseForTesting(null);
+      resetSendSpawnRunner();
+      lmStudioSpawnCtx.reset();
+    }
+  });
+
+  test("coordinator approval checks the session and seal before granting tools or pausing", async () => {
+    const id = basename(tempDir);
+    const agentDir = join(agentsDir, id);
+    const agent = makeAgent(id, tempDir, "running", {
+      model: "codex:gpt-5", agentType: "repo-coordinator", worktree: false,
+      sandbox: { enabled: true, rawAllow: [], domains: [] }, paths: { allowRead: [], allowWrite: [], deny: [] },
+    });
+    const pause = mock(async () => ({ ok: false, exitCode: 1, stdout: "", stderr: "unexpected pause" }));
+    setSandboxRefreshPauseForTesting(pause);
+    try {
+      await sealAgentRecord(tempDir, id, { ...agent.meta }, agentDir);
+      const expectRefusal = async (reason: string) => {
+        const before = JSON.stringify(agent.meta);
+        await Bun.write(join(agentDir, "meta.json"), before);
+        const result = await approveDenials(agent, [{ kind: "tool", pattern: "mcp__test__inspect" }]);
+        expect(result.ok).toBe(false);
+        expect(result.stderr).toContain(reason);
+        expect(result.stderr).not.toContain("saved");
+        expect(await Bun.file(join(agentDir, "meta.json")).text()).toBe(before);
+        expect(existsSync(join(agentDir, ".claude"))).toBe(false);
+      };
+      await expectRefusal("codex_session_id");
+      agent.meta.codex_session_id = crypto.randomUUID();
+      agent.meta.sandbox!.enabled = false;
+      await expectRefusal("sealed record");
+      expect(pause).not.toHaveBeenCalled();
+    } finally {
+      setSandboxRefreshPauseForTesting(null);
+    }
   });
 
   test("sandbox refresh refuses when the agent-type file is missing (names the type)", async () => {

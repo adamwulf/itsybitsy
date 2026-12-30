@@ -3317,7 +3317,12 @@ export async function refreshAgentSandbox(
       const probe = await probeTmuxSession(meta.tmux_session);
       if (probe.status !== "missing") {
         const reason = probe.status === "live" ? "has a live tmux session" : `could not be confirmed stopped: ${probe.error}`;
-        return { ok: false, exitCode: 1, stdout: "", stderr: `Repo coordinator '${agent.id}' ${reason}. Reload it and try again.` };
+        // A missing server or socket changes the advice only. Neither proves
+        // that the session is absent on the coordinator's tmux server.
+        const noServer = probe.status === "unknown" &&
+          /^(?:no server running on .+|error connecting to .+ \(No such file or directory\))$/.test(probe.error);
+        const advice = noServer ? "Start ib watch or a tmux session on the same server, then retry." : "Reload it and try again.";
+        return { ok: false, exitCode: 1, stdout: "", stderr: `Repo coordinator '${agent.id}' ${reason}. ${advice}` };
       }
     }
   }

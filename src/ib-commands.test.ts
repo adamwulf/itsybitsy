@@ -10974,7 +10974,12 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     }
   });
 
-  test.each(["live", "unknown"])("stopped coordinator refresh refuses tmux status %s before any grants", async status => {
+  test.each([
+    { status: "live", error: "" },
+    { status: "unknown", error: "permission denied" },
+    { status: "no server", error: "no server running on /tmp/tmux-501/default" },
+    { status: "no socket", error: "error connecting to /tmp/tmux-501/default (No such file or directory)" },
+  ])("stopped coordinator refresh refuses tmux status $status before any grants", async ({ status, error }) => {
     const id = basename(tempDir);
     const agentDir = join(agentsDir, id);
     const agent = makeAgent(id, tempDir, "stopped", { agentType: "repo-coordinator", worktree: false });
@@ -10983,15 +10988,23 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     const probes: string[][] = [];
     tmuxPollerSpawnCtx.set(cmd => {
       probes.push(cmd);
-      return status === "live" ? makeSpawnResult("", 0) : makeSpawnResultWithStderr("", "permission denied", 1);
+      return status === "live" ? makeSpawnResult("", 0) : makeSpawnResultWithStderr("", error, 1);
     });
     try {
       const expected = status === "live" ? "live tmux session" : "could not be confirmed stopped";
-      expect((await refreshAgentSandbox(agent)).stderr).toContain(expected);
+      const refresh = await refreshAgentSandbox(agent);
+      expect(refresh.ok).toBe(false);
+      expect(refresh.stderr).toContain(expected);
+      if (status === "no server" || status === "no socket") {
+        expect(refresh.stderr).toContain(error);
+        expect(refresh.stderr).toContain("Start ib watch or a tmux session on the same server, then retry.");
+      } else {
+        expect(refresh.stderr).not.toContain("Start ib watch");
+      }
       const result = await approveDenials(agent, [
         { kind: "domain", domain: "unsafe.example" }, { kind: "tool", pattern: "mcp__test__inspect" },
       ]);
-      expect(result.stderr).toContain(expected);
+      expect(result.stderr).toBe(refresh.stderr);
       expect(probes).toEqual(Array(2).fill(["tmux", "has-session", "-t", `=${agent.meta.tmux_session}:`]));
       expect(await Bun.file(join(agentDir, "meta.json")).text()).toBe(original);
       expect(await readSealRecord("abcd1234", id)).toBeNull();

@@ -65,15 +65,15 @@ gate: exec 9>&-; exec sandbox-exec -f <sealed profile> … CLI
   or a watchdog, so none of them can stop it.
 - **The stream helper does not change.** The daemon is the only writer of its
   lifeline pipe; when the daemon dies, the helper reads EOF and ends the stream.
-- **Static predicate**: `(processImagePath == "/kernel" AND eventMessage
-  CONTAINS "ib-agent:") OR (processImagePath == "/usr/bin/logger" AND
-  eventMessage CONTAINS "IBSandboxReady-<nonce>")`, where `<nonce>` is random
-  per daemon. Only tagged reports and our readiness markers reach the daemon
-  (the other sandbox denials of the host do not), and the stream never restarts
-  to add a launch. The predicate names no tag. The sender comes first so that
-  the message text of other processes is never searched (§8). It does not use
-  `subsystem` or `category`: both were empty on the reports captured on
-  2026-10-06 (`docs/sandbox-denial-probe-evidence.md` §14).
+- **Static predicate**: `(subsystem == "com.apple.sandbox.reporting" AND
+  category == "violation" AND eventMessage CONTAINS "ib-agent:") OR
+  (processImagePath == "/usr/bin/logger" AND eventMessage CONTAINS
+  "IBSandboxReady-<nonce>")`, where `<nonce>` is random per daemon. Only tagged
+  reports and our readiness markers reach the daemon (the other sandbox denials
+  of the host do not), and the stream never restarts to add a launch. The
+  predicate names no tag. The exact matches come first so that the message text
+  of other events is never searched. It needs a macOS that sets `subsystem` and
+  `category` on kernel denials (§8).
 
 **Daemon state**, `~/.itsybitsy/sealed/sandbox-collector/` (mode 0700):
 
@@ -377,20 +377,23 @@ where the old predicate delivered 4,290.
 The `log stream` cost depends on the host's total log traffic and on what the
 predicate tests first. The predicates used until 2026-12-29 searched the message
 text of every event, so they all cost about the same: three of them measured
-side by side used 19.7%, 18.1% and 17.3%. The current predicate compares the
-sender's path first and searches the text of kernel and `logger` events only.
-Measured side by side on 2026-12-29 (macOS 27.4, 20 s, one core):
+side by side used 19.7%, 18.1% and 17.3%. The current predicate makes exact
+matches first and searches the text of sandbox violations and `logger` events
+only. Measured side by side on 2026-12-29 (macOS 27.4, 60 s, one core):
 
 | Predicate | `log` CPU | Test denials received | Marker received |
 |---|---|---|---|
-| text search on every event (before) | 11.0% | 5 of 5 | yes |
-| sender path, then text (current) | **1.1%** | 5 of 5 | yes |
-| `subsystem` and `category`, then text | 0.7% | 5 of 5 | yes |
+| text search on every event (before) | 35.5% | 5 of 5 | yes |
+| `processImagePath == "/kernel"`, then text | 0.7% | 5 of 5 | yes |
+| `subsystem` and `category`, then text (current) | **0.3%** | 5 of 5 | yes |
 
-The third one is not used: these fields were set on this macOS
-(`com.apple.sandbox.reporting`, `violation`) but empty on 2026-10-06, where it
-would have dropped every report. The parser already requires the `/kernel` path,
-so the current predicate drops no report that the parser would accept.
+**Requirement:** the kernel must set `subsystem` and `category` on its denials.
+macOS 27.4 does (checked on file-read denials only); on Darwin 27.2 both were
+empty (`docs/sandbox-denial-probe-evidence.md` §14), and this predicate would
+drop every report there without an error, while the readiness marker still
+arrives. If denials stop after a macOS update, check these fields first. The
+fallback is the `/kernel` row: the parser requires that path anyway, so it drops
+no report that the parser would accept.
 
 `diagnosticd` was not measured. It may still receive every event of the host
 while any stream is open, whatever the predicate.

@@ -368,12 +368,13 @@ export async function serveSandboxCollector(opts: ServeOptions = {}): Promise<nu
   try {
     reader = (opts.openProcessReader ?? openSandboxProcessReader)();
     // Only tagged kernel reports (and our markers) leave diagnosticd: the
-    // daemon never sees the rest of the host's sandbox denials. The sender
-    // comes first: `log` tests every event on the host, simulators included,
-    // and a path comparison is much cheaper than searching the message text.
-    // Both paths are ones the pump requires anyway. Do not match on subsystem
-    // or category: the kernel left them empty on some macOS builds.
-    const predicate = `(processImagePath == "/kernel" AND eventMessage CONTAINS "ib-agent:") OR ` +
+    // daemon never sees the rest of the host's sandbox denials. The exact
+    // matches come first: `log` tests every event on the host, simulators
+    // included, and searching the message text of each one is expensive.
+    // The kernel left subsystem and category empty on Darwin 27.2. If denials
+    // stop arriving after a macOS update, check those two fields first;
+    // `processImagePath == "/kernel"` is the fallback (docs §8).
+    const predicate = `(subsystem == "com.apple.sandbox.reporting" AND category == "violation" AND eventMessage CONTAINS "ib-agent:") OR ` +
       `(processImagePath == "/usr/bin/logger" AND eventMessage CONTAINS "${markerPrefix}")`;
     stream = opts.spawnStream?.(predicate) ?? Bun.spawn(["ib", "sandbox-log-stream", "--predicate", predicate],
       { stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: true });

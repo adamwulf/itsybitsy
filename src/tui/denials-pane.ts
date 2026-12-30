@@ -174,6 +174,14 @@ export class DenialsPane {
     return mergedApprovals([...this.selections.get(agentKey)?.values() ?? []]);
   }
 
+  /** A widened pattern can represent multiple calls. Recheck each actual
+   * selection against the coordinator's latest denies at confirmation. */
+  selectedTools(agentKey: string) {
+    if (agentKey !== this.agentKey) return [];
+    return this.groups.flatMap(group =>
+      group.subject.kind === "tool" && this.selection.has(group.key) ? [group.subject] : []);
+  }
+
   /** Drop approvals that were made from an agent's selection, whichever agent shows now. */
   deselect(agentKey: string, approvals: readonly Approval[]): void {
     const selection = this.selections.get(agentKey);

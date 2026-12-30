@@ -240,7 +240,7 @@ function makeMockCtx(overrides?: {
     rightPane: {
       mode: overrides?.mode ?? "AGENT LOG",
       agent: null,
-      denials: { cycle: () => null, refusal: null, selectedFor: () => [], deselect: () => {}, applying: new Set<string>() },
+      denials: { cycle: () => null, refusal: null, selectedFor: () => [], selectedTools: () => [], deselect: () => {}, applying: new Set<string>() },
       moveDenialCursor: () => {},
       repoCoordinatorAgent: null,
       filteredQuestions: overrides?.questions ?? [],
@@ -1429,7 +1429,7 @@ describe("handleHelp", () => {
       row("b", "add permission / toggle sub-agent spawning (Tab)"),
       row("m", "merge"),
       row("x / !", "retire / nuke (all if none selected)"),
-      row("R", "resume"),
+      row("R", "resume agent / reset repo coordinator (loses grants)"),
       row("P", "pause"),
       row("M", "move to another machine"),
       row("r", "reassign"),

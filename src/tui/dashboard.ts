@@ -3448,6 +3448,7 @@ export class DashboardComponent implements Component {
     // setMode synchronously binds loaded denials to the current selection.
     // Drop old content first so it cannot prune another session’s selections.
     if (selectionChanged) {
+      this.rightPane.denials.clear();
       this.rightPane.resetTailLogs();
       this.rightPane.promptContent = null;
       this.rightPane.denialsContent = null;
@@ -4594,8 +4595,9 @@ export class DashboardComponent implements Component {
 
   /** DENIALS is on screen and focused: j/k move in its list, Space selects and Enter confirms. */
   get denialsFocused(): boolean {
-    return this.rightPane.mode === "DENIALS" && this.rightPaneVisible
-      && this.focus === (this.rightPane.systemCoordinatorSelected ? "coordinator" : "right-pane");
+    const pane = this.rightPane;
+    return pane.mode === "DENIALS" && this.rightPaneVisible && pane.hasDenialsTarget
+      && this.focus === (pane.systemCoordinatorSelected ? "coordinator" : "right-pane");
   }
 
   /** `J` / `K` in a focused DENIALS: its last or first row. */

@@ -2346,7 +2346,7 @@ Per-repo coordinators are **not rendered as rows in the agent tree** — `flatte
   ⚙ agent-c9d0e1f2   complete  1h
 ```
 
-When a repo header is selected, the dashboard locates the per-repo coordinator (`watcher.lastAgents.find(a => a.repoPath === ... && a.meta.agentType === REPO_COORDINATOR_TYPE)`) and wires it up: the pane mode auto-switches to REPO (§8.11, §8.13), and the main area renders at full main width (`mainWidth`, the same width the system coordinator uses — see §13.8). The repo info summary occupies the top portion and the per-repo coordinator's tmux output occupies the bottom portion of the full main area. Choosing an agent restores its previous pane mode. Choosing the system coordinator opens its full-width TMUX view. The per-repo coordinator's tmux session is sized to `mainWidth`, matching the system coordinator's width — it is not a right-pane-scoped view.
+On a repo header the dashboard finds the repo coordinator by path and type in `watcher.lastDetectedAgents`. REPO (§8.11, §8.13) shows the repo summary above the coordinator's terminal. Both use the full main width. The tmux window stays at its pinned width and the capture reflows for display (§13.8). Cycling to another pane keeps it visible across watcher updates. Choosing an agent restores its previous pane mode. Choosing the system coordinator opens its full-width TMUX view.
 
 #### 12.2.6 Session Start Context
 
@@ -2491,7 +2491,7 @@ The coordinator system touches many modules. This section catalogs the current i
 | `src/watchdog.ts` | **Not yet modified** | Does NOT have coordinator-specific behavior. Treats coordinators identically to regular agents. See §12.2.7. |
 | `src/tui/dashboard.ts` | **Implemented** | Full-width coordinator pane cycling, coordinator lifecycle on startup/shutdown, coordinator restart on `R`, input field routing, per-repo coordinator pausing on exit. |
 | `src/tui/agent-tree.ts` | **Implemented** | System coordinator as first entry with `◆` icon. Per-repo coordinators are not rendered as tree rows — they are surfaced via the repo header (REPO mode, §8.11, §12.2.5). |
-| `src/tui/agent-actions.ts` | **Implemented** | `R` on repo header spawns or resumes per-repo coordinator via `checkCoordinatorExists()`. |
+| `src/tui/agent-actions.ts` | **Implemented** | `R` on a repo header starts a fresh coordinator, discarding any previous session grants. DENIALS uses targeted refresh to resume the saved conversation. |
 | `src/tui/focus.ts` | **Implemented** | Coordinator focus order: `agent-tree` → `info` → `coordinator`. |
 | `src/tui/pane-manager.ts` | **Implemented** | Full-width view when system coordinator is selected. Per-repo coordinator REPO mode with split pane. |
 | `src/watcher.ts` | **No changes needed** | Per-repo coordinators are regular agents detected by fs.watch. System coordinator state polled via `getCoordinatorInfo()`. |

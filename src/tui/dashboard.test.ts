@@ -2040,7 +2040,8 @@ describe("DashboardComponent dialog and action handlers", () => {
       expect(confirm.prompt).toContain("Approve for app");
       confirm.onYes();
       await dashboard.flushPendingActions();
-      expect(approve).toHaveBeenCalledWith(replacement, [{ kind: "tool", pattern: "Bash(make)" }]);
+      expect(approve).toHaveBeenCalledWith(replacement, [{ kind: "tool", pattern: "Bash(make)" }],
+        [{ kind: "tool", tool: "Bash", invoked: "Bash", command: "make" }]);
       dashboard.handleInput("p");
       expect(dashboard.currentMode).toBe("TREE");
       dashboard.handleInput("p");
@@ -7446,6 +7447,22 @@ describe("input field integration", () => {
       } finally {
         resetUserHome();
       }
+    });
+
+    test("an empty repo header cannot widen a hidden denial", () => {
+      const dashboard = denialsDashboard();
+      const agent = dashboard.selectedAgent!;
+      dashboard.handleInput(" ");
+      const key = localDenialsKey(agent);
+      const pending = dashboard.rightPane.denials.selectedFor(key);
+      dashboard.onUpdate([agent], [makeFlatRepoHeader("other", "/repos/other"), makeFlatAgent(agent)], []);
+      dashboard.agentTree.selectByRepoPath("/repos/other");
+      dashboard.syncSelectedAgent();
+      dashboard.jumpToMode("DENIALS");
+      dashboard.focusManager.setFocus("right-pane");
+      expect(dashboard.denialsFocused).toBe(false);
+      dashboard.handleInput(" ");
+      expect(dashboard.rightPane.denials.selectedFor(key)).toEqual(pending);
     });
 
     test("returning from @system DENIALS keeps a worker's pending selection", () => {

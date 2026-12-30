@@ -402,6 +402,11 @@ export class RightPaneComponent implements Component {
   /** The coordinator agent for the selected repo (if any) */
   repoCoordinatorAgent: Agent | null = null;
   systemCoordinatorSelected = false;
+
+  get hasDenialsTarget(): boolean {
+    return !!(this.agent || this.repoCoordinatorAgent || this.remoteAgent || this.systemCoordinatorSelected);
+  }
+
   /** Input field for sending messages to the per-repo coordinator */
   repoCoordinatorInputField: InputFieldComponent | null = null;
   /** Whether the per-repo coordinator panel is focused */
@@ -643,7 +648,7 @@ export class RightPaneComponent implements Component {
     }
 
     // A local or a remote agent: the agent modes draw either one with the same code (plan Phase 8).
-    const hasAgent = local !== null || this.remoteAgent !== null || this.systemCoordinatorSelected;
+    const hasAgent = this.hasDenialsTarget;
     switch (this.mode) {
       case "AGENT LOG":
       case "WATCHDOG LOG":
@@ -850,7 +855,9 @@ export class RightPaneComponent implements Component {
         truncateToWidth(` ${YELLOW}Coordinator stopped${RESET}`, width, ""),
         truncateToWidth(` ${DIM}R resets to a fresh session${RESET}`, width, ""),
       ];
-      if (contentHeight >= 3 && visibleWidth(resume) <= width) contentLines.push(`${DIM}${resume}${RESET}`);
+      if (!approvalRefusal(this.repoCoordinatorAgent) && contentHeight >= 3 && visibleWidth(resume) <= width) {
+        contentLines.push(`${DIM}${resume}${RESET}`);
+      }
       const padLines: string[] = [];
       const padCount = Math.max(0, contentHeight - contentLines.length);
       for (let i = 0; i < padCount; i++) padLines.push(" ");
@@ -896,7 +903,7 @@ export class RightPaneComponent implements Component {
 
   private denialsView(width: number): DenialsView {
     const entries = this.denialsContent;
-    if (!entries || (!this.agent && !this.repoCoordinatorAgent && !this.remoteAgent && !this.systemCoordinatorSelected)) {
+    if (!entries || !this.hasDenialsTarget) {
       const rows = this.content.flatMap(line => wordWrapLines(line, Math.max(1, width - 1))).map(row => ` ${row}`);
       return { header: [], rows, entries: [] };
     }

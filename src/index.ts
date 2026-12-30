@@ -720,7 +720,8 @@ const COMMAND_HELP: Record<string, string> = {
   "config list":
     "Usage: ib config list\n" +
     "  Alias: ib config ls\n" +
-    "  Print every known config key with its current value and source.",
+    "  Print every known config key with its current value and source.\n" +
+    "  Tokens and API keys show as (configured), never their value.",
   "config get":
     "Usage: ib config get <key>\n" +
     "  Print the current value of a config key.",

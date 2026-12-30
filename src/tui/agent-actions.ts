@@ -2377,7 +2377,8 @@ const MAX_LISTED_APPROVALS = 10;
 
 /** Enter in DENIALS: approve the selected denials for the agent, then refresh its sandbox. */
 export function handleConfirmDenials(ctx: ActionCtx) {
-  const { agent, denials } = ctx.rightPane;
+  const { denials } = ctx.rightPane;
+  const agent = ctx.rightPane.agent ?? ctx.rightPane.repoCoordinatorAgent;
   // Asked for by agent: the list on screen may still be the last selected agent's.
   const key = agent ? localDenialsKey(agent) : "";
   const approvals = denials.selectedFor(key);

@@ -9,7 +9,9 @@ import type { InputFieldComponent } from "./input-field";
 import type { Agent, FlatEntry, PendingQuestion, DenialEntry, RemoteEntry, LogWindow } from "../agents";
 import type { RepoHealthReport } from "../health-check";
 import { getResolvableWarnings } from "../health-check";
-import { readAgentLog, readAgentFileWindow, statAgentFileSize, statAgentLogSize, readAgentPrompt, parseDenials, resolveAgentIcon } from "../agents";
+import { readAgentLog, readAgentFileWindow, statAgentFileSize, statAgentLogSize, readAgentPrompt, parseDenials, resolveAgentIcon, readLogTail } from "../agents";
+import { join } from "node:path";
+import { getCoordinatorHome } from "../coordinator";
 import { diffAgent, statusAgent } from "../ib-commands";
 import { approvalRefusal, readAgentPolicy } from "../agent-permissions";
 import { DEFAULT_MERGE_BASE, mergeBaseHashLabel } from "../merge-base";
@@ -34,6 +36,17 @@ export const PANE_MODES = [
   "PROXY LOG", "WATCHDOG LOG", "SCHEDULED MESSAGES", "AGENT LOG", "INITIAL PROMPT", "DENIALS", "TREE", "ERRORS", "DIFF", "QUESTIONS", "STATUS", "REPO",
 ] as const;
 export type PaneMode = (typeof PANE_MODES)[number];
+
+// Both coordinators lack a private Git worktree. Only repo coordinators
+// have prompt.txt, a per-agent watchdog and a sandbox proxy.
+export type CoordinatorView = "TMUX" | "DASHBOARD" | PaneMode;
+export const SYSTEM_VIEWS: readonly CoordinatorView[] = [
+  "TMUX", "DASHBOARD", "AGENT LOG", "DENIALS", "TREE", "ERRORS", "QUESTIONS", "SCHEDULED MESSAGES",
+];
+export const REPO_VIEWS: readonly PaneMode[] = [
+  "REPO", "SCHEDULED MESSAGES", "AGENT LOG", "INITIAL PROMPT", "DENIALS", "TREE", "ERRORS", "QUESTIONS", "PROXY LOG", "WATCHDOG LOG",
+];
+const AGENT_VIEWS = PANE_MODES.filter(mode => mode !== "REPO");
 
 /** modeIndex of the startup pane (AGENT LOG). */
 export const DEFAULT_MODE_INDEX: number = PANE_MODES.indexOf("AGENT LOG");
@@ -177,6 +190,25 @@ export function localPaneReader(agent: Agent, key: string): PaneReader {
     denialsLogSize: () => statAgentLogSize(agent),
     denials: async () => ({ entries: parseDenials(await readAgentLog(agent)), counts: null }),
     denialsPolicy: () => localDenialsPolicy(agent),
+  };
+}
+
+// @system has a hook log in its home, but no repository agent record, worktree
+// or frozen sandbox policy. Never resolve its reads through a selected repo.
+export const SYSTEM_PANE_KEY = "__coordinator__";
+export function systemPaneReader(): PaneReader {
+  const log = Bun.file(join(getCoordinatorHome(), "agent.log"));
+  const size = async () => await log.exists() ? log.size : null;
+  return {
+    key: SYSTEM_PANE_KEY,
+    isLocal: true,
+    diff: async () => "The system coordinator has no worktree",
+    status: async () => "The system coordinator has no worktree",
+    fileSize: size,
+    readWindow: async (_, request) => readLogTail("agent.log", request, await size(), (a, b) => log.slice(a, b).text()),
+    denialsLogSize: size,
+    denials: async () => ({ entries: await log.exists() ? parseDenials((await log.text()).split("\n")) : [], counts: null }),
+    denialsPolicy: async () => ({ policy: null, refusal: "@system has no sandbox to refresh. Review system-coordinator.md and _all.md for its hook permissions." }),
   };
 }
 
@@ -368,6 +400,7 @@ export class RightPaneComponent implements Component {
   }
   /** The coordinator agent for the selected repo (if any) */
   repoCoordinatorAgent: Agent | null = null;
+  systemCoordinatorSelected = false;
   /** Input field for sending messages to the per-repo coordinator */
   repoCoordinatorInputField: InputFieldComponent | null = null;
   /** Whether the per-repo coordinator panel is focused */
@@ -600,7 +633,8 @@ export class RightPaneComponent implements Component {
 
   updateContent() {
     // When a repo header is selected, show repo summary for agent-specific modes
-    if (this.selectedRepo && !this.agent) {
+    const local = this.agent ?? this.repoCoordinatorAgent;
+    if (this.selectedRepo && !local) {
       if (AGENT_SPECIFIC_MODES.has(this.mode)) {
         this.content = this.buildRepoSummary();
         return;
@@ -608,7 +642,7 @@ export class RightPaneComponent implements Component {
     }
 
     // A local or a remote agent: the agent modes draw either one with the same code (plan Phase 8).
-    const hasAgent = this.agent !== null || this.remoteAgent !== null;
+    const hasAgent = local !== null || this.remoteAgent !== null || this.systemCoordinatorSelected;
     switch (this.mode) {
       case "AGENT LOG":
       case "WATCHDOG LOG":
@@ -632,7 +666,8 @@ export class RightPaneComponent implements Component {
         else {
           // denialsView draws the list itself.
           this.content = [];
-          const key = this.agent ? localDenialsKey(this.agent) : `\0${this.remoteAgent!.peerId}\0${this.remoteAgent!.remote.id}`;
+          const key = this.systemCoordinatorSelected ? SYSTEM_PANE_KEY
+            : local ? localDenialsKey(local) : `\0${this.remoteAgent!.peerId}\0${this.remoteAgent!.remote.id}`;
           this.denials.setDenials(key, this.denialsContent, this.denialsPolicy);
         }
         break;
@@ -857,7 +892,7 @@ export class RightPaneComponent implements Component {
 
   private denialsView(width: number): DenialsView {
     const entries = this.denialsContent;
-    if (!entries || (!this.agent && !this.remoteAgent)) {
+    if (!entries || (!this.agent && !this.repoCoordinatorAgent && !this.remoteAgent && !this.systemCoordinatorSelected)) {
       const rows = this.content.flatMap(line => wordWrapLines(line, Math.max(1, width - 1))).map(row => ` ${row}`);
       return { header: [], rows, entries: [] };
     }
@@ -1038,28 +1073,20 @@ function selectedPaneReader(ctx: PaneCtx): PaneReader | null {
   return agent ? localPaneReader(agent, ctx.agentTree.agentKey(agent)) : null;
 }
 
+export function nextPane<T extends CoordinatorView>(pane: RightPaneComponent, views: readonly T[], current: CoordinatorView, delta: number): T {
+  // Keep a now-empty pane in place until the user cycles away from it.
+  const available = views.filter(mode => mode === current || !(
+    (mode === "SCHEDULED MESSAGES" && !pane.scheduled.available) ||
+    (mode === "ERRORS" && !pane.errors.length && !pane.orphanedTmuxSessions.length) ||
+    (mode === "QUESTIONS" && !pane.questions.length)
+  ));
+  const index = available.findIndex(mode => mode === current);
+  const start = index < 0 && delta < 0 ? 0 : index;
+  return available[(start + available.length + delta) % available.length]!;
+}
+
 export function cyclePaneMode(ctx: PaneCtx, delta: number) {
-  const startIndex = ctx.modeIndex;
-  let nextIndex = (ctx.modeIndex + PANE_MODES.length + delta) % PANE_MODES.length;
-
-  const maxSteps = PANE_MODES.length;
-  for (let i = 0; i < maxSteps; i++) {
-    const candidate = PANE_MODES[nextIndex]!;
-    const skip =
-      candidate === "REPO" ||
-      (candidate === "SCHEDULED MESSAGES" && !ctx.rightPane.scheduled.available) ||
-      (candidate === "ERRORS" && ctx.rightPane.errors.length === 0 && ctx.rightPane.orphanedTmuxSessions.length === 0) ||
-      (candidate === "QUESTIONS" && ctx.rightPane.questions.length === 0);
-    if (!skip || nextIndex === startIndex) break;
-    nextIndex = (nextIndex + PANE_MODES.length + delta) % PANE_MODES.length;
-  }
-
-  ctx.modeIndex = nextIndex;
-  const mode = PANE_MODES[ctx.modeIndex]!;
-  ctx.rightPane.setMode(mode);
-  ctx.splitPane.fullWidth = FULL_WIDTH_MODES.has(mode);
-  if (mode !== "QUESTIONS") ctx.setQuestionsFocused(false);
-  triggerAsyncLoadIfNeeded(ctx);
+  jumpToMode(ctx, nextPane(ctx.rightPane, AGENT_VIEWS, PANE_MODES[ctx.modeIndex]!, delta));
 }
 
 export function jumpToMode(ctx: PaneCtx, mode: PaneMode, forceRefresh = false) {

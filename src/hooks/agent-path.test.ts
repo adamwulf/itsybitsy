@@ -3491,6 +3491,9 @@ describe("hookCheckPath with @system", () => {
     const decision = JSON.parse(logged[0]!);
     expect(decision.hookSpecificOutput.permissionDecision).toBe("deny");
     expect(decision.hookSpecificOutput.permissionDecisionReason).toContain("not in allow list");
+    const denials = parseDenials((await Bun.file(join(home, "agent.log")).text()).split("\n"));
+    expect(denials).toHaveLength(1);
+    expect(denials[0]!.line).toContain("[PreToolUse] Permission denied: Read (file_path=/etc/passwd)");
   });
 
   test("a denied Monitor call gets the coordinator wait hint", async () => {

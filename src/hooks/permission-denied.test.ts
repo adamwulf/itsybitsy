@@ -3,6 +3,7 @@ import { join } from "path";
 import { mkdir, mkdtemp, realpath, rm, readFile } from "fs/promises";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
+import { parseDenials } from "../agents";
 import { setCoordinatorHome, resetCoordinatorHome } from "../coordinator";
 import { setUserHome, resetUserHome } from "../home";
 import { hookPermissionDenied } from "./permission-denied";
@@ -250,7 +251,9 @@ describe("hookPermissionDenied with @system", () => {
     await hookPermissionDenied("@system", stdin, { write: (chunk) => { output += chunk; } });
 
     const logContent = await readFile(join(coordHome, "agent.log"), "utf-8");
-    expect(logContent).toContain("[PermissionRequest] Tool denied: Read");
+    const denials = parseDenials(logContent.split("\n"));
+    expect(denials).toHaveLength(1);
+    expect(denials[0]!.line).toContain("[PermissionRequest] Tool denied: Read");
     expect(JSON.parse(output).hookSpecificOutput.decision.behavior).toBe("deny");
   });
 });

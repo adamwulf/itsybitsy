@@ -265,7 +265,7 @@ export const ACTIONS = [
   { id: "resume", keys: ["R"], capability: "resume", run: d => agentActions.handleResume(d), palette: "resume agent / restart coordinator — R",
     unavailable: needs(d => selectedAgentHandle(d) !== null || d.agentTree.isSystemCoordinatorSelected || !!d.agentTree.selectedRepoPath,
       "Select an agent, coordinator or repo header first"),
-    help: { section: "Actions", key: "R", text: "resume" } },
+    help: { section: "Actions", key: "R", text: "resume agent / reset repo coordinator (loses grants)" } },
   { id: "pause", keys: ["P"], capability: "pause", run: d => agentActions.handlePause(d), palette: "pause agent — P", unavailable: needsAgent,
     help: { section: "Actions", key: "P", text: "pause" } },
   { id: "move", keys: ["M"], capability: "move", run: d => agentActions.handleMove(d), palette: "move agent to another machine — M",

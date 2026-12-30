@@ -333,10 +333,19 @@ export async function hookCodexPreToolUse(
         write(buildCodexDenyOutput("Invalid coordinator Bash input"));
         return;
       }
+      const denyShell = async (reason: string) => {
+        if (!deps?.preflightContext) await logAgent(ctxResolved.agentDir, formatDenialLog(toolName, toolInput, reason));
+        write(buildCodexDenyOutput(reason));
+      };
       const root = ctxResolved.worktreePath;
-      cwd = await realpath(resolve(cwd, typeof toolInput.workdir === "string" ? toolInput.workdir : "."));
+      try {
+        cwd = await realpath(resolve(cwd, typeof toolInput.workdir === "string" ? toolInput.workdir : "."));
+      } catch {
+        await denyShell("Cannot resolve coordinator Bash workdir. Use an existing, accessible directory in the shared checkout.");
+        return;
+      }
       if (cwd !== root && (!cwd.startsWith(root + "/") || cwd === ctxResolved.agentsDir || cwd.startsWith(ctxResolved.agentsDir + "/"))) {
-        write(buildCodexDenyOutput("Coordinator Bash workdir must be in its shared checkout"));
+        await denyShell("Coordinator Bash workdir must be in its shared checkout");
         return;
       }
       const command = toolInput.command;
@@ -347,8 +356,7 @@ export async function hookCodexPreToolUse(
           ? "Coordinator git reads require literal arguments and cannot write output or invoke external programs"
           : null);
       if (shellDenial) {
-        if (!deps?.preflightContext) await logAgent(ctxResolved.agentDir, formatDenialLog(toolName, toolInput, shellDenial));
-        write(buildCodexDenyOutput(shellDenial));
+        await denyShell(shellDenial);
         return;
       }
       if (gitRead !== null) approvedToolInput = { ...toolInput, command: gitRead };

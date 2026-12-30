@@ -17,7 +17,7 @@ import { logAgent } from "../agent-lifecycle";
 import { isSandboxedProcess } from "../sandbox-detect";
 import { writeAgentState, type Agent } from "../agents";
 import { isValidAgentId, isValidPeerSenderIdSegment, shellQuote } from "../validation";
-import { allowListDenialReason, checkGitDirectoryFlags, formatDenialLog, resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./shared";
+import { allowListDenialReason, checkGitDirectoryFlags, coordinatorShellDenial, formatDenialLog, resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./shared";
 import { AGY_WORKTREE_FILES } from "../agy-worktree-files";
 import { heredocBodyRanges } from "./shell-metachar";
 import {
@@ -2318,8 +2318,16 @@ async function hookCheckPathImpl(agentId: string, rawStdin?: string): Promise<vo
   let decision: HookDecision;
   if (toolName === "Bash") {
     const command = String(toolInput.command ?? "");
-    decision = await checkIbCommandAccess(command, agentId, agentsDir, cwd, hookCallerMeta)
-      ?? checkPathAccess({ toolName, toolInput, cwd }, ctx);
+    // Mirror intercept-task's coordinator rule here so only the path hook
+    // logs it, and a missing allow never makes a compound command approvable.
+    const shellDenial = isCoordinator ? coordinatorShellDenial(command) : null;
+    if (shellDenial) {
+      // Keep the more specific diagnostic for redirects to protected files.
+      decision = checkBashSettingsWrite(command, cwd, ctx) ?? { decision: "deny", reason: shellDenial };
+    } else {
+      decision = await checkIbCommandAccess(command, agentId, agentsDir, cwd, hookCallerMeta)
+        ?? checkPathAccess({ toolName, toolInput, cwd }, ctx);
+    }
   } else {
     decision = checkPathAccess({ toolName, toolInput, cwd }, ctx);
   }

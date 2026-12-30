@@ -303,7 +303,7 @@ export interface ActionCtx {
   rightPane: {
     mode: PaneMode;
     agent: Agent | null;
-    denials: Pick<DenialsPane, "cycle" | "refusal" | "selectedFor" | "deselect" | "applying">;
+    denials: Pick<DenialsPane, "cycle" | "refusal" | "selectedFor" | "selectedTools" | "deselect" | "applying">;
     moveDenialCursor(delta: number): void;
     repoCoordinatorAgent: Agent | null;
     filteredQuestions: PendingQuestion[];
@@ -2377,10 +2377,12 @@ const MAX_LISTED_APPROVALS = 10;
 
 /** Enter in DENIALS: approve the selected denials for the agent, then refresh its sandbox. */
 export function handleConfirmDenials(ctx: ActionCtx) {
-  const { agent, denials } = ctx.rightPane;
+  const { denials } = ctx.rightPane;
+  const agent = ctx.rightPane.agent ?? ctx.rightPane.repoCoordinatorAgent;
   // Asked for by agent: the list on screen may still be the last selected agent's.
   const key = agent ? localDenialsKey(agent) : "";
   const approvals = denials.selectedFor(key);
+  const coordinatorTools = agent?.meta.agentType === REPO_COORDINATOR_TYPE ? denials.selectedTools(key) : null;
   if (!agent || denials.refusal || approvals.length === 0) {
     ctx.setNotice(denials.refusal ?? "Select a denial with Space first", "error");
     return;
@@ -2405,7 +2407,8 @@ export function handleConfirmDenials(ctx: ActionCtx) {
       ctx.setNotice(`Refreshing the sandbox of ${agent.id}…`, "info");
       denials.applying.add(key);
       ctx.executeAndRefresh(async () => {
-        const result = await approveDenials(agent, approvals).finally(() => denials.applying.delete(key));
+        const refresh = coordinatorTools ? approveDenials(agent, approvals, coordinatorTools) : approveDenials(agent, approvals);
+        const result = await refresh.finally(() => denials.applying.delete(key));
         if (!result.ok) {
           const error = result.stderr || result.stdout;
           ctx.setNotice(error, "error");

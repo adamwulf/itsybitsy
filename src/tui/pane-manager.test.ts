@@ -1106,13 +1106,17 @@ describe("REPO mode with coordinator", () => {
 
   test("renderRepoCoordinatorSection shows stopped message when polled with no output", () => {
     const rp = new RightPaneComponent();
-    rp.repoCoordinatorAgent = makeAgent({ id: "coord-1", meta: { agentType: "repo-coordinator" } as any });
+    rp.repoCoordinatorAgent = makeAgent({ id: "coord-1" });
+    Object.assign(rp.repoCoordinatorAgent.meta, { agentType: "repo-coordinator", worktree: false });
     rp.repoCoordinatorHasPolled = true;
     rp.repoCoordinatorOutput = null;
     const lines = rp.renderRepoCoordinatorSection(40, 10, false);
     const text = lines.map(stripAnsi).join("\n");
     expect(text).toContain("Coordinator stopped");
-    expect(text).toContain("Press R to resume");
+    expect(text).toContain("R resets to a fresh session");
+    expect(text).toContain("ib sandbox refresh @");
+    rp.repoCoordinatorAgent.meta.session_id = "";
+    expect(rp.renderRepoCoordinatorSection(40, 10, false).join("\n")).not.toContain("ib sandbox refresh");
   });
 
   test("renderRepoCoordinatorSection shows loading when not yet polled", () => {

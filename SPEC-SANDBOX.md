@@ -2046,11 +2046,14 @@ through the ordinary resume path** so the NEW frozen block is the one replayed
 (respawnSelf is the model). The proxy port/pid are left to resume, which reallocates the port and
 clears the stale pid exactly as an ordinary resume does.
 
-- **Refusals.** A **coordinator** is refused (its reset path differs —
-  `resetCoordinator` rebuilds `settings.local.json` + hooks from `_all.md` +
-  `repo-coordinator.md`, which a sandbox refresh cannot express; the caller is
-  pointed at the dashboard R key / `ib resume`). A **missing agent-type file**
-  is refused with the type named.
+- **Repo coordinators.** Targeted refresh and DENIALS approvals require a
+  saved Claude, Codex or LM Studio session. Refresh omits `_non_coordinator`,
+  checks the seal before adding coordinator tools to the isolated settings
+  and resumes the conversation with `resetCoordinator: false`. The outbox and
+  session grants survive. Dashboard R and `ib resume` still rebuild a fresh
+  coordinator, discarding session grants.
+- **Refusals.** Global `@system` has no per-agent sandbox. A missing agent-type
+  file is refused with the type named.
 - **`--all`.** Refreshes every agent of the **current repo** whose state is not
   stopped, in id order, one result line per agent, continuing on error;
   coordinators are reported as a skip (not a failure); the command exits

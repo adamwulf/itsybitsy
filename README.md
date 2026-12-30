@@ -300,7 +300,7 @@ Press `?` in the dashboard for this list.
 | | `1` / `2` / `3` | Switch sidebar (Agents / Teams / Favorites) |
 | | `@` | Fuzzy jump to agent/repo/coordinator |
 | | `/` | Command palette: fuzzy search every dashboard command and its key, and run it; also the pane modes that have no key |
-| Panes | `p` / `n` / `←→` | Cycle right pane mode |
+| Panes | `p` / `n` / `←→` | Cycle panes for an agent, the local system coordinator or a repo header with a coordinator. System DENIALS are read-only because `@system` has no sandbox. |
 | | `d` / `g` / `e` / `q` | Diff / status / errors / questions |
 | | `j` / `k` / `Space` / `Enter` | In the DENIALS pane (`p` / `n` to it, then `Tab` until its title is highlighted): move (`J` / `K`: to the last / first row) / select a denial (again to widen a command, or go up a folder) / approve the selection and refresh the agent's sandbox, after a confirmation |
 | | `[` / `]` | Resize split |
@@ -309,7 +309,7 @@ Press `?` in the dashboard for this list.
 | | `a` | New agent |
 | | `m` | Merge (runs merge-check first) |
 | | `x` / `!` | Retire / nuke |
-| | `R` / `P` | Resume / pause |
+| | `R` / `P` | Resume / pause. On a repo header, `R` starts a fresh coordinator and discards session grants. Use DENIALS or `ib sandbox refresh @<repo>/<coordinator-id>` to refresh a saved repo coordinator session. |
 | | `r` / `N` | Reassign manager / nickname |
 | | `b` | Add permission; `Tab` toggles sub-agent spawning |
 | | `T` / `t` | Create team / add agent to a team or remove it from one |

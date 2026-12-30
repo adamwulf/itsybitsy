@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdir } from "fs/promises";
 import { join } from "path";
+import { parseDenials } from "../agents";
 import { createCliFixture } from "../test-cli-runner";
 import type { CliAncestry } from "../test-cli-driver";
 import { REPO_CODEX_LAUNCH_ID_ENV, SHARED_CODEX_LAUNCH_ENV } from "../runtime-names";
@@ -79,9 +80,25 @@ permissions:
     expect(allowedRead).toMatchObject({ permissionDecision: "allow" });
     expect(allowedRead.updatedInput).toEqual({ command: "cat example.ts" });
     expect(await tool("Bash", { command: "grep example example.ts" })).toMatchObject({ permissionDecision: "allow" });
+    const reason = "Coordinator Bash workdir must be in its shared checkout";
+    for (const workdir of [child.sessionCwd, cli.home]) {
+      expect(await tool("Bash", { command: "ls", workdir })).toMatchObject({
+        permissionDecision: "deny", permissionDecisionReason: reason,
+      });
+    }
+    const unresolved = "Cannot resolve coordinator Bash workdir. Use an existing, accessible directory in the shared checkout.";
+    expect(await tool("Bash", { command: "ls", workdir: "missing-directory" })).toMatchObject({
+      permissionDecision: "deny", permissionDecisionReason: unresolved,
+    });
+    const denials = parseDenials((await Bun.file(join(agent.agentDir, "agent.log")).text()).split("\n"));
+    expect(denials).toHaveLength(3);
+    for (const { line } of denials.slice(0, 2)) {
+      expect(line).toContain('Bash (command="ls", workdir=');
+      expect(line).toContain(reason);
+    }
+    expect(denials[2]!.line).toContain(`Bash (command="ls", workdir=missing-directory) — ${unresolved}`);
     expect(await tool("Bash", { command: "head example.ts" })).toMatchObject({ permissionDecision: "deny" });
     expect(await tool("Bash", { command: "cat /etc/passwd" })).toMatchObject({ permissionDecision: "deny" });
-    expect(await tool("Bash", { command: "ls", workdir: child.sessionCwd })).toMatchObject({ permissionDecision: "deny" });
     const gitRead = await tool("Bash", { command: "git status --short" });
     expect(gitRead).toMatchObject({ permissionDecision: "allow" });
     expect(gitRead.updatedInput.command).toBe("GIT_OPTIONAL_LOCKS=0 git --no-pager -c core.fsmonitor=false status '--short'");

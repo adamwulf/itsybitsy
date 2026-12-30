@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { logAgent } from "../agent-lifecycle";
 import { acknowledgeSystemCodexStartup, getCoordinatorHome, buildSystemCoordinatorSettings, getVerifiedSystemCodexLaunch, isSystemCodexSession, observeSystemCodexPrompt, recordSystemCodexSession, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
 import { userHome } from "../home";
 import { isValidSessionId } from "../validation";
@@ -9,7 +10,7 @@ import { checkIbCommandAccess, checkPathAccess, checkSystemFileOperand, checkSys
 import type { CodexDispatcherEvent } from "./codex-dispatcher";
 import { buildSystemHookPolicy } from "./paths-table";
 import { buildSystemSessionStartContext } from "./session-start";
-import { buildCodexAllowOutput, buildCodexDenyOutput, coordinatorShellDenial, SYSTEM_AGENT_ID } from "./shared";
+import { buildCodexAllowOutput, buildCodexDenyOutput, coordinatorShellDenial, formatDenialLog, SYSTEM_AGENT_ID } from "./shared";
 import { isBusyWaitBashCommand } from "./wait-hint";
 
 function object(value: unknown): Record<string, unknown> | null {
@@ -186,6 +187,8 @@ async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, o
     : event === "user-prompt-submit" ? promptBlocked
     : event === "session-start" ? () => sessionStartOutput() : () => "{}";
   const home = getCoordinatorHome();
+  let verifiedTool: { name: string; input: Record<string, unknown> } | undefined;
+  let reason: string;
   try {
     const raw = options.rawStdin ?? await new Response(Bun.stdin.stream()).text();
     const data = object(JSON.parse(raw));
@@ -227,14 +230,22 @@ async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, o
     if (typeof data.tool_name !== "string" || !toolInput) {
       return deny("Invalid system Codex tool input");
     }
+    verifiedTool = { name: data.tool_name, input: toolInput };
     const strictPermissions = SYSTEM_SHELL_TOOLS.has(data.tool_name) &&
       typeof toolInput.command === "string" && isReadOnlyPeerShellCommand(toolInput.command);
     const decision = await checkSystemCodexTool(data.tool_name, toolInput, await loadSystemPolicy(home, strictPermissions));
-    if (decision.decision === "deny") return deny(decision.reason);
-    return buildCodexAllowOutput(toolInput);
+    if (decision.decision === "allow") return buildCodexAllowOutput(toolInput);
+    reason = decision.reason;
   } catch (error) {
-    return deny(`System Codex hook failed: ${error instanceof Error ? error.message : String(error)}`);
+    reason = `System Codex hook failed: ${error instanceof Error ? error.message : String(error)}`;
   }
+  // Only attribute a denial after the launch, caller, session and tool input
+  // checks. Keep the best-effort append inside the hook's timeout.
+  if (verifiedTool) {
+    const line = formatDenialLog(verifiedTool.name, verifiedTool.input, reason);
+    await logAgent(home, line.replace(/[\r\n]/g, " "), true);
+  }
+  return deny(reason);
 }
 
 /** Exercise the same policy and role builders without claiming a live identity. */

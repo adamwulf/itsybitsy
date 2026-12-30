@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseDenials } from "../agents";
 import { addChat } from "../channels/access";
 import { writeCachedChatId } from "../channels/chat-id-cache";
 import { fetchCtx } from "../channels/telegram-client";
@@ -146,6 +147,36 @@ describe("system Codex hooks", () => {
     expect((await run("session-start", { session_id: nextSession, source: "clear" })).additionalContext).not.toContain("ib watch was bounced");
     expect((await run("pre-tool-use", bash("ib list"))).permissionDecision).toBe("deny");
     expect((await run("pre-tool-use", { ...bash("ib list"), session_id: nextSession })).permissionDecision).toBe("allow");
+    expect(await Bun.file(join(home, "agent.log")).exists()).toBe(false);
+  });
+
+  test.each(["codex:gpt-5.4", "lmstudio:local/model"])("%s logs only verified tool denials in the coordinator home", async model => {
+    await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify({ ...launch, model }));
+    await run("session-start");
+    await run("user-prompt-submit", startup());
+    expect((await run("pre-tool-use", bash("ib list"))).permissionDecision).toBe("allow");
+    expect((await run("pre-tool-use", { ...bash("ib watch"), cwd: user })).permissionDecision).toBe("deny");
+    expect((await run("pre-tool-use", { tool_name: "Bash", tool_input: null })).permissionDecision).toBe("deny");
+
+    const shell = await run("pre-tool-use", bash("ib pull private-repo"));
+    const patch = await run("pre-tool-use", { tool_name: "apply_patch", tool_input: { input: "line one\nline two" } });
+    expect(shell.permissionDecision).toBe("deny");
+    expect(patch.permissionDecision).toBe("deny");
+    const lines = (await Bun.file(join(home, "agent.log")).text()).trimEnd().split("\n");
+    expect(lines).toHaveLength(2);
+    expect(parseDenials(lines).map(entry => entry.line)).toEqual([
+      expect.stringContaining(`[PreToolUse] Permission denied: Bash (command="ib pull private-repo") — ${shell.permissionDecisionReason}`),
+      expect.stringContaining(`[PreToolUse] Permission denied: apply_patch (input=line one\\nline two) — ${patch.permissionDecisionReason}`),
+    ]);
+  });
+
+  test("an unwritable log leaves the verified tool denial intact", async () => {
+    await run("session-start");
+    await run("user-prompt-submit", startup());
+    await mkdir(join(home, "agent.log"));
+    expect(await run("pre-tool-use", bash("ib watch"))).toMatchObject({
+      permissionDecision: "deny", permissionDecisionReason: "Only the user can run ib watch from the system coordinator.",
+    });
   });
 
   test.each(["codex:gpt-5.4", "lmstudio:local/model"])("%s permits cross-repo ib commands and Telegram while enforcing system-only tool restrictions", async (model) => {
@@ -237,6 +268,10 @@ describe("system Codex hooks", () => {
     }
     await Bun.write(typeFile, '---\r\nname: system-coordinator\r\npermissions:\r\n  deny:\r\n    # Rules disabled by the operator.\r\n---\r\n');
     expect((await run("pre-tool-use", bash("ib peer list"))).permissionDecision).toBe("allow");
+    const denials = parseDenials((await Bun.file(join(home, "agent.log")).text()).split("\n"));
+    expect(denials).toHaveLength(2);
+    expect(denials[0]!.line).toContain("Unterminated agent type frontmatter");
+    expect(denials[1]!.line).toContain("Tool denied by system coordinator permissions");
   });
 
   test("keeps old slash commands invalid until a verified Codex prompt observes the conversation", async () => {
@@ -312,6 +347,7 @@ describe("system Codex hooks", () => {
       permissionDecision: "deny",
       permissionDecisionReason: expect.stringContaining("Cannot verify"),
     });
+    expect(await Bun.file(join(home, "agent.log")).exists()).toBe(false);
   }, 30_000);
 
   test("CLI dispatches the model request hook without typing for unverified and ordinary callers", async () => {

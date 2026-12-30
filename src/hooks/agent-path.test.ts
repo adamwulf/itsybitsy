@@ -2,6 +2,7 @@ import { test, expect, describe, beforeEach, afterEach, spyOn } from "bun:test";
 import * as fs from "fs";
 import { checkPathAccess, toolMatchesPattern, parseIbCommand, checkIbCommandAccess, checkManagerCommandAccess, claudeProjectDirFor, hookCheckPath, META_WRITE_DENY_REASON, META_UNREADABLE_DENY_REASON, SEAL_HELPER_RESULT_WRITE_DENY_REASON, agentProtectedWritePaths, systemProtectedWritePaths, protectedConfigWriteDenyReason, peerDirWriteDenyReason, matchProtectedWrite } from "./agent-path";
 import type { PathCheckInput, PathCheckContext } from "./agent-path";
+import { processTaskIntercept } from "./intercept-task";
 import { join } from "path";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile, symlink } from "fs/promises";
 import { tmpdir } from "os";
@@ -3461,6 +3462,31 @@ describe("hookCheckPath with @system", () => {
     expect(JSON.parse(logged[0]!).hookSpecificOutput.permissionDecision).toBe("allow");
   });
 
+  test.each(["ib list | head", "cat notes | head"])("@system logs a single structural denial for %s", async command => {
+    const cwd = join(tempHome, ".itsybitsy");
+    const input = { cwd, tool_name: "Bash", tool_input: { command } };
+    await hookCheckPath("@system", JSON.stringify(input));
+    const path = JSON.parse(logged[0]!).hookSpecificOutput;
+    expect(path.permissionDecision).toBe("deny");
+    expect(path.permissionDecisionReason).toContain("shell metacharacters");
+    expect((await processTaskIntercept(input)).output).toEqual({ hookSpecificOutput: path });
+    const denials = parseDenials((await Bun.file(join(cwd, "agent.log")).text()).split("\n"));
+    expect(denials).toHaveLength(1);
+    expect(denials[0]!.line).toContain(`Bash (command="${command}") — ${path.permissionDecisionReason}`);
+  });
+
+  test("@system does not log a successful ListAgents redirect as a refusal", async () => {
+    const cwd = join(tempHome, ".itsybitsy");
+    const input = { cwd, tool_name: "ListAgents", tool_input: {} };
+    await hookCheckPath("@system", JSON.stringify(input));
+    expect(JSON.parse(logged[0]!).hookSpecificOutput.permissionDecision).toBe("allow");
+    const result = await processTaskIntercept(input, {
+      listAgents: async () => ({ ok: true, stdout: "project", stderr: "" }),
+    });
+    expect(result.output).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
+    expect(await Bun.file(join(cwd, "agent.log")).exists()).toBe(false);
+  });
+
   test("denies ib redirects to protected config through tilde and HOME anchors", async () => {
     const home = join(tempHome, ".itsybitsy");
     for (const command of [
@@ -3491,6 +3517,9 @@ describe("hookCheckPath with @system", () => {
     const decision = JSON.parse(logged[0]!);
     expect(decision.hookSpecificOutput.permissionDecision).toBe("deny");
     expect(decision.hookSpecificOutput.permissionDecisionReason).toContain("not in allow list");
+    const denials = parseDenials((await Bun.file(join(home, "agent.log")).text()).split("\n"));
+    expect(denials).toHaveLength(1);
+    expect(denials[0]!.line).toContain("[PreToolUse] Permission denied: Read (file_path=/etc/passwd)");
   });
 
   test("a denied Monitor call gets the coordinator wait hint", async () => {
@@ -3919,6 +3948,20 @@ describe("hookCheckPath with worktree:false agent settings", () => {
     const decision = JSON.parse(logged[0]!);
     expect(decision.hookSpecificOutput.permissionDecision).toBe("deny");
     expect(decision.hookSpecificOutput.permissionDecisionReason).toBe("Tool in deny list");
+  });
+
+  test("repo coordinator logs a piped Bash command once across both Claude hooks", async () => {
+    const meta = Bun.file(join(agentDir, "meta.json"));
+    await Bun.write(meta, JSON.stringify({ ...await meta.json(), agentType: "repo-coordinator" }));
+    const input = { cwd: repo, tool_name: "Bash", tool_input: { command: "git status | head" } };
+    await hookCheckPath("agent-shared", JSON.stringify(input));
+    const path = JSON.parse(logged[0]!).hookSpecificOutput;
+    expect(path.permissionDecision).toBe("deny");
+    expect(path.permissionDecisionReason).toContain("shell metacharacters");
+    expect((await processTaskIntercept({ ...input, agentId: "agent-shared" })).output).toEqual({ hookSpecificOutput: path });
+    const denials = parseDenials((await Bun.file(join(agentDir, "agent.log")).text()).split("\n"));
+    expect(denials).toHaveLength(1);
+    expect(denials[0]!.line).toContain(path.permissionDecisionReason);
   });
 
   test("outer no-worktree authority wins over a forged worktree-shaped cwd", async () => {

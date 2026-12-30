@@ -86,6 +86,15 @@ describe("printCommandHelp", () => {
 describe("CLI --help end-to-end", () => {
   const runCli = (cliArgs: string[]) => runIsolatedCli(cliArgs);
 
+  test("resume --help warns that resetting a repo coordinator also tears down descendants", async () => {
+    const { stdout, exitCode } = await runCli(["resume", "--help"]);
+    expect(exitCode).toBe(0);
+    const help = stdout.replace(/\s+/g, " ");
+    expect(help).toContain("without confirmation");
+    expect(help).toContain("all its descendants");
+    expect(help).toContain("ib sandbox refresh <agent-id>");
+  });
+
   test("new-agent --help prints command-specific usage and exits 0", async () => {
     const { stdout, exitCode } = await runCli(["new-agent", "--help"]);
     expect(stdout).toContain("Usage: ib new-agent");

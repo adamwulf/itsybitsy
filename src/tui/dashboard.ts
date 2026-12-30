@@ -104,12 +104,12 @@ import { renderSendTargetLines } from "./send-target";
 import type { PendingFanOut } from "./send-fanout";
 import {
   RightPaneComponent, colorizeDiff, colorizeLog,
-  PANE_MODES, FULL_WIDTH_MODES, DEFAULT_MODE_INDEX,
+  PANE_MODES, FULL_WIDTH_MODES, DEFAULT_MODE_INDEX, SYSTEM_VIEWS, REPO_VIEWS, nextPane, type CoordinatorView,
   cyclePaneMode, jumpToMode, triggerAsyncLoadIfNeeded,
-  loadAgentLog, loadTailLogFrom, isTailLogMode, loadAgentPrompt, localPaneReader,
+  loadAgentLog, loadTailLogFrom, isTailLogMode, loadAgentPrompt, localPaneReader, systemPaneReader, SYSTEM_PANE_KEY,
 } from "./pane-manager";
 import type { PaneMode, PaneReader, TailLogMode } from "./pane-manager";
-import { REMOTE_DENIALS_POLICY } from "./denials-pane";
+import { localDenialsKey, REMOTE_DENIALS_POLICY } from "./denials-pane";
 import { INFO_PANEL, RemotePaneReaders } from "./remote-pane-reader";
 import * as agentActions from "./agent-actions";
 import { RESET, BOLD, DIM, RED, GREEN, YELLOW, DIM_GRAY, REVERSE } from "./colors";
@@ -923,6 +923,9 @@ export class DashboardComponent implements Component {
   get paneReader(): PaneReader | null {
     const remote = this.remoteSelection;
     if (!remote) {
+      if (this.rightPane.systemCoordinatorSelected) return this.rightPaneVisible ? systemPaneReader() : null;
+      const coordinator = this.rightPane.repoCoordinatorAgent;
+      if (coordinator) return localPaneReader(coordinator, localDenialsKey(coordinator));
       const agent = this.agentTree.selectedAgent;
       return agent ? localPaneReader(agent, this.agentTree.agentKey(agent)) : null;
     }
@@ -1115,7 +1118,7 @@ export class DashboardComponent implements Component {
   repoCoordinatorInputField: InputFieldComponent;
   systemDashboard: SystemDashboardComponent;
   /** Which view to show in the main area when coordinator is selected */
-  coordinatorViewMode: "TMUX" | "DASHBOARD" | "SCHEDULED MESSAGES" = "TMUX";
+  coordinatorViewMode: CoordinatorView = "TMUX";
   /** Dynamic sidebar width — adjustable via [ ] when sidebar panel is focused */
   sidebarWidth = SIDEBAR_WIDTH;
   /**
@@ -2237,23 +2240,26 @@ export class DashboardComponent implements Component {
     return this.activeSelectionSource === "teams" && (this.channelPane.teamName !== null || this.teamsTree.selection === null);
   }
 
-  /** Whether the right pane's mode is on screen: a team, the system coordinator, a remote-only header and a peer coordinator draw their own view over it. */
+  /** The system coordinator shares the right pane outside its two dedicated views. */
   get rightPaneVisible(): boolean {
-    if (this.teamChannelVisible || (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected)) return false;
+    if (this.teamChannelVisible) return false;
+    if (this.rightPane.systemCoordinatorSelected) {
+      return this.coordinatorViewMode !== "TMUX" && this.coordinatorViewMode !== "DASHBOARD";
+    }
     return !this.remoteSelection || this.remoteSelection.kind === "remote-agent";
   }
 
-  /** Whether one pane fills the main area: TREE, a full-width mode or a repo's scheduled messages. */
+  /** Coordinator panes fill the main area, including modes normally shown beside an agent. */
   private get onePaneVisible(): boolean {
-    const { mode, selectedRepo } = this.rightPane;
+    const { mode, repoCoordinatorAgent } = this.rightPane;
     return this.expandedAgentsTreeVisible
-      || (this.rightPaneVisible && (FULL_WIDTH_MODES.has(mode) || (mode === "SCHEDULED MESSAGES" && selectedRepo !== null)));
+      || (this.rightPaneVisible && (FULL_WIDTH_MODES.has(mode) || repoCoordinatorAgent !== null));
   }
 
   /** Whether TREE draws the Agents tree in the main area; the sidebar then hides its own. */
   get expandedAgentsTreeVisible(): boolean {
     return this.rightPane.mode === "TREE" && !this.teamChannelVisible
-      && !(this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected);
+      && (!this.rightPane.systemCoordinatorSelected || this.coordinatorViewMode === "TREE");
   }
 
   private get visibleNavigationTree(): "teams-tree" | "agent-tree" {
@@ -2756,6 +2762,7 @@ export class DashboardComponent implements Component {
       void this.jumpCaptureToEdge(up);
       if (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected) {
         if (this.coordinatorViewMode === "DASHBOARD") this.systemDashboard.jumpToEdge(up);
+        else if (this.rightPaneVisible) void this.jumpRightPaneToEdge(up);
       } else if (!this.remoteSelection || this.remoteSelection.kind === "remote-agent") {
         void this.jumpRightPaneToEdge(up);
       }
@@ -2810,7 +2817,13 @@ export class DashboardComponent implements Component {
 
   scrollOutput(up: boolean): void {
     // A remote agent's full-width modes hide its capture: scroll the right pane, as for a local agent.
-    if (remoteMessageTarget(this.remoteSelection) && !this.remoteFullWidthVisible) {
+    if (this.rightPaneVisible && (this.rightPane.systemCoordinatorSelected ||
+      (this.rightPane.repoCoordinatorAgent && this.rightPane.mode !== "REPO"))) {
+      this.rightPane.scrollBy(up ? agentActions.SCROLL_STEP : -agentActions.SCROLL_STEP);
+      this.rightPane.updateContent();
+      if (isTailLogMode(this.rightPane.mode)) this.loadTailLogIfNeeded(this.rightPane.mode);
+      this.tui?.requestRender();
+    } else if (remoteMessageTarget(this.remoteSelection) && !this.remoteFullWidthVisible) {
       this.remotePane.scroll(up ? agentActions.SCROLL_STEP : -agentActions.SCROLL_STEP);
       this.remotePanePoller.setLines(this.remotePane.captureLines());
       // As on a local agent, a remote agent's right pane scrolls with the
@@ -3018,11 +3031,31 @@ export class DashboardComponent implements Component {
   jumpToMode(mode: PaneMode, forceRefresh = false) {
     if (this.remoteSelection?.kind === "remote-coordinator") return;
     if (mode === "SCHEDULED MESSAGES" && this.remoteSelection) return;
+    const system = this.rightPane.systemCoordinatorSelected;
+    if (system || this.rightPane.repoCoordinatorAgent) {
+      if (!(system ? SYSTEM_VIEWS : REPO_VIEWS).includes(mode)) {
+        this.setNotice(`${mode} is unavailable for this coordinator`, "info");
+        return;
+      }
+      if (system) this.coordinatorViewMode = mode;
+    }
     jumpToMode(this, mode, forceRefresh);
-    if (mode === "SCHEDULED MESSAGES") this.focusManager.setFocus("right-pane");
+    if (mode === "SCHEDULED MESSAGES") this.focusManager.setFocus(system ? "coordinator" : "right-pane");
+    this.syncRepoCoordinatorFocus();
     // Entering/leaving REPO mode changes whether the per-repo coordinator pane
     // is visible — pause/resume its poller to match.
     this.updatePaneVisibility();
+  }
+
+  private syncRepoCoordinatorFocus(): void {
+    if (this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent) {
+      this.focusManager.skipTargets.delete("repo-coordinator");
+    } else {
+      this.focusManager.skipTargets.add("repo-coordinator");
+      if (this.focus === "repo-coordinator") {
+        this.focusManager.setFocus(this.rightPane.repoCoordinatorAgent ? "right-pane" : "agent-tree");
+      }
+    }
   }
 
   /** Reload a tail-log mode's window (or skip via cache) through the selection's reader — called from scroll/resize handlers. */
@@ -3271,7 +3304,9 @@ export class DashboardComponent implements Component {
     if (!isCoordinator) this.systemCoordinatorTerminalOpened = false;
 
     // When entering coordinator mode (transition, not every tick), reset view and focus
-    const wasCoordinator = this.currentAgentKey === "__coordinator__";
+    const wasCoordinator = this.currentAgentKey === SYSTEM_PANE_KEY;
+    const previousRepo = this.rightPane.selectedRepo;
+    const previousRepoCoordinator = this.rightPane.repoCoordinatorAgent;
     const visibleTree = this.sidebarMode === "teams" ? "teams-tree" : "agent-tree";
     if (leftPeerCoordinator || enteredFromTree || (!isCoordinator && this.focusManager.current() === "coordinator")) {
       this.focusManager.setFocus(visibleTree);
@@ -3289,6 +3324,7 @@ export class DashboardComponent implements Component {
     }
 
     this.rightPane.agent = selected;
+    this.rightPane.systemCoordinatorSelected = isCoordinator;
     this.rightPane.remoteAgent = remote?.kind === "remote-agent" ? remote : null;
     this.rightPane.selectedRepo = repo;
     this.tmuxPane.agent = selected;
@@ -3405,60 +3441,14 @@ export class DashboardComponent implements Component {
 
     const recipient = selected ?? this.rightPane.repoCoordinatorAgent;
     this.rightPane.scheduled.select(isCoordinator ? SYSTEM_COORDINATOR_ID : recipient ? this.agentTree.agentKey(recipient) : null);
-    if (this.rightPane.mode === "SCHEDULED MESSAGES" && !recipient) {
-      jumpToMode(this, "AGENT LOG");
-    }
+    const newKey = remoteDraft ?? (isCoordinator ? SYSTEM_PANE_KEY
+      : selected ? this.agentTree.agentKey(selected) : recipient ? localDenialsKey(recipient) : null);
+    const selectionChanged = newKey !== this.currentAgentKey;
 
-    // Auto-switch to/from REPO mode based on selection.
-    // TREE mode is preserved across selection changes so the user can browse the
-    // full agent tree regardless of what's selected.
-    const currentMode = PANE_MODES[this.modeIndex];
-    if (!selected && !isCoordinator && selectedRepoHeader && currentMode !== "TREE" && currentMode !== "SCHEDULED MESSAGES") {
-      // Repo header selected — save current mode and switch to REPO
-      if (currentMode !== "REPO") {
-        this.savedModeIndex = this.modeIndex;
-      }
-      jumpToMode(this, "REPO");
-    } else if ((selected || isCoordinator || remote) && currentMode === "REPO") {
-      // Agent, coordinator or remote row selected while in REPO mode — restore previous mode
-      // Fall back to AGENT LOG if saved mode would be empty (ERRORS/QUESTIONS with no content)
-      const savedMode = PANE_MODES[this.savedModeIndex]!;
-      const wouldSkip =
-        (savedMode === "ERRORS" && this.rightPane.errors.length === 0 && this.rightPane.orphanedTmuxSessions.length === 0) ||
-        (savedMode === "QUESTIONS" && this.rightPane.questions.length === 0);
-      jumpToMode(this, wouldSkip ? "AGENT LOG" : savedMode);
-    }
-
-    // Update skip targets: repo-coordinator is only available in REPO mode with a coordinator
-    const repoCoordAvailable = this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent != null;
-    if (repoCoordAvailable) {
-      this.focusManager.skipTargets.delete("repo-coordinator");
-    } else {
-      this.focusManager.skipTargets.add("repo-coordinator");
-      // If currently focused on repo-coordinator but it's no longer available, move to agent-tree
-      if (this.focusManager.current() === "repo-coordinator") {
-        this.focusManager.setFocus("agent-tree");
-      }
-    }
-    // Switch repo coordinator input field agent. Its draft is keyed by full id
-    // (SPEC §17.1): a per-repo coordinator's id comes from its folder's name
-    // (getCoordinatorAgentId), so two repos whose folder names give one id
-    // have coordinators with one id.
-    const repoCoordinator = this.rightPane.repoCoordinatorAgent;
-    this.repoCoordinatorInputField.switchAgent(
-      repoCoordinator ? this.agentTree.agentKey(repoCoordinator) : null
-    );
-
-    // Determine the effective key for change detection: the agent's fully
-    // qualified id, so the same bare id in another repo is a change too.
-    const newKey = remoteDraft ?? (isCoordinator ? "__coordinator__" : (selected ? this.agentTree.agentKey(selected) : null));
-    if (newKey !== this.currentAgentKey) {
-      this.currentAgentKey = newKey;
-      this.setTerminalTitle(isCoordinator ? "ib: coordinator" : (selected ? `ib: ${selected.id}` : "ib"));
-      this.tmuxPane.resetForAgent();
-      // Drafts are kept per agent, by full id.
-      this.inputField.switchAgent(newKey);
-      this.coordinatorInputField.switchAgent(isCoordinator ? "__coordinator__" : null);
+    // setMode synchronously binds loaded denials to the current selection.
+    // Drop old content first so it cannot prune another session’s selections.
+    if (selectionChanged) {
+      this.rightPane.denials.clear();
       this.rightPane.resetTailLogs();
       this.rightPane.promptContent = null;
       this.rightPane.denialsContent = null;
@@ -3473,13 +3463,55 @@ export class DashboardComponent implements Component {
       this.rightPane.statusLoading = false;
       this.rightPane.scrollOffset = 0;
       this.rightPane.questionsSelectedIndex = 0;
+    }
+
+    // Keep a coordinator's chosen pane across watcher ticks. Enter each repo
+    // on REPO, and keep the agent's previous mode separate from either cycle.
+    const currentMode = this.rightPane.mode;
+    if ((repo || isCoordinator) && !previousRepo && !wasCoordinator) {
+      this.savedModeIndex = currentMode === "SCHEDULED MESSAGES" ? DEFAULT_MODE_INDEX : this.modeIndex;
+    }
+    if (isCoordinator && !wasCoordinator) {
+      jumpToMode(this, "AGENT LOG");
+    } else if (repo && currentMode !== "TREE" &&
+      (repo.repoPath !== previousRepo?.repoPath || !this.rightPane.repoCoordinatorAgent || !previousRepoCoordinator)) {
+      jumpToMode(this, "REPO");
+    } else if (!repo && !isCoordinator && !peerCoordinator && !enteredFromTree && currentMode !== "TREE"
+      && (wasCoordinator || previousRepoCoordinator || currentMode === "REPO")) {
+      // Fall back to AGENT LOG if saved mode would be empty (ERRORS/QUESTIONS with no content)
+      const savedMode = PANE_MODES[this.savedModeIndex]!;
+      const wouldSkip =
+        (savedMode === "ERRORS" && this.rightPane.errors.length === 0 && this.rightPane.orphanedTmuxSessions.length === 0) ||
+        (savedMode === "QUESTIONS" && this.rightPane.questions.length === 0);
+      jumpToMode(this, wouldSkip ? "AGENT LOG" : savedMode);
+    } else if (currentMode === "SCHEDULED MESSAGES" && !recipient && !isCoordinator) {
+      jumpToMode(this, "AGENT LOG");
+    }
+
+    this.syncRepoCoordinatorFocus();
+    // Switch repo coordinator input field agent. Its draft is keyed by full id
+    // (SPEC §17.1): a per-repo coordinator's id comes from its folder's name
+    // (getCoordinatorAgentId), so two repos whose folder names give one id
+    // have coordinators with one id.
+    const repoCoordinator = this.rightPane.repoCoordinatorAgent;
+    this.repoCoordinatorInputField.switchAgent(
+      repoCoordinator ? this.agentTree.agentKey(repoCoordinator) : null
+    );
+
+    // Determine the effective key for change detection: the agent's fully
+    // qualified id, so the same bare id in another repo is a change too.
+    if (selectionChanged) {
+      this.currentAgentKey = newKey;
+      this.setTerminalTitle(isCoordinator ? "ib: coordinator" : (selected ? `ib: ${selected.id}` : "ib"));
+      this.tmuxPane.resetForAgent();
+      // Drafts are kept per agent, by full id.
+      this.inputField.switchAgent(repoCoordinator ? null : newKey);
+      this.coordinatorInputField.switchAgent(isCoordinator ? SYSTEM_PANE_KEY : null);
       if (this.rightPane.filteredQuestions.length === 0) {
         this.setQuestionsFocused(false);
       }
-      if (selected) {
-        loadAgentLog(this, selected);
-        loadAgentPrompt(this, selected);
-      }
+      if (selected) loadAgentLog(this, selected);
+      if (recipient && newKey) loadAgentPrompt(this, recipient, newKey);
 
       // "Git Status" stoplight (§11.4): drop the previous agent's answer so the
       // light goes grey (unknown) rather than showing a stale colour for the
@@ -4563,7 +4595,9 @@ export class DashboardComponent implements Component {
 
   /** DENIALS is on screen and focused: j/k move in its list, Space selects and Enter confirms. */
   get denialsFocused(): boolean {
-    return this.rightPane.mode === "DENIALS" && this.focus === "right-pane" && this.rightPaneVisible;
+    const pane = this.rightPane;
+    return pane.mode === "DENIALS" && this.rightPaneVisible && pane.hasDenialsTarget
+      && this.focus === (pane.systemCoordinatorSelected ? "coordinator" : "right-pane");
   }
 
   /** `J` / `K` in a focused DENIALS: its last or first row. */
@@ -4591,19 +4625,19 @@ export class DashboardComponent implements Component {
   cyclePane(delta: 1 | -1): void {
     if (this.activeSelectionSource === "teams" && this.channelPane.teamName !== null) {
       // no-op in teams view
-    } else if (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected) {
-      const views: Array<typeof this.coordinatorViewMode> = ["TMUX", "DASHBOARD"];
-      if (this.rightPane.scheduled.available || this.coordinatorViewMode === "SCHEDULED MESSAGES") views.push("SCHEDULED MESSAGES");
-      this.coordinatorViewMode = views[(views.indexOf(this.coordinatorViewMode) + views.length + delta) % views.length]!;
-      if (this.coordinatorViewMode === "SCHEDULED MESSAGES") this.focusManager.setFocus("coordinator");
-      // Switching to DASHBOARD hides the coordinator tmux output; switching
-      // back to TMUX shows it again. Pause/resume the poller to match.
-      this.updatePaneVisibility();
-    } else if (this.rightPane.selectedRepo && this.rightPane.repoCoordinatorAgent &&
-      (this.rightPane.mode === "SCHEDULED MESSAGES" || (this.rightPane.mode === "REPO" && this.rightPane.scheduled.available))) {
-      const opening = this.rightPane.mode === "REPO";
-      this.jumpToMode(opening ? "SCHEDULED MESSAGES" : "REPO");
-      this.syncSelectedAgent();
+    } else if (this.rightPane.systemCoordinatorSelected || this.rightPane.repoCoordinatorAgent) {
+      const pane = this.rightPane;
+      const system = pane.systemCoordinatorSelected;
+      const current = system ? this.coordinatorViewMode : pane.mode;
+      const next = nextPane(pane, system ? SYSTEM_VIEWS : REPO_VIEWS, current, delta);
+      if (next === "TMUX" || next === "DASHBOARD") {
+        this.coordinatorViewMode = next;
+        // Disarm any list actions while the dedicated view covers the pane.
+        jumpToMode(this, "AGENT LOG");
+        this.updatePaneVisibility();
+      } else {
+        this.jumpToMode(next);
+      }
     } else {
       this.cyclePaneMode(delta);
       if (this.rightPane.mode === "SCHEDULED MESSAGES") this.focusManager.setFocus("right-pane");
@@ -4784,8 +4818,8 @@ export class DashboardComponent implements Component {
     const remote = this.remoteSelection;
     const remoteView = remote !== null && !isTreeMode && !this.remoteFullWidthVisible;
     const remoteCoordinator = remoteView && remote.kind === "remote-coordinator" ? remote : null;
-    const repoSchedule = this.rightPane.mode === "SCHEDULED MESSAGES" && this.rightPane.selectedRepo !== null;
-    const isFullWidth = remoteCoordinator !== null || (!remoteView && (isCoordinatorView || repoSchedule || FULL_WIDTH_MODES.has(this.rightPane.mode)));
+    const isFullWidth = remoteCoordinator !== null || (!remoteView &&
+      (isCoordinatorView || this.rightPane.repoCoordinatorAgent !== null || FULL_WIDTH_MODES.has(this.rightPane.mode)));
     this.rightPane.scheduledFocused = this.scheduledMessagesFocused;
     this.rightPane.denials.focused = this.statusBar.denialsFocused = this.denialsFocused;
 
@@ -4897,6 +4931,7 @@ export class DashboardComponent implements Component {
     let mainLines: string[];
     // Reset agentless before branching; only the TMUX branch sets it true
     this.coordinatorPane.agentless = false;
+    this.coordinatorInputField.active = false;
     // The repo coordinator's input field draws inside the right pane (REPO
     // mode), so its state must be set before any branch below renders it.
     const isRepoCoordFocused = this.focusManager.current() === "repo-coordinator";
@@ -4990,12 +5025,8 @@ export class DashboardComponent implements Component {
       while (tmuxLines.length < availableHeight) tmuxLines.push("");
 
       mainLines = [mainTitleSep, ...tmuxLines.slice(0, availableHeight)];
-    } else if (isCoordinatorView && this.coordinatorViewMode === "SCHEDULED MESSAGES") {
-      this.coordinatorInputField.active = false;
-      mainLines = [mainTitleSep, ...this.rightPane.scheduled.render(mainWidth, availableHeight, this.scheduledMessagesFocused)];
-    } else if (isCoordinatorView) {
+    } else if (isCoordinatorView && this.coordinatorViewMode === "DASHBOARD") {
       // System coordinator DASHBOARD view: full-width agent overview table
-      this.coordinatorInputField.active = false;
       this.systemDashboard.displayHeight = availableHeight;
       mainLines = [mainTitleSep, ...this.systemDashboard.render(mainWidth)];
     } else if (remoteView) {
@@ -5182,7 +5213,7 @@ export class DashboardComponent implements Component {
   private buildMainTitleSeparator(mainWidth: number, leftPaneW: number, isTreeMode: boolean, isFullWidth: boolean): string {
     const selAgent = this.agentTree.selectedAgent;
     const repoHeader = this.agentTree.selectedRepoHeader;
-    const isRepoMode = this.rightPane.mode === "REPO" || (this.rightPane.mode === "SCHEDULED MESSAGES" && !!repoHeader);
+    const isRepoMode = this.rightPane.mode === "REPO" || !!this.rightPane.repoCoordinatorAgent;
     // A remote agent (its full-width modes, TREE) is named as a local agent's
     // id is, by the split title's text and cut (SPEC §20.5).
     const remote = this.remoteSelection;

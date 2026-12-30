@@ -961,7 +961,7 @@ describe("action matrix: the contextual exceptions", () => {
   });
 
   test("the palette's clear errors and kill orphaned session run while ERRORS shows them, on a local row or a remote agent", () => {
-    for (const row of ["local-agent", "local-header", "remote-agent", "remote-repo-coordinator"] as const) {
+    for (const row of ["local-agent", "local-header", "system-coordinator", "remote-agent", "remote-repo-coordinator"] as const) {
       const f = agentsFixture({ orphans: ["ib-orphan-1"] });
       selectRow(f, row);
       const d = f.dashboard;
@@ -999,18 +999,39 @@ describe("action matrix: the contextual exceptions", () => {
       }
     };
 
-    // The system coordinator's view and a team's cover the right pane, whatever its mode.
+    // The local coordinator can display both lists. Its dedicated views
+    // still reject list actions, as does a team channel.
     const f = agentsFixture({ localQuestions: [question("q-1")], orphans: ["ib-orphan-1"] });
     selectRow(f, "system-coordinator");
+    const system = f.dashboard;
+    system.addError("boom");
+    const checkPalette = (steps: Parameters<typeof pressSteps>[2]) => {
+      const spies = spyHandlers(system, ["d.handleCommandPalette"]);
+      try {
+        expect(pressSteps(system, spies, steps)).toEqual([]);
+      } finally {
+        spies.restore();
+      }
+    };
+    expect(system.coordinatorViewMode).toBe("TMUX");
+    checkPalette(questionSteps);
+    system.handleInput("p");
+    expect(system.coordinatorViewMode).toBe("DASHBOARD");
+    checkPalette(errorSteps);
+    system.handleInput("q");
+    expect(system.coordinatorViewMode).toBe("QUESTIONS");
+    checkPalette([
+      ["go", questionSteps[0]![1], ran("handleGoToQuestionAgent")],
+      ["answer", questionSteps[1]![1], ran("handleAnswerQuestion")],
+      ["acknowledge", questionSteps[2]![1], ran("handleAcknowledgeQuestion")],
+    ]);
     const team = teamsFixture("team-anchor");
     team.rightPane.questions = [question("q-1")];
     team.rightPane.orphanedTmuxSessions = ["ib-orphan-1"];
-    for (const [name, d] of [["system-coordinator", f.dashboard], ["team-anchor", team]] as const) {
-      d.addError("boom");
-      check(name, d, "QUESTIONS", questionSteps);
-      expect(d.rightPane.filteredQuestions).toHaveLength(1);
-      check(name, d, "ERRORS", errorSteps);
-    }
+    team.addError("boom");
+    check("team-anchor", team, "QUESTIONS", questionSteps);
+    expect(team.rightPane.filteredQuestions).toHaveLength(1);
+    check("team-anchor", team, "ERRORS", errorSteps);
 
     // On screen, but with nothing to act on.
     const empty = agentsFixture();

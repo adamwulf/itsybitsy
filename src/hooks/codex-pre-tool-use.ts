@@ -338,7 +338,12 @@ export async function hookCodexPreToolUse(
         write(buildCodexDenyOutput(reason));
       };
       const root = ctxResolved.worktreePath;
-      cwd = await realpath(resolve(cwd, typeof toolInput.workdir === "string" ? toolInput.workdir : "."));
+      try {
+        cwd = await realpath(resolve(cwd, typeof toolInput.workdir === "string" ? toolInput.workdir : "."));
+      } catch {
+        await denyShell("Cannot resolve coordinator Bash workdir. Use an existing, accessible directory in the shared checkout.");
+        return;
+      }
       if (cwd !== root && (!cwd.startsWith(root + "/") || cwd === ctxResolved.agentsDir || cwd.startsWith(ctxResolved.agentsDir + "/"))) {
         await denyShell("Coordinator Bash workdir must be in its shared checkout");
         return;

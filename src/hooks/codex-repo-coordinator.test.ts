@@ -86,12 +86,17 @@ permissions:
         permissionDecision: "deny", permissionDecisionReason: reason,
       });
     }
+    const unresolved = "Cannot resolve coordinator Bash workdir. Use an existing, accessible directory in the shared checkout.";
+    expect(await tool("Bash", { command: "ls", workdir: "missing-directory" })).toMatchObject({
+      permissionDecision: "deny", permissionDecisionReason: unresolved,
+    });
     const denials = parseDenials((await Bun.file(join(agent.agentDir, "agent.log")).text()).split("\n"));
-    expect(denials).toHaveLength(2);
-    for (const { line } of denials) {
+    expect(denials).toHaveLength(3);
+    for (const { line } of denials.slice(0, 2)) {
       expect(line).toContain('Bash (command="ls", workdir=');
       expect(line).toContain(reason);
     }
+    expect(denials[2]!.line).toContain(`Bash (command="ls", workdir=missing-directory) — ${unresolved}`);
     expect(await tool("Bash", { command: "head example.ts" })).toMatchObject({ permissionDecision: "deny" });
     expect(await tool("Bash", { command: "cat /etc/passwd" })).toMatchObject({ permissionDecision: "deny" });
     const gitRead = await tool("Bash", { command: "git status --short" });

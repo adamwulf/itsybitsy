@@ -1707,7 +1707,7 @@ Teeing stderr changes `ib watch` in one way: crash text goes straight to fd 2 (`
 
 On macOS, `ib watch` logs what the machine does, so a peer disconnect or a "Not logged in" can be lined up with a sleep, a display sleep or a locked keychain. The lines go to `watch.log` with its usual UTC timestamp and the prefix `system: ` (`src/system-events.ts`). They are logging only: nothing reacts to them.
 
-Source: one helper process, `osascript -l JavaScript` running a JXA script through the ObjC bridge, started after config is read and killed by `quitDashboard`. It needs no compiled binary and no TCC permission. It exits on EOF on its stdin, a pipe `ib watch` holds, so it also dies with `ib watch` after a crash or `SIGKILL`. `log stream` was not used: one stream costs about 2–28% CPU depending on host load (`docs/SANDBOX-SHARED-COLLECTOR.md` §8), too much for a second one running all the time.
+Source: one helper process, `osascript -l JavaScript` running a JXA script through the ObjC bridge, started after config is read and killed by `quitDashboard`. It needs no compiled binary and no TCC permission. It exits on EOF on its stdin, a pipe `ib watch` holds, so it also dies with `ib watch` after a crash or `SIGKILL`. `log stream` was not used: at the time of that choice, one stream cost about 2–28% CPU depending on host load, too much for a second one running all the time. That was with a predicate that searches message text; one that makes exact matches first costs far less (`docs/SANDBOX-SHARED-COLLECTOR.md` §8).
 
 | Line after `system: ` | Source |
 |---|---|

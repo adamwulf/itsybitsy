@@ -351,8 +351,9 @@ export async function serveSandboxCollector(opts: ServeOptions = {}): Promise<nu
     try { writeFileSync(join(launch.dir, "done"), launch.token); } catch { /* removed */ }
     drop(launch);
   };
-  /** The launch's marker came back through the stream: it is warm, and every
-   * report of this launch from now on reaches the pump. */
+  /** The launch's marker came back through the stream, so the stream is warm.
+   * The marker has its own predicate clause: it does not prove that kernel
+   * reports match theirs (docs §8). */
   const markReady = (launch: Launch) => {
     writeFileSync(join(launch.dir, "ready"), launch.name);
     launch.ready = true;
@@ -367,10 +368,10 @@ export async function serveSandboxCollector(opts: ServeOptions = {}): Promise<nu
   };
   try {
     reader = (opts.openProcessReader ?? openSandboxProcessReader)();
-    // Only tagged kernel reports (and our markers) leave diagnosticd: the
-    // daemon never sees the rest of the host's sandbox denials. The exact
-    // matches come first: `log` tests every event on the host, simulators
-    // included, and searching the message text of each one is expensive.
+    // Only tagged kernel reports (and our markers) reach this daemon, never
+    // the rest of the host's sandbox denials. The exact matches come first:
+    // the predicate runs on the host's whole Default-level traffic, simulators
+    // included, and searching the message text of each event is expensive.
     // The kernel left subsystem and category empty on Darwin 27.2. If denials
     // stop arriving after a macOS update, check those two fields first;
     // `processImagePath == "/kernel"` is the fallback (docs §8).

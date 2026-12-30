@@ -144,7 +144,7 @@ import {
   resolveTrustedIbCommandArgs,
 } from "./ib-commands";
 import { sealPath, readSealRecord, computeSealInputs, computeSealRecord, verifyMetaAgainstSeal, verifyMetaAgainstSealRecord, writeSealRecordDirect } from "./agent-seal";
-import { approveDenials, readAgentPolicy } from "./agent-permissions";
+import { approveDenials, grantAgentPermission, readAgentPolicy } from "./agent-permissions";
 import { groupDenials, isApproved } from "./denial-groups";
 import {
   spawnCtx as lifecycleSpawnCtx,
@@ -10763,6 +10763,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     }));
     const pattern = "mcp__test__inspect";
     const path = canonicalizeSandboxPath("/opt/coordinator-read");
+    tmuxPollerSpawnCtx.set(() => makeSpawnResultWithStderr("", `can't find session: ${agent.meta.tmux_session}`, 1));
     try {
       for (const initial of [true, false]) {
         const runner = sandboxResumeRunner();
@@ -10807,6 +10808,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       }
       expect(pause).toHaveBeenCalledTimes(1);
     } finally {
+      tmuxPollerSpawnCtx.reset();
       setSandboxRefreshPauseForTesting(null);
       resetSendSpawnRunner();
       lmStudioSpawnCtx.reset();
@@ -10928,14 +10930,74 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
         expect((await refreshAgentSandbox(agent)).stderr).toContain("settings.local.json");
         expect(await Bun.file(settings).text()).toBe(malformed);
       }
-      const changed = JSON.stringify({ permissions: { allow: [], deny: ["Write", "Bash(make:*)"] } });
+      // A direct b grant on a missing file must install the full coordinator
+      // policy before adding the entry, which survives later validation.
+      await rm(settings);
+      setSendSpawnRunner(() => makeSpawnResult("", 0));
+      expect((await grantAgentPermission(agent, "mcp__test__first")).ok).toBe(true);
+      const afterNotify = await Bun.file(join(agentDir, "meta.json")).text();
+      const generated = await Bun.file(settings).json();
+      expect(generated.permissions.deny).toContain("Write");
+      expect(JSON.stringify(generated.hooks)).toContain(`hook-check-path ${id}`);
+      expect((await readAgentPolicy(agent)).allow).toContain("mcp__test__first");
+      for (const incomplete of [
+        { permissions: { allow: ["Read"], deny: [] } },
+        { ...generated, hooks: {} },
+        { ...generated, permissions: { ...generated.permissions, deny: [] } },
+      ]) {
+        const saved = JSON.stringify(incomplete);
+        await Bun.write(settings, saved);
+        await expect(readAgentPolicy(agent)).rejects.toThrow("mandatory denies");
+        expect((await grantAgentPermission(agent, tool.pattern)).ok).toBe(false);
+        expect((await approveDenials(agent, [tool])).stderr).toContain("mandatory denies");
+        expect((await refreshAgentSandbox(agent)).stderr).toContain("mandatory denies");
+        expect(await Bun.file(settings).text()).toBe(saved);
+      }
+      generated.permissions.deny.push("Bash(make:*)", "Bash(git push:*)");
+      const changed = JSON.stringify(generated);
       await Bun.write(settings, changed);
       expect((await approveDenials(agent, [tool, { kind: "tool", pattern: "Bash(make build)" }])).stderr).toContain("deny rule");
+      const wide = { kind: "tool", pattern: "Bash(git:*)" } as const;
+      const git = (command: string) => ({ kind: "tool", tool: "Bash", invoked: "Bash", command } as const);
+      expect((await approveDenials(agent, [wide], [git("git status"), git("git push origin")])).stderr).toContain("deny rule");
       expect(await Bun.file(settings).text()).toBe(changed);
-      expect(await Bun.file(join(agentDir, "meta.json")).text()).toBe(original);
+      expect(await Bun.file(join(agentDir, "meta.json")).text()).toBe(afterNotify);
       expect(pause).not.toHaveBeenCalled();
+      // The exact bare 'git' deny must not block a different selected command.
+      generated.permissions.deny.push("Bash(git)");
+      await Bun.write(settings, JSON.stringify(generated));
+      expect((await approveDenials(agent, [wide], [git("git status")])).stderr).toContain("unexpected pause");
+      expect((await Bun.file(settings).json()).permissions.allow).toContain(wide.pattern);
     } finally {
+      resetSendSpawnRunner();
       setSandboxRefreshPauseForTesting(null);
+    }
+  });
+
+  test.each(["live", "unknown"])("stopped coordinator refresh refuses tmux status %s before any grants", async status => {
+    const id = basename(tempDir);
+    const agentDir = join(agentsDir, id);
+    const agent = makeAgent(id, tempDir, "stopped", { agentType: "repo-coordinator", worktree: false });
+    const original = JSON.stringify(agent.meta);
+    await Bun.write(join(agentDir, "meta.json"), original);
+    const probes: string[][] = [];
+    tmuxPollerSpawnCtx.set(cmd => {
+      probes.push(cmd);
+      return status === "live" ? makeSpawnResult("", 0) : makeSpawnResultWithStderr("", "permission denied", 1);
+    });
+    try {
+      const expected = status === "live" ? "live tmux session" : "could not be confirmed stopped";
+      expect((await refreshAgentSandbox(agent)).stderr).toContain(expected);
+      const result = await approveDenials(agent, [
+        { kind: "domain", domain: "unsafe.example" }, { kind: "tool", pattern: "mcp__test__inspect" },
+      ]);
+      expect(result.stderr).toContain(expected);
+      expect(probes).toEqual(Array(2).fill(["tmux", "has-session", "-t", `=${agent.meta.tmux_session}:`]));
+      expect(await Bun.file(join(agentDir, "meta.json")).text()).toBe(original);
+      expect(await readSealRecord("abcd1234", id)).toBeNull();
+      expect(existsSync(join(agentDir, ".claude"))).toBe(false);
+    } finally {
+      tmuxPollerSpawnCtx.reset();
     }
   });
 

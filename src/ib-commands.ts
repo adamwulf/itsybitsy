@@ -119,7 +119,7 @@ import { batchGitEnv } from "./git-batch-env";
 import { isValidModel, isValidEffort, isValidTmuxSession, isValidSessionId, isValidShellPath, isValidAgentId, sanitizeTmuxInput, shellQuote, tmuxSessionTarget } from "./validation";
 import { getTmuxWidthForAgent } from "./tui/widths";
 import {
-  IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId,
+  IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, hasMandatoryCoordinatorDenies, checkCoordinatorExists, getCoordinatorAgentId,
   getCoordinatorHome, classifyClaudeStartupPrompt, isCoordinatorReadyForAutoprompt,
   getActiveSystemCoordinatorModel, getActiveSystemCoordinatorSessionId, isSystemCoordinatorDeliveryPaneLive, systemCoordinatorDeliveryTarget,
   getSystemClaudeCommandTarget, isClearedSystemCommandTarget, recordClearedSystemCommandTarget, sendBoundSystemClaudeInput,
@@ -129,6 +129,7 @@ import { loadAgentType, agentTypeExists, metaCanSpawnChildren } from "./agent-ty
 import type { AgentType } from "./agent-types";
 import { unionToolsIgnoringPaths } from "./tools-ignoring-paths";
 import { isCoordinatorType, REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "./coordinator-type-names";
+import type { DenialSubject } from "./denial-groups";
 import { isCodexBackedCli, metadataCliOrClaude, parseModel, mapEffortForCodex, type AgentCli } from "./agent-cli";
 import { resolveLmStudioModel, detectLmStudioContextWindow } from "./lmstudio";
 import { claudeProjectDirFor, claudeScratchpadDirFor, agyStateDirFor } from "./hooks/paths-table";
@@ -3159,6 +3160,16 @@ function policyWithGrants(
   return { sandbox: { ...policy.sandbox, domains: union(policy.sandbox.domains, grants.domains) }, paths };
 }
 
+function repoCoordinatorHooks(agentId: string) {
+  return buildHooksBlock({
+    agentId,
+    includeStop: true,
+    interceptMatcher: COORDINATOR_INTERCEPT_MATCHER,
+    sessionStartIncludesAgentId: true,
+    identityDependentHooksIncludeAgentId: true,
+  });
+}
+
 /** The isolated policy that a targeted refresh would resume. Only a missing
  * file can be reconstructed. Unreadable settings cannot stand for empty denies. */
 export async function readCoordinatorToolLists(agent: Agent, agentDir: string): Promise<{ allow: string[]; deny: string[] }> {
@@ -3173,10 +3184,61 @@ export async function readCoordinatorToolLists(agent: Agent, agentDir: string): 
     throw new Error("Invalid coordinator permissions in settings.local.json");
   }
   if (metadataCliOrClaude(agent.meta.model) === "claude") {
+    if (settings && (settings.disableAllHooks === true || !Bun.deepEquals(settings.hooks, repoCoordinatorHooks(agent.id)) ||
+        !hasMandatoryCoordinatorDenies(permissions.deny))) {
+      throw new Error("Missing or invalid coordinator hooks or mandatory denies in settings.local.json");
+    }
     return permissions ?? (await buildPerRepoCoordinatorSettings()).permissions;
   }
   const { loadCodexEffectivePermissions } = await import("./hooks/codex-pre-tool-use");
   return loadCodexEffectivePermissions({ agentDir, agentType: REPO_COORDINATOR_TYPE, worktreePath: agent.repoPath }, true);
+}
+
+interface CoordinatorTools<T = void> {
+  patterns: string[];
+  subjects?: readonly DenialSubject[];
+  save: () => Promise<T>;
+}
+
+/** Check the entire batch before writing. Widening a grant to Bash(git:*)
+ * must still check a selected git push against a newly denied subcommand. */
+async function saveCoordinatorTools<T>(agent: Agent, agentDir: string, tools: CoordinatorTools<T>): Promise<T> {
+  const { deny } = await readCoordinatorToolLists(agent, agentDir);
+  const { toolMatchesPattern } = await import("./hooks/agent-path");
+  const subjects = tools.subjects?.filter(subject => subject.kind === "tool") ?? [];
+  const refused = "A coordinator deny rule covers the selected tool";
+  for (const { tool, invoked, command } of subjects) {
+    if (deny.some(entry => entry === invoked || toolMatchesPattern(tool, { command }, entry))) throw new Error(refused);
+  }
+  for (const pattern of tools.patterns) {
+    // Direct grants and non-dashboard callers may have only a pattern.
+    if (subjects.some(({ tool, command }) => toolMatchesPattern(tool, { command }, pattern))) continue;
+    const bash = /^Bash\((.+)\)$/.exec(pattern);
+    const command = bash?.[1]?.replace(/:\*$/, "");
+    if (deny.some(entry => toolMatchesPattern(bash ? "Bash" : pattern, { command }, entry))) throw new Error(refused);
+  }
+  // Claude reuses any existing file. Generate its full policy before a grant
+  // can create a file with permissions alone. Codex reads a grants-only file.
+  if (metadataCliOrClaude(agent.meta.model) === "claude") {
+    await ensureIsolatedClaudeSettings(agent.repoPath, agentDir, agent.id, agent.meta);
+  }
+  return tools.save();
+}
+
+/** The dashboard's b action writes the same isolated file as DENIALS. */
+export async function grantCoordinatorTool<T>(agent: Agent, pattern: string, save: () => Promise<T>): Promise<T> {
+  const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
+  await using handoff = await acquireWatchdogHandoff(agentDir);
+  if (!handoff) throw new Error(watchdogHandoffBusy(agent.id).stderr);
+  const { meta } = await readAgentMeta(agentDir, true);
+  if (!meta || !sameCoordinatorSession(agent, meta)) throw new Error("The repo coordinator session changed. Reload it and try again.");
+  return await saveCoordinatorTools({ ...agent, meta }, agentDir, { patterns: [pattern], save });
+}
+
+function sameCoordinatorSession(agent: Agent, meta: AgentMeta): boolean {
+  return meta.id === agent.id && meta.agentType === REPO_COORDINATOR_TYPE && meta.worktree === false &&
+    meta.model === agent.meta.model && meta.tmux_session === agent.meta.tmux_session &&
+    meta.session_id === agent.meta.session_id && meta.codex_session_id === agent.meta.codex_session_id;
 }
 
 /** Check eligibility before offering approvals or stopping a coordinator. A
@@ -3219,7 +3281,7 @@ export function sandboxRefreshRefusal(agent: Agent): string | null {
  */
 export async function refreshAgentSandbox(
   agent: Agent,
-  opts: { grants?: PolicyGrants; resumeNotice?: string; coordinatorTools?: { patterns: string[]; save: () => Promise<void> } } = {},
+  opts: { grants?: PolicyGrants; resumeNotice?: string; coordinatorTools?: CoordinatorTools } = {},
 ): Promise<IbCommandResult> {
   const refusal = sandboxRefreshRefusal(agent);
   if (refusal) return { ok: false, exitCode: 1, stdout: "", stderr: `sandbox refresh: ${refusal}` };
@@ -3243,13 +3305,21 @@ export async function refreshAgentSandbox(
     if (!meta || meta.id !== agent.id) {
       return { ok: false, exitCode: 1, stdout: "", stderr: `Cannot verify repo coordinator: ${error ?? "missing or mismatched agent id"}` };
     }
-    if (meta.agentType !== typeName || meta.model !== agent.meta.model || meta.tmux_session !== agent.meta.tmux_session ||
-        meta.session_id !== agent.meta.session_id || meta.codex_session_id !== agent.meta.codex_session_id) {
+    if (!sameCoordinatorSession(agent, meta)) {
       return { ok: false, exitCode: 1, stdout: "", stderr: "The repo coordinator session changed. Reload it and try again." };
     }
     agent = { ...agent, meta };
     const currentRefusal = sandboxRefreshRefusal(agent);
     if (currentRefusal) return { ok: false, exitCode: 1, stdout: "", stderr: `sandbox refresh: ${currentRefusal}` };
+    // A previous refresh may have started this very same conversation while
+    // its confirmation dialog was open. Only confirmed absence can skip pause.
+    if (agent.state === "stopped") {
+      const probe = await probeTmuxSession(meta.tmux_session);
+      if (probe.status !== "missing") {
+        const reason = probe.status === "live" ? "has a live tmux session" : `could not be confirmed stopped: ${probe.error}`;
+        return { ok: false, exitCode: 1, stdout: "", stderr: `Repo coordinator '${agent.id}' ${reason}. Reload it and try again.` };
+      }
+    }
   }
   if (typeof typeName !== "string" || typeName.length === 0) {
     const msg = `sandbox refresh: agent '${agent.id}' has no agentType in meta.json; cannot re-derive from type files`;
@@ -3326,23 +3396,8 @@ export async function refreshAgentSandbox(
   // selection must refuse the whole batch before any grants or pause.
   if (coordinator) {
     try {
-      const { deny } = await readCoordinatorToolLists(agent, agentDir);
-      if (opts.coordinatorTools) {
-        const { toolMatchesPattern } = await import("./hooks/agent-path");
-        for (const pattern of opts.coordinatorTools.patterns) {
-          const bash = /^Bash\((.+)\)$/.exec(pattern);
-          const command = bash?.[1]?.replace(/:\*$/, "");
-          if (deny.some(entry => toolMatchesPattern(bash ? "Bash" : pattern, { command }, entry))) {
-            return { ok: false, exitCode: 1, stdout: "", stderr: "A coordinator deny rule covers the selected tool" };
-          }
-        }
-        // Resume reuses any existing Claude settings file. Restore its hooks
-        // and denies before appending tools. Codex uses a grants-only file.
-        if (metadataCliOrClaude(agent.meta.model) === "claude") {
-          await ensureIsolatedClaudeSettings(agent.repoPath, agentDir, agent.id, agent.meta);
-        }
-        await opts.coordinatorTools.save();
-      }
+      if (opts.coordinatorTools) await saveCoordinatorTools(agent, agentDir, opts.coordinatorTools);
+      else await readCoordinatorToolLists(agent, agentDir);
     } catch (err) {
       return { ok: false, exitCode: 1, stdout: "", stderr: `Cannot refresh coordinator settings: ${watchdogError(err)}` };
     }
@@ -7450,13 +7505,7 @@ async function ensureIsolatedClaudeSettings(
       // Remote Control belongs to the system coordinator alone (SPEC.md §15).
       disableRemoteControl: true,
       spinnerTipsEnabled: false,
-      hooks: buildHooksBlock({
-        agentId,
-        includeStop: true,
-        interceptMatcher: COORDINATOR_INTERCEPT_MATCHER,
-        sessionStartIncludesAgentId: true,
-        identityDependentHooksIncludeAgentId: true,
-      }),
+      hooks: repoCoordinatorHooks(agentId),
       statusLine: buildStatusLine(agentId, await resolveUserStatusLine(repoPath)),
     }, null, 2);
   } else {
@@ -9091,13 +9140,7 @@ async function spawnAgent(
         // Remote Control belongs to the system coordinator alone (SPEC.md §15).
         disableRemoteControl: true,
         spinnerTipsEnabled: false,
-        hooks: buildHooksBlock({
-          agentId: id,
-          includeStop: true,
-          interceptMatcher: COORDINATOR_INTERCEPT_MATCHER,
-          sessionStartIncludesAgentId: true,
-          identityDependentHooksIncludeAgentId: true,
-        }),
+        hooks: repoCoordinatorHooks(id),
         statusLine: buildStatusLine(id, await resolveUserStatusLine(rootRepoPath)),
       };
       await mkdir(join(agentDir, ".claude"), { recursive: true });

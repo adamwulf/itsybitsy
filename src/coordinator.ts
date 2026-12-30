@@ -2776,6 +2776,12 @@ const PER_REPO_COORDINATOR_DENY = [
   "EnterPlanMode", "ExitPlanMode",
 ];
 
+/** Frozen coordinator settings must retain the hardcoded floor even when
+ * the operator has since edited the type layers. */
+export function hasMandatoryCoordinatorDenies(deny: readonly string[]): boolean {
+  return PER_REPO_COORDINATOR_DENY.every(tool => deny.includes(tool));
+}
+
 /**
  * Build the settings permissions for a per-repo coordinator.
  * Coordinators can read the codebase and run ib commands, but cannot write code.

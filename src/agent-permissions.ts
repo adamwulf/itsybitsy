@@ -9,11 +9,14 @@ import { metadataCliOrClaude } from "./agent-cli";
 import { agentStorageDir, agentWorktreePath, readAgentMeta, type Agent } from "./agents";
 import { loadAgentType } from "./agent-types";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
-import { approvalLabel, type AgentPolicy, type Approval } from "./denial-groups";
+import { approvalLabel, type AgentPolicy, type Approval, type DenialSubject } from "./denial-groups";
 import { loadAgyEffectivePermissions } from "./hooks/agy-pre-tool-use";
 import { loadCodexEffectivePermissions } from "./hooks/codex-pre-tool-use";
 import { buildAgentAccessTable } from "./hooks/paths-table";
-import { readCoordinatorToolLists, refreshAgentSandbox, sandboxRefreshRefusal, sealAgentRecord, sendMessage, writeMetaJsonAtomic, type IbCommandResult } from "./ib-commands";
+import {
+  grantCoordinatorTool, readCoordinatorToolLists, refreshAgentSandbox, sandboxRefreshRefusal,
+  sealAgentRecord, sendMessage, writeMetaJsonAtomic, type IbCommandResult,
+} from "./ib-commands";
 import { suggestedAddress } from "./resolve-target";
 import * as runtimeNames from "./runtime-names";
 import { canonicalizeSandboxPath, metaKernelSandboxed } from "./sandbox";
@@ -123,7 +126,13 @@ export type PermissionChangeResult = { ok: true; notifyError?: string } | { ok: 
 /** Add `entry` to the agent's settings.local.json allow list, then tell the agent. */
 export async function grantAgentPermission(agent: Agent, entry: string): Promise<PermissionChangeResult> {
   if (!isValidToolList(entry)) return { ok: false, error: INVALID_PERMISSION_ENTRY };
-  const result = await addPermissionToSettings(agentSettingsLocalPath(agent), entry);
+  const save = () => addPermissionToSettings(agentSettingsLocalPath(agent), entry);
+  let result: AddPermissionResult;
+  try {
+    result = agent.meta.agentType === REPO_COORDINATOR_TYPE ? await grantCoordinatorTool(agent, entry, save) : await save();
+  } catch (err) {
+    return { ok: false, error: `Failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
   if (!result.added) return { ok: false, error: result.reason === "duplicate" ? "Already in allow list" : `Failed: ${result.message}` };
   const sendResult = await sendMessage(
     agent,
@@ -234,7 +243,9 @@ export function approvalRefusal(agent: Agent): string | null {
  * Tools join its settings.local.json allow list; paths and domains join its
  * `meta.grants`, which every later refresh keeps.
  */
-export async function approveDenials(agent: Agent, approvals: readonly Approval[]): Promise<IbCommandResult> {
+export async function approveDenials(
+  agent: Agent, approvals: readonly Approval[], subjects?: readonly DenialSubject[],
+): Promise<IbCommandResult> {
   const failed = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
   const refusal = approvalRefusal(agent);
   if (refusal) return failed(refusal);
@@ -265,7 +276,7 @@ export async function approveDenials(agent: Agent, approvals: readonly Approval[
   }
   const paths = (op: "read" | "write") => approvals.flatMap(a => a.kind === "path" && a.op === op ? [a.path] : []);
   const result = await refreshAgentSandbox(current, {
-    coordinatorTools: coordinator && tools.length ? { patterns: tools.map(a => a.pattern), save: saveTools } : undefined,
+    coordinatorTools: coordinator && tools.length ? { patterns: tools.map(a => a.pattern), subjects, save: saveTools } : undefined,
     grants: { allowRead: paths("read"), allowWrite: paths("write"), domains: approvals.flatMap(a => a.kind === "domain" ? [a.domain] : []) },
     resumeNotice: `Your sandbox permissions have been updated. The user approved: ${approvals.map(approvalLabel).join(", ")}. You may retry what was denied.`,
     // Such as a full disk after the grants were saved: say what was saved then too.

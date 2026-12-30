@@ -639,6 +639,10 @@ const COMMAND_HELP: Record<string, string> = {
     "Usage: ib resume <agent-id> [--force]\n" +
     "  For a paired machine use <machine>/<agent> or <machine>/<repo>/<agent>.\n" +
     "  Resume a stopped agent in its existing worktree.\n" +
+    "  For a local repo coordinator, resume resets it like R in ib watch, even\n" +
+    "  when running. This starts a new conversation and discards its grants\n" +
+    "  and queued messages. To refresh policy while keeping the saved session\n" +
+    "  and grants, use ib sandbox refresh <agent-id>.\n" +
     "  --force         Skip confirmation prompts",
   respawn:
     "Usage: ib respawn [<agent-id>]\n" +

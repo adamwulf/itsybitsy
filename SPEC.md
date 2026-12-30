@@ -1356,9 +1356,10 @@ Lists all known config keys with their current values and sources.
 
 1. Each line shows the key, its effective value, and a source label: `(user)` or `(default)`.
 2. **Unset keys**: Keys with no value and no default display as `(unset)`.
-3. **All known keys are listed**, including those not present in the config file. The full key list matches `CONFIG_KEYS` in `config.ts`: `maxAgents`, `model`, `createPullRequests`, `merge.pushAfterMerge`, `allowAgentQuestions`, `autoCompactThreshold`, `externalDiffTool`, `hooks.injectStatus`, `hooks.statusVisible`, `coordinator.imessage`, `coordinator.remoteControlName`. (Permission list keys have moved out of `config.json` into agent type layer files — see §2.3. The former `coordinator.model` key now lives in `~/.itsybitsy/agent-types/system-coordinator.md` and `repo-coordinator.md` as `model:`. The system coordinator's Remote Control enablement is the `remoteControl:` field of `system-coordinator.md`, not a config key — see §15.4.)
-4. A legend line is printed after the list explaining the source labels.
-5. Aliases: `ib config ls` is accepted as an alias for `list`.
+3. **All known keys are listed**, including those not present in the config file. The full key list is `CONFIG_KEYS` in `config.ts`. (Permission list keys have moved out of `config.json` into agent type layer files — see §2.3. The former `coordinator.model` key now lives in `~/.itsybitsy/agent-types/system-coordinator.md` and `repo-coordinator.md` as `model:`. The system coordinator's Remote Control enablement is the `remoteControl:` field of `system-coordinator.md`, not a config key — see §15.4.)
+4. **Sensitive keys**: Keys marked `sensitive` in `CONFIG_KEYS` (`channels.telegram.bot_token`, `providers.fugu.api_key`) never print their value. A nonempty value prints as `(configured)`; an empty one prints blank. The setup dialog's Config tab shows `(configured)` or `(not set)`. `ib config get <key>` still prints the value.
+5. A legend line is printed after the list explaining the source labels.
+6. Aliases: `ib config ls` is accepted as an alias for `list`.
 
 ##### `ib config get <key>`
 

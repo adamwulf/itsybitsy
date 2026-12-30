@@ -1,6 +1,6 @@
 import { test, expect, beforeEach, afterEach, describe, spyOn } from "bun:test";
 import { runConfigCommand } from "./config-command";
-import { setUserConfigPath, resetUserConfigPath, CONFIG_KEYS } from "./config";
+import { setUserConfigPath, resetUserConfigPath, writeConfig, CONFIG_KEYS } from "./config";
 import { join } from "path";
 import { mkdtemp, rm, mkdir } from "fs/promises";
 import { tmpdir } from "os";
@@ -115,6 +115,28 @@ describe("config list", () => {
     await runConfigCommand(["list"]);
     expect(logged()).toContain("providers.fugu.api_key = (configured) (user)");
     expect(logged()).not.toContain("fish_secret");
+  });
+
+  test("masks a configured Telegram bot token", async () => {
+    await Bun.write(cfgPath, JSON.stringify({ channels: { telegram: { bot_token: "123:telegram_secret" } } }));
+    await runConfigCommand(["list"]);
+    expect(logged()).toContain("channels.telegram.bot_token = (configured) (user)");
+    expect(logged()).not.toContain("telegram_secret");
+  });
+
+  // A new string key fails here until it is marked `sensitive` in CONFIG_KEYS or
+  // added below as safe to print, so a new credential cannot leak unnoticed.
+  test("prints the value of a string key only if it is known to be safe", async () => {
+    const safeToPrint = ["user.name", "model", "effort", "externalDiffTool", "coordinator.remoteControlName", "repos.cloneRoot"];
+    const stringKeys = CONFIG_KEYS.filter((def) => def.type === "string" || def.type === "string[]");
+    for (const def of stringKeys) {
+      const value = `canary-${def.key}`;
+      await writeConfig(cfgPath, def.key, def.type === "string[]" ? [value] : value);
+    }
+    await runConfigCommand(["list"]);
+    const output = logged();
+    const printed = stringKeys.map((def) => def.key).filter((key) => output.includes(`canary-${key}`));
+    expect(printed.sort()).toEqual(safeToPrint.sort());
   });
 
   test("lists all CONFIG_KEYS entries", async () => {

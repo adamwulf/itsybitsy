@@ -10844,6 +10844,101 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     }
   });
 
+  test("coordinator refresh rejects a Claude /clear transcript before granting, pausing or rewriting policy", async () => {
+    const id = basename(tempDir);
+    const agentDir = join(agentsDir, id);
+    const selected = makeAgent(id, tempDir, "running", { agentType: "repo-coordinator", worktree: false });
+    const cleared = JSON.stringify({ ...selected.meta, transcript: { sessionId: crypto.randomUUID() } });
+    await Bun.write(join(agentDir, "meta.json"), cleared);
+    const pause = mock(async () => ({ ok: false, exitCode: 1, stdout: "", stderr: "unexpected pause" }));
+    setSandboxRefreshPauseForTesting(pause);
+    try {
+      expect((await refreshAgentSandbox(selected)).stderr).toContain("current transcript");
+      expect((await approveDenials(selected, [{ kind: "tool", pattern: "mcp__test__inspect" }])).stderr).toContain("current transcript");
+      expect(pause).not.toHaveBeenCalled();
+      expect(await Bun.file(join(agentDir, "meta.json")).text()).toBe(cleared);
+      expect(existsSync(join(agentDir, ".claude"))).toBe(false);
+      expect(await readSealRecord("abcd1234", id)).toBeNull();
+    } finally {
+      setSandboxRefreshPauseForTesting(null);
+    }
+  });
+
+  test("coordinator refresh keeps the handoff across pause, policy update and resume, and merges the latest grants", async () => {
+    const id = basename(tempDir);
+    const agentDir = join(agentsDir, id);
+    const agent = makeAgent(id, tempDir, "running", {
+      agentType: "repo-coordinator", worktree: false, claude_pid: "",
+      sandbox: { enabled: false, domains: [], rawAllow: [] },
+    });
+    await writeSandboxType("repo-coordinator", { enabled: false });
+    const metaFile = Bun.file(join(agentDir, "meta.json"));
+    await Bun.write(metaFile, JSON.stringify({
+      ...agent.meta, grants: { allowRead: [], allowWrite: [], domains: ["prior.example"] },
+    }));
+    const pauseCalls: string[][] = [];
+    setKillPauseSpawnRunner(cmd => {
+      pauseCalls.push(cmd);
+      return makeSpawnResult("", cmd.includes("kill-session") ? 0 : 1);
+    });
+    setNukeResumeSpawnRunner(sandboxResumeRunner());
+    setSendSpawnRunner(() => makeSpawnResult("", 0));
+    const refusals: string[] = [];
+    setSandboxRefreshMetaMutateForTesting(async (dir, mutate) => {
+      // This is the gap where the old pause lock would already be gone.
+      refusals.push((await resumeAgent(agent)).stderr);
+      refusals.push((await approveDenials(agent, [{ kind: "tool", pattern: "mcp__test__race" }])).stderr);
+      return mutateAgentMeta(dir, mutate);
+    });
+    try {
+      const result = await approveDenials(agent, [{ kind: "domain", domain: "added.example" }]);
+      expect(result.ok, result.stderr).toBe(true);
+      expect(pauseCalls.some(cmd => cmd.includes("kill-session"))).toBe(true);
+      expect(refusals).toEqual([expect.stringContaining("handoff"), expect.stringContaining("handoff")]);
+      expect((await metaFile.json()).grants.domains).toEqual(["prior.example", "added.example"]);
+      expect(await Bun.file(join(agentDir, "resume.sh")).text()).toContain(agent.meta.session_id);
+      expect((await readAgentPolicy(agent)).allow).not.toContain("mcp__test__race");
+    } finally {
+      setSandboxRefreshMetaMutateForTesting(null);
+      resetKillPauseSpawnRunner();
+      resetSendSpawnRunner();
+    }
+  });
+
+  test("coordinator tools use reconstructed Claude denies, reject unreadable settings and recheck a changed deny list", async () => {
+    const id = basename(tempDir);
+    const agentDir = join(agentsDir, id);
+    const settings = join(agentDir, ".claude", "settings.local.json");
+    const agent = makeAgent(id, tempDir, "running", { agentType: "repo-coordinator", worktree: false });
+    const original = JSON.stringify(agent.meta);
+    await Bun.write(join(agentDir, "meta.json"), original);
+    const pause = mock(async () => ({ ok: false, exitCode: 1, stdout: "", stderr: "unexpected pause" }));
+    setSandboxRefreshPauseForTesting(pause);
+    try {
+      const policy = await readAgentPolicy(agent);
+      expect(policy.deny).toContain("Write");
+      const tool = { kind: "tool", pattern: "mcp__test__inspect" } as const;
+      expect((await approveDenials(agent, [tool, { kind: "tool", pattern: "Write" }])).stderr).toContain("deny rule");
+      expect(await Bun.file(settings).exists()).toBe(false);
+
+      for (const malformed of ["{", '{"permissions":{"allow":[],"deny":"Write"}}']) {
+        await Bun.write(settings, malformed);
+        await expect(readAgentPolicy(agent)).rejects.toThrow("settings.local.json");
+        expect((await approveDenials(agent, [tool])).stderr).toContain("settings.local.json");
+        expect((await refreshAgentSandbox(agent)).stderr).toContain("settings.local.json");
+        expect(await Bun.file(settings).text()).toBe(malformed);
+      }
+      const changed = JSON.stringify({ permissions: { allow: [], deny: ["Write", "Bash(make:*)"] } });
+      await Bun.write(settings, changed);
+      expect((await approveDenials(agent, [tool, { kind: "tool", pattern: "Bash(make build)" }])).stderr).toContain("deny rule");
+      expect(await Bun.file(settings).text()).toBe(changed);
+      expect(await Bun.file(join(agentDir, "meta.json")).text()).toBe(original);
+      expect(pause).not.toHaveBeenCalled();
+    } finally {
+      setSandboxRefreshPauseForTesting(null);
+    }
+  });
+
   test("sandbox refresh refuses when the agent-type file is missing (names the type)", async () => {
     const id = "refresh-missing-type";
     const agentDir = join(agentsDir, id);

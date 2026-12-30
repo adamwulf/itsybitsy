@@ -1942,10 +1942,7 @@ function supportsSharedCheckout(cli: AgentCli, agentType: unknown): boolean {
  * 7. Log result
  * 8. Auto-spawn per-agent watchdog
  */
-export async function resumeAgent(
-  agent: Agent,
-  opts?: { resetCoordinator?: boolean; resumeNotice?: string; brokered?: boolean },
-): Promise<IbCommandResult> {
+export async function resumeAgent(agent: Agent, opts?: ResumeOptions): Promise<IbCommandResult> {
   const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
 
   // Check agent directory exists
@@ -1958,7 +1955,14 @@ export async function resumeAgent(
   // coordinator reset. Hold the sibling lock from preflight through readiness.
   await using handoff = await acquireWatchdogHandoff(agentDir);
   if (!handoff) return watchdogHandoffBusy(agent.id);
+  return await resumeAgentWithHandoff(agent, opts);
+}
 
+type ResumeOptions = { resetCoordinator?: boolean; resumeNotice?: string; brokered?: boolean };
+
+/** Caller holds the sibling watchdog handoff lock through startup. */
+async function resumeAgentWithHandoff(agent: Agent, opts?: ResumeOptions): Promise<IbCommandResult> {
+  const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
   const repoDir = join(agentDir, "repo");
   if (opts?.brokered) {
     if (agent.meta.worktree !== true) {
@@ -3155,6 +3159,26 @@ function policyWithGrants(
   return { sandbox: { ...policy.sandbox, domains: union(policy.sandbox.domains, grants.domains) }, paths };
 }
 
+/** The isolated policy that a targeted refresh would resume. Only a missing
+ * file can be reconstructed. Unreadable settings cannot stand for empty denies. */
+export async function readCoordinatorToolLists(agent: Agent, agentDir: string): Promise<{ allow: string[]; deny: string[] }> {
+  const path = join(agentDir, ".claude", "settings.local.json");
+  const settings = await Bun.file(path).json().catch(error => {
+    if (error.code === "ENOENT") return undefined;
+    throw new Error(`Cannot read settings.local.json: ${watchdogError(error)}`);
+  });
+  const permissions = settings?.permissions;
+  const stringList = (list: unknown): list is string[] => Array.isArray(list) && list.every(entry => typeof entry === "string");
+  if (settings !== undefined && (!stringList(permissions?.allow) || !stringList(permissions?.deny))) {
+    throw new Error("Invalid coordinator permissions in settings.local.json");
+  }
+  if (metadataCliOrClaude(agent.meta.model) === "claude") {
+    return permissions ?? (await buildPerRepoCoordinatorSettings()).permissions;
+  }
+  const { loadCodexEffectivePermissions } = await import("./hooks/codex-pre-tool-use");
+  return loadCodexEffectivePermissions({ agentDir, agentType: REPO_COORDINATOR_TYPE, worktreePath: agent.repoPath }, true);
+}
+
 /** Check eligibility before offering approvals or stopping a coordinator. A
  * targeted refresh needs its exact session because it must never reset it. */
 export function sandboxRefreshRefusal(agent: Agent): string | null {
@@ -3178,6 +3202,11 @@ export function sandboxRefreshRefusal(agent: Agent): string | null {
   const key = cli === "claude" ? "session_id" : "codex_session_id";
   const session = meta[key];
   if (!session || !isValidSessionId(session)) return `Cannot resume repo coordinator without a valid ${key}`;
+  // After Claude /clear the hook reports a new transcript, but --resume
+  // would still reopen the pre-clear conversation named by session_id.
+  if (meta.transcript && meta.transcript.sessionId !== session) {
+    return `The repo coordinator's current transcript does not match ${key}. Refresh would resume a different conversation.`;
+  }
   return null;
 }
 
@@ -3190,7 +3219,7 @@ export function sandboxRefreshRefusal(agent: Agent): string | null {
  */
 export async function refreshAgentSandbox(
   agent: Agent,
-  opts: { grants?: PolicyGrants; resumeNotice?: string; saveCoordinatorTools?: () => Promise<void> } = {},
+  opts: { grants?: PolicyGrants; resumeNotice?: string; coordinatorTools?: { patterns: string[]; save: () => Promise<void> } } = {},
 ): Promise<IbCommandResult> {
   const refusal = sandboxRefreshRefusal(agent);
   if (refusal) return { ok: false, exitCode: 1, stdout: "", stderr: `sandbox refresh: ${refusal}` };
@@ -3201,6 +3230,27 @@ export async function refreshAgentSandbox(
   }
 
   const typeName = agent.meta.agentType;
+  // R replaces the directory under the same id. Re-read the selected session
+  // and its grants under the same sibling lock R holds, and keep that lock
+  // through the policy change, pause and resume so no reset can interleave.
+  const coordinator = typeName === REPO_COORDINATOR_TYPE;
+  await using handoff = coordinator ? await acquireWatchdogHandoff(agentDir) : null;
+  if (coordinator) {
+    if (!handoff) return watchdogHandoffBusy(agent.id);
+    // Resume clears the old PID before launch, so a stopped coordinator may
+    // legitimately have no PID. Bind to the saved session and checkout.
+    const { meta, error } = await readAgentMeta(agentDir, true);
+    if (!meta || meta.id !== agent.id) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Cannot verify repo coordinator: ${error ?? "missing or mismatched agent id"}` };
+    }
+    if (meta.agentType !== typeName || meta.model !== agent.meta.model || meta.tmux_session !== agent.meta.tmux_session ||
+        meta.session_id !== agent.meta.session_id || meta.codex_session_id !== agent.meta.codex_session_id) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: "The repo coordinator session changed. Reload it and try again." };
+    }
+    agent = { ...agent, meta };
+    const currentRefusal = sandboxRefreshRefusal(agent);
+    if (currentRefusal) return { ok: false, exitCode: 1, stdout: "", stderr: `sandbox refresh: ${currentRefusal}` };
+  }
   if (typeof typeName !== "string" || typeName.length === 0) {
     const msg = `sandbox refresh: agent '${agent.id}' has no agentType in meta.json; cannot re-derive from type files`;
     await logAgent(agentDir, `[sandbox refresh] ${msg}`);
@@ -3272,14 +3322,30 @@ export async function refreshAgentSandbox(
     return { ok: false, exitCode: 1, stdout: "", stderr: message };
   }
 
-  // Only grant coordinator tools after verifying the seal. A missing Claude
-  // file must be rebuilt with the coordinator hooks and denies first, since
-  // resume reuses any existing settings file. Codex reads a grants-only file.
-  if (typeName === REPO_COORDINATOR_TYPE && opts.saveCoordinatorTools) {
-    if (metadataCliOrClaude(agent.meta.model) === "claude") {
-      await ensureIsolatedClaudeSettings(agent.repoPath, agentDir, agent.id, agent.meta);
+  // Recheck all selected tools together under the lock. A new deny since
+  // selection must refuse the whole batch before any grants or pause.
+  if (coordinator) {
+    try {
+      const { deny } = await readCoordinatorToolLists(agent, agentDir);
+      if (opts.coordinatorTools) {
+        const { toolMatchesPattern } = await import("./hooks/agent-path");
+        for (const pattern of opts.coordinatorTools.patterns) {
+          const bash = /^Bash\((.+)\)$/.exec(pattern);
+          const command = bash?.[1]?.replace(/:\*$/, "");
+          if (deny.some(entry => toolMatchesPattern(bash ? "Bash" : pattern, { command }, entry))) {
+            return { ok: false, exitCode: 1, stdout: "", stderr: "A coordinator deny rule covers the selected tool" };
+          }
+        }
+        // Resume reuses any existing Claude settings file. Restore its hooks
+        // and denies before appending tools. Codex uses a grants-only file.
+        if (metadataCliOrClaude(agent.meta.model) === "claude") {
+          await ensureIsolatedClaudeSettings(agent.repoPath, agentDir, agent.id, agent.meta);
+        }
+        await opts.coordinatorTools.save();
+      }
+    } catch (err) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Cannot refresh coordinator settings: ${watchdogError(err)}` };
     }
-    await opts.saveCoordinatorTools();
   }
 
   const oldSandbox = resolveSandboxConfig({ sandbox: agent.meta.sandbox });
@@ -3291,7 +3357,8 @@ export async function refreshAgentSandbox(
   // prevents an old unsandboxed process from continuing while metadata says
   // the next launch is kernel-sandboxed.
   if (agent.state !== "stopped") {
-    const pauseResult = await (sandboxRefreshPauseOverride ?? pauseAgent)(agent);
+    const pause = sandboxRefreshPauseOverride ?? (handoff ? pauseAgentWithHandoff : pauseAgent);
+    const pauseResult = await pause(agent);
     if (!pauseResult.ok) {
       await logAgent(agentDir, `[sandbox refresh] pause failed: ${pauseResult.stderr}`);
       return { ok: false, exitCode: 1, stdout: "", stderr: `sandbox refresh: pause failed: ${pauseResult.stderr}` };
@@ -3392,7 +3459,8 @@ export async function refreshAgentSandbox(
     if (!removedOldSeal) await deleteAgentSealChecked(agent.repoPath, agent.id, agentDir);
   }
 
-  const resumeResult = await resumeAgent(agent, {
+  const resume = handoff ? resumeAgentWithHandoff : resumeAgent;
+  const resumeResult = await resume(agent, {
     resetCoordinator: false,
     resumeNotice: opts.resumeNotice ?? "Your sandbox permissions have been updated.",
   });
@@ -9918,7 +9986,6 @@ export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promi
  */
 export async function pauseAgent(agent: Agent): Promise<IbCommandResult> {
   const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
-  const tmuxSession = agent.meta.tmux_session;
 
   // Check if agent directory exists
   const dirExists = await Bun.file(join(agentDir, "meta.json")).exists().catch(() => false);
@@ -9933,7 +10000,13 @@ export async function pauseAgent(agent: Agent): Promise<IbCommandResult> {
 
   await using handoff = await acquireWatchdogHandoff(agentDir);
   if (!handoff) return watchdogHandoffBusy(agent.id);
+  return await pauseAgentWithHandoff(agent);
+}
 
+/** Caller holds the sibling watchdog handoff lock through shutdown. */
+async function pauseAgentWithHandoff(agent: Agent): Promise<IbCommandResult> {
+  const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
+  const tmuxSession = agent.meta.tmux_session;
   const delivery = await acquireOutboxLock(agentOutboxDir(agent), { create: true, steal: true });
   if (!delivery) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Message delivery for '${agent.id}' is busy — try again` };

@@ -13,7 +13,7 @@ import { approvalLabel, type AgentPolicy, type Approval } from "./denial-groups"
 import { loadAgyEffectivePermissions } from "./hooks/agy-pre-tool-use";
 import { loadCodexEffectivePermissions } from "./hooks/codex-pre-tool-use";
 import { buildAgentAccessTable } from "./hooks/paths-table";
-import { refreshAgentSandbox, sandboxRefreshRefusal, sealAgentRecord, sendMessage, writeMetaJsonAtomic, type IbCommandResult } from "./ib-commands";
+import { readCoordinatorToolLists, refreshAgentSandbox, sandboxRefreshRefusal, sealAgentRecord, sendMessage, writeMetaJsonAtomic, type IbCommandResult } from "./ib-commands";
 import { suggestedAddress } from "./resolve-target";
 import * as runtimeNames from "./runtime-names";
 import { canonicalizeSandboxPath, metaKernelSandboxed } from "./sandbox";
@@ -189,9 +189,10 @@ export async function setAgentSpawnCapability(agent: Agent, next: boolean): Prom
 async function readToolLists(agent: Agent, agentDir: string): Promise<{ allow: string[]; deny: string[] }> {
   const cli = metadataCliOrClaude(agent.meta.model);
   const { agentType } = agent.meta;
+  if (agentType === REPO_COORDINATOR_TYPE) return readCoordinatorToolLists(agent, agentDir);
   const worktreePath = agentWorktreePath(agent);
   if (cli === "agy") return loadAgyEffectivePermissions(agentType, worktreePath);
-  if (cli !== "claude") return loadCodexEffectivePermissions({ agentDir, agentType, worktreePath }, agentType === REPO_COORDINATOR_TYPE);
+  if (cli !== "claude") return loadCodexEffectivePermissions({ agentDir, agentType, worktreePath }, false);
   const settings = await Bun.file(agentSettingsLocalPath(agent)).json().catch(() => null) as
     { permissions?: { allow?: unknown; deny?: unknown } } | null;
   const list = (value: unknown): string[] => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
@@ -237,19 +238,18 @@ export async function approveDenials(agent: Agent, approvals: readonly Approval[
   const failed = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
   const refusal = approvalRefusal(agent);
   if (refusal) return failed(refusal);
-  // The agent may be gone, or have new grants, since the dashboard last read it.
+  // Refresh rechecks a coordinator's selected session and current grants
+  // under its handoff lock. Keep the original selection for that comparison.
   const agentDir = agentStorageDir(agent);
-  const { meta } = await readAgentMeta(agentDir);
-  if (!meta) return failed(`Agent '${agent.id}' not found`);
-  const current = { ...agent, meta };
-  const currentRefusal = approvalRefusal(current);
-  if (currentRefusal) return failed(currentRefusal);
-  // R replaces the coordinator under the same id. Don't grant a replacement
-  // session permissions the user selected for the previous one.
-  const coordinator = meta.agentType === REPO_COORDINATOR_TYPE;
-  if ((coordinator || agent.meta.agentType === REPO_COORDINATOR_TYPE) &&
-      (agent.meta.agentType !== meta.agentType || agent.meta.session_id !== meta.session_id || agent.meta.codex_session_id !== meta.codex_session_id)) {
-    return failed("The repo coordinator session changed. Reload its denials and try again.");
+  const coordinator = agent.meta.agentType === REPO_COORDINATOR_TYPE;
+  let current = agent;
+  if (!coordinator) {
+    const { meta } = await readAgentMeta(agentDir);
+    if (!meta) return failed(`Agent '${agent.id}' not found`);
+    if (meta.agentType === REPO_COORDINATOR_TYPE) return failed("The agent changed. Reload its denials and try again.");
+    current = { ...agent, meta };
+    const currentRefusal = approvalRefusal(current);
+    if (currentRefusal) return failed(currentRefusal);
   }
   const tools = approvals.filter(a => a.kind === "tool");
   const savedTools = new Set<string>();
@@ -265,7 +265,7 @@ export async function approveDenials(agent: Agent, approvals: readonly Approval[
   }
   const paths = (op: "read" | "write") => approvals.flatMap(a => a.kind === "path" && a.op === op ? [a.path] : []);
   const result = await refreshAgentSandbox(current, {
-    saveCoordinatorTools: coordinator && tools.length ? saveTools : undefined,
+    coordinatorTools: coordinator && tools.length ? { patterns: tools.map(a => a.pattern), save: saveTools } : undefined,
     grants: { allowRead: paths("read"), allowWrite: paths("write"), domains: approvals.flatMap(a => a.kind === "domain" ? [a.domain] : []) },
     resumeNotice: `Your sandbox permissions have been updated. The user approved: ${approvals.map(approvalLabel).join(", ")}. You may retry what was denied.`,
     // Such as a full disk after the grants were saved: say what was saved then too.

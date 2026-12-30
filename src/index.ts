@@ -980,13 +980,12 @@ const COMMAND_HELP: Record<string, string> = {
     "  Internal: record the detached sandbox proxy PID and port.",
   sandbox:
     "Usage: ib sandbox refresh <agent-id> | ib sandbox refresh --all\n" +
-    "  Re-derive an existing agent's sandbox + paths policy from the current\n" +
-    "  agent-type files (_all.md, _non_coordinator.md, <type>.md), rewrite its\n" +
-    "  frozen meta block, and restart it through the ordinary resume path so the\n" +
-    "  new policy takes effect. --all refreshes every non-stopped agent in the\n" +
-    "  current repo (id order), continuing on error. Coordinators are refused\n" +
-    "  (reset them with the dashboard R key instead). Run from an unsandboxed\n" +
-    "  session so the sealed record can be re-written.",
+    "  Refresh sandbox and path policy from current agent types, keep approved\n" +
+    "  grants, and resume the saved session. Target a repo coordinator by id\n" +
+    "  to refresh it from _all.md and repo-coordinator.md without resetting it.\n" +
+    "  --all skips coordinators and stopped agents, processing the current repo\n" +
+    "  in id order and continuing on error. Run from an unsandboxed session\n" +
+    "  so the sealed record can be rewritten.",
   "sandbox-collector":
     "Usage: ib sandbox-collector attach --dir <launch-directory> --owner <pid> --agent-log <file>\n" +
     "       ib sandbox-collector serve [--lock-fd <fd>] | status | restart | stop\n" +
